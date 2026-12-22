@@ -3135,6 +3135,138 @@ let test_macro_fit_mini_smoke () =
     Alcotest.check Alcotest.bool "aligned" true
       (Array.length fit.factor_panel.dates >= 50))
 
+(* --- stress validation (P7) --- *)
+
+let test_val_benchmarks () =
+  let panel = fx_panel_obj () in
+  let spec_w =
+    fx_spec "EQ_US"
+      (Factors.Weighted { constituents = [ "IDX:A" ]; weights = [ 1. ] })
+      Factors.Simple
+  in
+  let fp = Factors.build_panel panel [ spec_w ] ~hierarchy:[ "EQ_US" ] in
+  let rows = Stress_validation.factor_benchmarks panel [ spec_w ] fp in
+  Alcotest.check Alcotest.int "bench-n" 1 (List.length rows);
+  let r = List.hd rows in
+  Alcotest.check Alcotest.string "bench-id" "IDX:A" r.benchmark_id;
+  Alcotest.check eps9 "corr1" 1. r.correlation;
+  Alcotest.check eps9 "rms0" 0. r.rms_deviation;
+  let spec_pc =
+    fx_spec "RATE_X_LEVEL"
+      (Factors.Curve_pc
+         { series_ids = [ "YLD:X:S"; "YLD:X:L" ]; pc_index = 0 })
+      Factors.Diff
+  in
+  let fp2 =
+    Factors.build_panel panel [ spec_pc ] ~hierarchy:[ "RATE_X_LEVEL" ]
+  in
+  let rows2 = Stress_validation.factor_benchmarks panel [ spec_pc ] fp2 in
+  Alcotest.check eps9 "pc-corr1" 1. (List.hd rows2).correlation
+
+let test_val_window_backtest () =
+  let dates =
+    Array.init 24 (fun i ->
+        Calendar.add_business_days (Calendar.of_string "2024-01-02") i)
+  in
+  let values =
+    Array.init 24 (fun i ->
+        let f1 = float_of_int ((i * 7) mod 5 - 2) *. 0.01 in
+        let f2 = float_of_int ((i * 3) mod 7 - 3) *. 0.005 in
+        [| f1; f2 |])
+  in
+  let fp = Factors.{ ids = [| "F1"; "F2" |]; dates; values } in
+  let y = Array.map (fun r -> (1.5 *. r.(0)) -. (0.5 *. r.(1))) values in
+  let target =
+    Stress_model.{ kind = Stress_model.Instrument; id = "T"; y }
+  in
+  let bt =
+    Stress_validation.window_backtest fp [ target ] ~lambda:0.
+      ~window_days:5 ~step_days:5 ~min_train:10
+  in
+  Alcotest.check Alcotest.int "windows" 2 bt.n_windows;
+  let e = List.hd bt.errors in
+  Alcotest.check Alcotest.bool "exact" true (e.mae < 1e-9 && e.rmse < 1e-9)
+
+let test_val_churn () =
+  let o = Orthogonalize.orthogonalize [| "F1"; "F2" |] orth_example_matrix in
+  let mkfit beta se =
+    Stress_model.
+      {
+        target_kind = Instrument;
+        target_id = "T";
+        beta_z = beta;
+        beta_orig = beta;
+        se_orig = se;
+        attrib = [| 0.; 0. |];
+        mean_y = 0.;
+        sigma = 0.;
+        r2 = 0.;
+      }
+  in
+  let ma : Stress_model.model =
+    { orth = o; lambda = 0.; fits = [ mkfit [| 1.; 2. |] [| 0.5; 0.0 |] ] }
+  in
+  let mb : Stress_model.model =
+    { orth = o; lambda = 0.; fits = [ mkfit [| 1.3; 2. |] [| 0.5; 0.0 |] ] }
+  in
+  let rows = Stress_validation.beta_churn ma mb in
+  Alcotest.check Alcotest.int "churn-n" 2 (List.length rows);
+  let r0 = List.hd rows in
+  Alcotest.check eps "delta" 0.3 r0.delta;
+  Alcotest.check eps "ratio" 0.6 r0.se_ratio;
+  Alcotest.check eps "ratio-zero-se" 0. (List.nth rows 1).se_ratio
+
+let test_val_smoke () =
+  let dir = "fixtures/mini-v1" in
+  let panel_dir = "fixtures/stress-synthetic-v1" in
+  if
+    Sys.file_exists (Filename.concat dir "marketdata.json")
+    && Sys.file_exists (Filename.concat panel_dir "series_panel.csv")
+  then (
+    let open Yojson.Basic.Util in
+    let manifest =
+      Yojson.Basic.from_file (Filename.concat dir "manifest.json")
+    in
+    let as_of =
+      manifest |> member "as_of" |> to_string |> Calendar.of_string
+    in
+    let holdings =
+      Holdings.holdings_of_file (Filename.concat dir "holdings.json")
+    in
+    let instruments =
+      Refdata.instruments_of_file (Filename.concat dir "instruments.json")
+    in
+    let bundle =
+      Marketdata.bundle_of_file (Filename.concat dir "marketdata.json")
+    in
+    let state = Market.market_state bundle as_of in
+    let book = Pricing.build_book holdings instruments state "EUR" None in
+    let panel = Stress_panel.load_dir panel_dir in
+    let fit =
+      Macro_fit.fit_from_panel panel bundle book ~base_currency:"EUR"
+        ~grid:[ 0.; 0.1; 1. ] ~min_train:250 ~n_folds:3
+    in
+    let bench =
+      Stress_validation.factor_benchmarks panel fit.specs fit.factor_panel
+    in
+    Alcotest.check Alcotest.bool "bench-finite" true
+      (List.for_all
+         (fun (r : Stress_validation.benchmark_row) ->
+           Float.is_finite r.correlation && Float.is_finite r.rms_deviation)
+         bench);
+    let t = Array.length fit.factor_panel.dates in
+    let p = Factors.size fit.factor_panel in
+    let bt =
+      Stress_validation.window_backtest fit.factor_panel fit.targets
+        ~lambda:fit.model.lambda ~window_days:20 ~step_days:20
+        ~min_train:(max (p + 2) (t / 2))
+    in
+    Alcotest.check Alcotest.bool "bt-windows" true (bt.n_windows >= 1);
+    Alcotest.check Alcotest.bool "bt-finite" true
+      (List.for_all
+         (fun (e : Stress_validation.target_error) -> Float.is_finite e.rmse)
+         bt.errors))
+
 let () =
   Alcotest.run "risk-ai"
     [
@@ -3291,5 +3423,9 @@ let () =
           Alcotest.test_case "fit-targets" `Quick test_macro_fit_targets;
           Alcotest.test_case "pg-extract" `Quick test_pg_stress_extract;
           Alcotest.test_case "fit-mini-smoke" `Quick test_macro_fit_mini_smoke;
+          Alcotest.test_case "val-benchmarks" `Quick test_val_benchmarks;
+          Alcotest.test_case "val-window-bt" `Quick test_val_window_backtest;
+          Alcotest.test_case "val-churn" `Quick test_val_churn;
+          Alcotest.test_case "val-smoke" `Quick test_val_smoke;
         ] );
     ]

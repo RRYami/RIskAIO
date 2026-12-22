@@ -36,6 +36,7 @@ scripts live outside the repo.
 | ST3 | Orthogonalization (MGS → `R`, v_j) + ridge betas, expanding-window CV, attribution/diagnostics (`orthogonalize.ml`, `stress_model.ml`) | done |
 | ST4 | Scenario generation S1/S2 + macro→engine translation (`stress.ml`), `spread_shift` pricing channel (D8), `run_engine ?macro_stress` rows | done |
 | ST5 | Config `stress_macro` scenarios, auto-built beta targets + fit pipeline (`macro_fit.ml`), PG normalized persistence (best-effort), `dev stress-fit` CLI | done |
+| ST6 | Validation & governance: factor benchmarks, walk-forward window backtest, beta churn (`stress_validation.ml`), `dev stress-validate`, runbook (`docs/stress-testing.md`) | done |
 
 Oracle parity: the P3–P5 cross-language goldens (`oracle_*.json`) are `universe-v1`
 (currency curves, `face=qty`). Current fixtures are `universe-v2`

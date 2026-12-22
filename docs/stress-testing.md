@@ -1,0 +1,80 @@
+# Macro stress testing — operations & governance (P7)
+
+Companion to the agreed plan (D1–D8) and the panel contract
+(`docs/stress-panel-contract.md`). Implemented phases ST1–ST6; this page is the
+runbook for hierarchy changes, flags, and known limitations.
+
+## Hierarchy changes (governed, versioned)
+
+1. Insert a new `hierarchy_version` row (`H2`, `H3`, …) with the ordered
+   factor list — never update a published version.
+2. If the change adds factors, add `factor_definition`/`factor_membership`
+   rows first (spec version `v2`+ for changed specs; hash in `spec_hash`).
+3. Refit on the full history under the new hierarchy and **restate betas**:
+   beta series are only comparable within one hierarchy version.
+4. Annotate the change point in `factor_model_run.diagnostics`
+   (`change_log` on the hierarchy row). Target cadence: quarterly at most,
+   event-driven preferred. Portfolio composition never reorders the
+   hierarchy — it enters only through targets/exposures.
+
+## Reading the diagnostics
+
+- **`v_j < 0.10`** (`mostly_explained`): the factor's residual after
+  higher-priority factors carries <10% of its variance; its beta is noisy
+  and heavily shrunk. Treat stress contributions attributed to it with care.
+- **Beta churn** (`Stress_validation.beta_churn`): `|beta_new - beta_old| / SE`.
+  Ratios ≫ 1 (say > 3) mean the estimate moved more than sampling noise —
+  investigate regime change before trusting either fit.
+- **Lambda trajectory**: rising CV-selected λ over successive monthly fits
+  signals a deteriorating/noisier factor set (early warning, not an error).
+- **Window backtest** (`dev stress-validate`): walk-forward 20d cumulative
+  prediction errors per target. Large RMSE vs the target's own 20d move
+  scale means the beta model is not carrying signal for that target.
+- **Factor benchmarks**: LEVEL factors should correlate strongly (>0.9) with
+  the tenor-mean diff; SLOPE/CURV are contrasts and are *expected* to
+  correlate weakly with it — that row is a construction smoke check, not a
+  pass/fail for slope/curvature. Single-constituent factors correlate 1.0
+  by construction.
+
+## Scenario semantics worth remembering
+
+- S1 shocks are in **original factor units** (decimal returns/diffs, vol in
+  points). Unspecified factors get conditional-mean completion through the
+  hierarchy — a scenario that shocks only `EQ_WORLD` implicitly moves rates,
+  credit, vol, etc. by their historical regressions. To override, shock the
+  factor explicitly (its specified value then reproduces exactly).
+- `horizon_days` is recorded per scenario (default 1) and validated ≥ 1;
+  shock magnitudes are the caller's responsibility to scale to the horizon.
+  S2 historical windows sum daily changes over the window (linear
+  aggregation, consistent with the beta model).
+- Repriced P&L is authoritative; `beta_pnl` is the linear cross-check. A
+  large gap between them indicates nonlinearity (options, convexity) or
+  residual/idiosyncratic moves the beta model cannot see.
+
+## Known limitations (v1)
+
+- **Synthetic-first data (D3):** all validation so far uses the synthetic
+  panel + mini fixture with unrelated generators; beta magnitudes on that
+  smoke are noise fits. Real-data sign-off waits for the database service
+  vintages (adjusted series, global indices, curves, spreads, vol, futures).
+- **No auto portfolio target** in `macro_fit` (needs per-day repricing);
+  `beta_pnl` rows appear only when a caller appends a Portfolio target.
+- **Uniform vol shift:** `VOL_EQ_VIX` points apply equally to every option
+  underlying (points/100). Per-underlying vol betas are future work.
+- **Credit via curve-level `spread_shift` only** (D8): no per-bond residual
+  shocks, no CDS/single-name event channel, no commodity curve instruments
+  (commodity futures stress through their priced underlying).
+- **PG persistence is best-effort and untested against a live server** in
+  this environment; tables are created by `db/stress.sql` (canonical) or the
+  embedded subset in `lib/api/pg.ml`. The JSONB payload remains the source
+  of truth for reads.
+- **Elastic net deferred** (D6 optional P3b); reverse stress (S3) deferred.
+
+## Validation commands
+
+```bash
+make stress-panel   # regenerate synthetic panel (seed 42)
+dev.exe stress-fit --fixture fixtures/mini-v1 --panel fixtures/stress-synthetic-v1
+dev.exe stress-validate --fixture fixtures/mini-v1 --panel fixtures/stress-synthetic-v1
+make test           # suites: stress-panel/factors/orthogonalize/stress-model/stress-scenarios
+```
