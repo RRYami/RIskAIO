@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # lacaml needs BLAS/LAPACK, zarith needs GMP, and the API library
       # compiles against libpq even though the test suite never opens a

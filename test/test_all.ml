@@ -1248,7 +1248,8 @@ let test_quotes_grid () =
 
 (* Reference: fixtures/ssvi-cal-v1/scipy_reference.json ("from_atm" run),
    generated outside the repo (seed 7, 20bp noise). Found via
-   RISK_AI_FIXTURES or a cwd-relative search; missing file = fail loudly. *)
+   RISK_AI_FIXTURES or a cwd-relative search; missing file = skip, matching
+   the other fixture-gated tests (fixtures/ is gitignored). *)
 (* --- surface constraints --- *)
 
 let sc_exp = [| 0.25; 0.5; 1.0; 2.0 |]
@@ -1986,8 +1987,8 @@ let find_reference () =
     | Some d -> [ Filename.concat d "../ssvi-cal-v1/scipy_reference.json" ]
   in
   let rec go = function
-    | [] -> Alcotest.fail "scipy_reference.json not found"
-    | p :: rest -> if Sys.file_exists p then p else go rest
+    | [] -> None
+    | p :: rest -> if Sys.file_exists p then Some p else go rest
   in
   go (with_env @ cands)
 
@@ -2004,52 +2005,62 @@ let test_optim_rosenbrock () =
   Alcotest.check (Alcotest.float 1e-4) "x1" 1. r.Optim.x.(1)
 
 let test_optim_ssvi_scipy () =
-  let open Yojson.Basic.Util in
-  let j = Yojson.Basic.from_file (find_reference ()) in
-  let exp =
-    j |> member "expiries" |> to_list |> List.map to_number |> Array.of_list
-  and k = j |> member "k_grid" |> to_list |> List.map to_number |> Array.of_list
-  and obs =
-    j |> member "obs_iv" |> to_list
-    |> List.map (fun r -> r |> to_list |> List.map to_number |> Array.of_list)
-    |> Array.of_list
-  in
-  let atm = j |> member "from_atm" in
-  let u0 =
-    atm |> member "u0" |> to_list |> List.map to_number |> Array.of_list
-  in
-  let tight = atm |> member "scipy_nelder_mead_tight" in
-  let ref_fun = tight |> member "fun" |> to_number
-  and ref_u =
-    tight |> member "u" |> to_list |> List.map to_number |> Array.of_list
-  in
-  let obj u =
-    let s = Ssvi.decode exp u in
-    let acc = ref 0. and n = ref 0 in
-    Array.iteri
-      (fun j t ->
+  match find_reference () with
+  | None ->
+      print_endline "skip ssvi-vs-scipy: scipy_reference.json not found";
+      Alcotest.skip ()
+  | Some path ->
+      let open Yojson.Basic.Util in
+      let j = Yojson.Basic.from_file path in
+      let exp =
+        j |> member "expiries" |> to_list |> List.map to_number |> Array.of_list
+      and k =
+        j |> member "k_grid" |> to_list |> List.map to_number |> Array.of_list
+      and obs =
+        j |> member "obs_iv" |> to_list
+        |> List.map (fun r ->
+               r |> to_list |> List.map to_number |> Array.of_list)
+        |> Array.of_list
+      in
+      let atm = j |> member "from_atm" in
+      let u0 =
+        atm |> member "u0" |> to_list |> List.map to_number |> Array.of_list
+      in
+      let tight = atm |> member "scipy_nelder_mead_tight" in
+      let ref_fun = tight |> member "fun" |> to_number
+      and ref_u =
+        tight |> member "u" |> to_list |> List.map to_number |> Array.of_list
+      in
+      let obj u =
+        let s = Ssvi.decode exp u in
+        let acc = ref 0. and n = ref 0 in
         Array.iteri
-          (fun i kk ->
-            let d = Ssvi.iv s ~k:kk ~t -. obs.(j).(i) in
-            acc := !acc +. (d *. d);
-            incr n)
-          k)
-      exp;
-    !acc /. float_of_int !n
-  in
-  (* formula cross-check, independent of our optimizer: OCaml objective
-     evaluated at scipy's optimum reproduces scipy's reported fun *)
-  Alcotest.check (Alcotest.float 1e-12) "formula-matches-scipy" ref_fun
-    (obj ref_u);
-  let r = Optim.nelder_mead ~maxiter:20000 ~xatol:1e-10 ~fatol:1e-14 obj u0 in
-  Alcotest.check Alcotest.bool "converged" true r.Optim.converged;
-  Alcotest.check (Alcotest.float 1e-12) "matches-scipy" ref_fun r.Optim.f;
-  Alcotest.check Alcotest.bool "beats-or-matches" true
-    (r.Optim.f <= ref_fun *. 1.000001);
-  (* decoded optimum is admissible and fits to noise level *)
-  let s = Ssvi.decode exp r.Optim.x in
-  Alcotest.check Alcotest.bool "rho" true (abs_float s.Ssvi.rho < 1.);
-  Alcotest.check Alcotest.bool "rmse-noise-level" true (sqrt r.Optim.f < 0.002)
+          (fun j t ->
+            Array.iteri
+              (fun i kk ->
+                let d = Ssvi.iv s ~k:kk ~t -. obs.(j).(i) in
+                acc := !acc +. (d *. d);
+                incr n)
+              k)
+          exp;
+        !acc /. float_of_int !n
+      in
+      (* formula cross-check, independent of our optimizer: OCaml objective
+         evaluated at scipy's optimum reproduces scipy's reported fun *)
+      Alcotest.check (Alcotest.float 1e-12) "formula-matches-scipy" ref_fun
+        (obj ref_u);
+      let r =
+        Optim.nelder_mead ~maxiter:20000 ~xatol:1e-10 ~fatol:1e-14 obj u0
+      in
+      Alcotest.check Alcotest.bool "converged" true r.Optim.converged;
+      Alcotest.check (Alcotest.float 1e-12) "matches-scipy" ref_fun r.Optim.f;
+      Alcotest.check Alcotest.bool "beats-or-matches" true
+        (r.Optim.f <= ref_fun *. 1.000001);
+      (* decoded optimum is admissible and fits to noise level *)
+      let s = Ssvi.decode exp r.Optim.x in
+      Alcotest.check Alcotest.bool "rho" true (abs_float s.Ssvi.rho < 1.);
+      Alcotest.check Alcotest.bool "rmse-noise-level" true
+        (sqrt r.Optim.f < 0.002)
 
 (* --- ssvi --- *)
 
