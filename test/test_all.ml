@@ -2009,9 +2009,9 @@ let test_optim_ssvi_scipy () =
   | None ->
       print_endline "skip ssvi-vs-scipy: scipy_reference.json not found";
       Alcotest.skip ()
-  | Some path ->
+  | Some ref_path ->
       let open Yojson.Basic.Util in
-      let j = Yojson.Basic.from_file path in
+      let j = Yojson.Basic.from_file ref_path in
       let exp =
         j |> member "expiries" |> to_list |> List.map to_number |> Array.of_list
       and k =
