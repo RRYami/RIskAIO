@@ -3241,7 +3241,7 @@ let test_val_window_backtest_kind_id () =
   in
   let fp = Factors.{ ids = [| "F1"; "F2" |]; dates; values } in
   let y_inst = Array.map (fun r -> (1.5 *. r.(0)) -. (0.5 *. r.(1))) values in
-  let y_fx = Array.map (fun r -> 3.0 *. r.(0)) values in
+  let y_fx = Array.map (fun r -> (3.0 *. r.(0)) +. 0.01) values in
   let targets =
     [
       Stress_model.{ kind = Stress_model.Instrument; id = "T"; y = y_inst };

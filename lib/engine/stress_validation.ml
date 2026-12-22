@@ -109,9 +109,7 @@ let factor_benchmarks (panel : Stress_panel.panel) specs
                   Array.map
                     (fun d ->
                       let s = ref 0. in
-                      List.iter
-                        (fun tbl -> s := !s +. lookup_change tbl d)
-                        tbls;
+                      List.iter (fun tbl -> s := !s +. lookup_change tbl d) tbls;
                       !s /. float_of_int (List.length tbls))
                     fp.dates
                 in
