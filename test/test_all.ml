@@ -3216,6 +3216,136 @@ let test_val_churn () =
   Alcotest.check eps "ratio" 0.6 r0.se_ratio;
   Alcotest.check eps "ratio-zero-se" 0. (List.nth rows 1).se_ratio
 
+let val_rejects what f =
+  match
+    try
+      ignore (f ());
+      None
+    with
+    | Stress_validation.Validation_error _ -> Some ()
+    | Not_found -> Alcotest.fail (what ^ ": raised Not_found")
+  with
+  | Some () -> ()
+  | None -> Alcotest.fail ("accepted bad validation input: " ^ what)
+
+let test_val_window_backtest_kind_id () =
+  let dates =
+    Array.init 24 (fun i ->
+        Calendar.add_business_days (Calendar.of_string "2024-01-02") i)
+  in
+  let values =
+    Array.init 24 (fun i ->
+        let f1 = float_of_int ((i * 7) mod 5 - 2) *. 0.01 in
+        let f2 = float_of_int ((i * 3) mod 7 - 3) *. 0.005 in
+        [| f1; f2 |])
+  in
+  let fp = Factors.{ ids = [| "F1"; "F2" |]; dates; values } in
+  let y_inst = Array.map (fun r -> (1.5 *. r.(0)) -. (0.5 *. r.(1))) values in
+  let y_fx = Array.map (fun r -> 3.0 *. r.(0)) values in
+  let targets =
+    [
+      Stress_model.{ kind = Stress_model.Instrument; id = "T"; y = y_inst };
+      Stress_model.{ kind = Stress_model.Fx; id = "T"; y = y_fx };
+    ]
+  in
+  let bt =
+    Stress_validation.window_backtest fp targets ~lambda:0. ~window_days:5
+      ~step_days:5 ~min_train:10
+  in
+  Alcotest.check Alcotest.int "windows" 2 bt.n_windows;
+  Alcotest.check Alcotest.int "two-kinds" 2 (List.length bt.errors);
+  let find kind =
+    match
+      List.find_opt
+        (fun (e : Stress_validation.target_error) ->
+          e.kind = kind && String.equal e.target_id "T")
+        bt.errors
+    with
+    | Some e -> e
+    | None -> Alcotest.fail "missing target kind for shared id T"
+  in
+  let inst = find Stress_model.Instrument in
+  let fx = find Stress_model.Fx in
+  Alcotest.check Alcotest.int "inst-n" 2 inst.n_windows;
+  Alcotest.check Alcotest.int "fx-n" 2 fx.n_windows;
+  Alcotest.check Alcotest.bool "inst-exact" true (inst.mae < 1e-9);
+  Alcotest.check Alcotest.bool "fx-separate" true (fx.mae > 1e-6)
+
+let test_val_benchmark_missing_date () =
+  let panel_csv =
+    "date,series_id,value,currency,unit\n\
+     2024-01-02,IDX:A,100,USD,index_level\n\
+     2024-01-02,IDX:B,50,EUR,index_level\n\
+     2024-01-03,IDX:B,51,EUR,index_level\n\
+     2024-01-04,IDX:A,121,USD,index_level\n\
+     2024-01-04,IDX:B,55,EUR,index_level\n\
+     2024-01-05,IDX:A,133.1,USD,index_level\n\
+     2024-01-05,IDX:B,60.5,EUR,index_level\n"
+  in
+  let panel =
+    Stress_panel.of_csv_strings ~panel_csv ~meta_csv:fx_meta
+      ~manifest_json:sp_manifest
+  in
+  let spec =
+    {
+      (fx_spec "EQ_US"
+         (Factors.Weighted
+            { constituents = [ "IDX:A"; "IDX:B" ]; weights = [ 0.5; 0.5 ] })
+         Factors.Simple)
+      with
+      calendar = Stress_panel.Union_ffill;
+    }
+  in
+  let fp = Factors.build_panel panel [ spec ] ~hierarchy:[ "EQ_US" ] in
+  val_rejects "missing-benchmark-date" (fun () ->
+      Stress_validation.factor_benchmarks panel [ spec ] fp)
+
+let test_val_pearson_zero_variance () =
+  val_rejects "zero-variance" (fun () ->
+      Stress_validation.pearson [| 1.; 1.; 1. |] [| 0.; 1.; 2. |])
+
+let test_val_nonpositive_level () =
+  let panel_ok = fx_panel_obj () in
+  let spec_simple =
+    fx_spec "EQ_US"
+      (Factors.Weighted { constituents = [ "IDX:A" ]; weights = [ 1. ] })
+      Factors.Simple
+  in
+  let spec_log =
+    fx_spec "EQ_US"
+      (Factors.Weighted { constituents = [ "IDX:A" ]; weights = [ 1. ] })
+      Factors.Log_return
+  in
+  let fp_simple =
+    Factors.build_panel panel_ok [ spec_simple ] ~hierarchy:[ "EQ_US" ]
+  in
+  let fp_log =
+    Factors.build_panel panel_ok [ spec_log ] ~hierarchy:[ "EQ_US" ]
+  in
+  let bad_csv level =
+    "date,series_id,value,currency,unit\n"
+    ^ "2024-01-02,IDX:A,100,USD,index_level\n"
+    ^ Printf.sprintf "2024-01-03,IDX:A,%s,USD,index_level\n" level
+    ^ "2024-01-04,IDX:A,121,USD,index_level\n"
+    ^ "2024-01-05,IDX:A,133.1,USD,index_level\n"
+  in
+  let panel_zero =
+    Stress_panel.of_csv_strings ~panel_csv:(bad_csv "0") ~meta_csv:fx_meta
+      ~manifest_json:sp_manifest
+  in
+  let panel_neg =
+    Stress_panel.of_csv_strings ~panel_csv:(bad_csv "-1") ~meta_csv:fx_meta
+      ~manifest_json:sp_manifest
+  in
+  val_rejects "simple-zero" (fun () ->
+      Stress_validation.factor_benchmarks panel_zero [ spec_simple ] fp_simple);
+  val_rejects "simple-neg" (fun () ->
+      Stress_validation.factor_benchmarks panel_neg [ spec_simple ] fp_simple);
+  val_rejects "log-zero" (fun () ->
+      Stress_validation.factor_benchmarks panel_zero [ spec_log ] fp_log);
+  val_rejects "log-neg" (fun () ->
+      Stress_validation.factor_benchmarks panel_neg [ spec_log ] fp_log)
+
 let test_val_smoke () =
   let dir = "fixtures/mini-v1" in
   let panel_dir = "fixtures/stress-synthetic-v1" in
@@ -3426,6 +3556,14 @@ let () =
           Alcotest.test_case "val-benchmarks" `Quick test_val_benchmarks;
           Alcotest.test_case "val-window-bt" `Quick test_val_window_backtest;
           Alcotest.test_case "val-churn" `Quick test_val_churn;
+          Alcotest.test_case "val-window-bt-kind-id" `Quick
+            test_val_window_backtest_kind_id;
+          Alcotest.test_case "val-missing-date" `Quick
+            test_val_benchmark_missing_date;
+          Alcotest.test_case "val-pearson-zero-var" `Quick
+            test_val_pearson_zero_variance;
+          Alcotest.test_case "val-nonpositive-level" `Quick
+            test_val_nonpositive_level;
           Alcotest.test_case "val-smoke" `Quick test_val_smoke;
         ] );
     ]
