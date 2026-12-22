@@ -31,6 +31,11 @@ scripts live outside the repo.
 | P7d | API/worker/DB persistence (`lib/api`, `bin/api.exe`, `db/runs.sql`) | done |
 | P8 | Bond curves: unified `curve_id` (`SWAP/GOV/ISSUER/RATING`), `face=qty×par`, strict bond terms | done |
 | P9 | Bond analytics: `ytm/mac/mod_ytm/convexity/convexity_eff` (periodic + effective) | done |
+| ST1 | Stress panel contract v1 + synthetic generator + OCaml loader + `db/stress.sql` registry (synthetic-first, plan D1–D8) | done |
+| ST2 | Macro factor construction primitives + 22-factor MVP specs + frozen H1 hierarchy (`lib/engine/factors.ml`) | done |
+| ST3 | Orthogonalization (MGS → `R`, v_j) + ridge betas, expanding-window CV, attribution/diagnostics (`orthogonalize.ml`, `stress_model.ml`) | done |
+| ST4 | Scenario generation S1/S2 + macro→engine translation (`stress.ml`), `spread_shift` pricing channel (D8), `run_engine ?macro_stress` rows | done |
+| ST5 | Config `stress_macro` scenarios, auto-built beta targets + fit pipeline (`macro_fit.ml`), PG normalized persistence (best-effort), `dev stress-fit` CLI | done |
 
 Oracle parity: the P3–P5 cross-language goldens (`oracle_*.json`) are `universe-v1`
 (currency curves, `face=qty`). Current fixtures are `universe-v2`
@@ -52,7 +57,8 @@ make perf-big # scaled probe: ~2000 positions (see PERF.md)
 ## Layout
 
 ```text
-lib/core/    money, calendar, currencies, refdata, marketdata, holdings, csv
+lib/core/    money, calendar, currencies, refdata, marketdata, holdings, csv,
+             stress_panel (macro panel CSV contract loader)
 lib/engine/  config, stats, options, market, pricing, run, backtest,
              ssvi, surface_constraints, quotes, optim, ssvi_calibration,
              pca_latent

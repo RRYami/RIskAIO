@@ -71,10 +71,10 @@ type distribution = Gaussian | Student_t
 
 (** Implied-vol scenario model (SSVI surface shocks).
     - [Frozen]: per-option [sigma] stays at the as-of ATM value (status quo).
-    - [Bootstrap]: historical latent-surface diffs replayed on their own
-      dates (exact equity/vol dependence, requires [surf_fits]).
-    - [Gaussian]: joint Gaussian over market factors and retained latent
-      PCs, Monte Carlo only (requires [surf_fits]). *)
+    - [Bootstrap]: historical latent-surface diffs replayed on their own dates
+      (exact equity/vol dependence, requires [surf_fits]).
+    - [Gaussian]: joint Gaussian over market factors and retained latent PCs,
+      Monte Carlo only (requires [surf_fits]). *)
 type vol_model = Frozen | Bootstrap | Gaussian
 
 type run_config = {
@@ -94,6 +94,7 @@ type run_config = {
   component_confidence : float;
   ucits_limit : float;
   stress : stress_scenario list;
+  stress_macro : Stress.scenario list;
   historical_windows : historical_window list;
   worst_window_days : int;
   chunk_size : int;
@@ -121,6 +122,7 @@ let default =
     component_confidence = 0.99;
     ucits_limit = 0.20;
     stress = starter_library;
+    stress_macro = [];
     historical_windows = [];
     worst_window_days = 20;
     chunk_size = 2_000;
@@ -148,6 +150,15 @@ let validate c =
     invalid_arg "horizons must be >= 1 day";
   if c.curve_pcs < 0 || c.curve_pcs > 12 then
     invalid_arg "curve_pcs must be in 0..12";
+  if
+    List.exists (fun (s : Stress.scenario) -> s.horizon_days < 1) c.stress_macro
+  then invalid_arg "stress_macro horizon_days must be >= 1";
+  if
+    List.length
+      (List.sort_uniq String.compare
+         (List.map (fun (s : Stress.scenario) -> s.id) c.stress_macro))
+    <> List.length c.stress_macro
+  then invalid_arg "stress_macro scenario ids must be unique";
   if c.method_ = Montecarlo && c.n_scenarios < 100 then
     invalid_arg "n_scenarios must be >= 100";
   if c.vol_pcs < 0 then invalid_arg "vol_pcs must be >= 0";
@@ -156,11 +167,11 @@ let validate c =
   | Bootstrap | Gaussian ->
       if c.vol_universe = [] then
         invalid_arg "vol_model needs a non-empty vol_universe");
-  (match c.vol_model with
+  match c.vol_model with
   | Gaussian ->
       if c.method_ <> Montecarlo then
         invalid_arg "Gaussian vol_model needs method=montecarlo"
-  | _ -> ())
+  | _ -> ()
 
 (* --- JSON (mirrors RunConfig.as_json / from_json) --- *)
 
@@ -296,6 +307,8 @@ let to_yojson c =
        ("component_confidence", `Float c.component_confidence);
        ("ucits_limit", `Float c.ucits_limit);
        ("stress", `List (List.map scenario_to_yojson c.stress));
+       ( "stress_macro",
+         `List (List.map Stress.scenario_to_yojson c.stress_macro) );
        ( "historical_windows",
          `List (List.map window_to_yojson c.historical_windows) );
        ("worst_window_days", `Int c.worst_window_days);
@@ -358,6 +371,10 @@ let of_yojson j =
     component_confidence = j |> member "component_confidence" |> to_number;
     ucits_limit = j |> member "ucits_limit" |> to_number;
     stress = j |> member "stress" |> to_list |> List.map scenario_of_yojson;
+    stress_macro =
+      (match j |> member "stress_macro" with
+      | `Null -> []
+      | v -> v |> to_list |> List.map Stress.scenario_of_yojson);
     historical_windows =
       j |> member "historical_windows" |> to_list |> List.map window_of_yojson;
     worst_window_days = j |> member "worst_window_days" |> to_int;
@@ -367,10 +384,7 @@ let of_yojson j =
       (match j |> member "vol_model" with
       | `Null -> Frozen
       | s -> s |> to_string |> vol_model_of_string);
-    vol_pcs =
-      (match j |> member "vol_pcs" with
-      | `Null -> 0
-      | v -> to_int v);
+    vol_pcs = (match j |> member "vol_pcs" with `Null -> 0 | v -> to_int v);
     vol_universe =
       (match j |> member "vol_universe" with
       | `Null -> []

@@ -1,0 +1,260 @@
+(** Macro stress scenarios: generation + translation to engine shocks (agreed
+    plan P4; kinds S1/S2, S3 reverse deferred).
+
+    S1 (hypothetical): the user specifies shocks for a subset of macro factors
+    in original units (the scenario's primaries). Completion walks the frozen
+    hierarchy: in scaled-Z coordinates a specified factor takes exactly its
+    specified value net of higher layers, unspecified factors get
+    conditional-mean completion ([dz = 0] residuals), and the full shock vector
+    is [dx = dz * R]. Specified factors therefore reproduce their input exactly;
+    everything downstream of a primary moves by its hierarchy regression.
+    Adverse/draw residual variants are deferred.
+
+    S2 (historical): [dx] is the sum of daily factor changes over a named window
+    of the factor panel (linear aggregation, consistent with the beta model),
+    then translated identically.
+
+    Translation (D4/D8 conventions, no double-counting): instrument targets
+    become [EQ:] log shocks, FX targets [FX:] shocks, SWAP/GOV curve-tenor
+    targets [IR:] zero-rate shifts, credit-curve targets the pricing
+    [spread_shift] (never IR vectors), portfolio targets only the linear beta
+    P&L cross-check. Vol: [VOL_EQ_VIX] points in [dx] map to a uniform
+    per-underlying sigma shift (points/100) at the call site. *)
+
+exception Stress_error of string
+
+let err fmt = Printf.ksprintf (fun s -> raise (Stress_error s)) fmt
+
+open Risk_core
+
+type scenario_kind = Hypothetical | Historical
+
+let kind_to_string = function
+  | Hypothetical -> "hypothetical"
+  | Historical -> "historical"
+
+type macro_shock = {
+  factor_id : string;
+  value : float;  (** original factor units: decimal return/diff, vol pts *)
+  unit : string;
+}
+
+type scenario = {
+  id : string;
+  label : string;
+  kind : scenario_kind;
+  horizon_days : int;
+  shocks : macro_shock list;
+      (** S1 specified primaries; S2: window window below *)
+  window : (Calendar.date * Calendar.date) option;  (** S2 inclusive window *)
+}
+
+type generated = {
+  dz : float array;  (** scaled-Z coordinates *)
+  dx : float array;  (** full shock vector, original units, hierarchy order *)
+}
+
+let index_of ids id =
+  match Array.find_index (String.equal id) ids with
+  | Some i -> i
+  | None -> err "stress: unknown factor %s" id
+
+(** S1 conditional completion. *)
+let complete (orth : Orthogonalize.t) shocks =
+  let p = Array.length orth.ids in
+  let specified = Array.make p None in
+  List.iter
+    (fun (s : macro_shock) ->
+      let k = index_of orth.ids s.factor_id in
+      if not (Float.is_finite s.value) then
+        err "stress: shock for %s is not finite" s.factor_id;
+      if Option.is_some specified.(k) then
+        err "stress: duplicate shock for factor %s" s.factor_id;
+      specified.(k) <- Some s.value)
+    shocks;
+  let dz = Array.make p 0. in
+  for k = 0 to p - 1 do
+    match specified.(k) with
+    | None -> dz.(k) <- 0.
+    | Some dxk ->
+        let s = ref dxk in
+        for j = 0 to k - 1 do
+          s := !s -. (dz.(j) *. orth.r.(j).(k))
+        done;
+        dz.(k) <- !s /. orth.r.(k).(k)
+  done;
+  { dz; dx = Orthogonalize.z_to_shock orth dz }
+
+(** S2 historical replay: summed daily factor changes over [start, end]. *)
+let historical (fp : Factors.factor_panel) ~start ~end_ =
+  let find d =
+    match Array.find_index (Calendar.equal d) fp.dates with
+    | Some i -> i
+    | None ->
+        err "stress: historical date %s not in factor panel"
+          (Calendar.to_string d)
+  in
+  let lo = find start and hi = find end_ in
+  if hi < lo then err "stress: historical window end before start";
+  let p = Array.length fp.ids in
+  let dx = Array.make p 0. in
+  for i = lo to hi do
+    for j = 0 to p - 1 do
+      dx.(j) <- dx.(j) +. fp.values.(i).(j)
+    done
+  done;
+  dx
+
+let generate (orth : Orthogonalize.t) (fp : Factors.factor_panel)
+    (sc : scenario) =
+  if sc.horizon_days < 1 then err "stress: horizon_days must be >= 1";
+  if
+    Array.length fp.ids <> Array.length orth.ids
+    || not (Array.for_all2 String.equal fp.ids orth.ids)
+  then
+    err "stress: factor panel / model hierarchy mismatch (ids or order differ)";
+  match sc.kind with
+  | Hypothetical -> complete orth sc.shocks
+  | Historical -> (
+      match sc.window with
+      | None -> err "stress: scenario %s is historical but has no window" sc.id
+      | Some (start, end_) ->
+          let dx = historical fp ~start ~end_ in
+          { dz = Orthogonalize.shock_to_z orth dx; dx })
+
+(* --- translation --- *)
+
+type translated = {
+  engine_shocks : (string * float) list;
+      (** "EQ:<id>" | "FX:<ccy>" | "IR:<curve>:<tenor>" *)
+  spread_shift : (string * float) list;  (** curve_id -> decimal shift *)
+  beta_pnl : (string * float) list;  (** target_id -> linear beta P&L *)
+  vol_points : float;  (** ΔVOL_EQ_VIX in points, 0 if factor absent *)
+}
+
+let is_credit_curve curve_id =
+  (String.length curve_id >= 7 && String.sub curve_id 0 7 = "ISSUER:")
+  || (String.length curve_id >= 7 && String.sub curve_id 0 7 = "RATING:")
+
+let curve_of_tenor_target target_id =
+  match String.rindex_opt target_id ':' with
+  | Some i -> String.sub target_id 0 i
+  | None -> target_id
+
+let translate (model : Stress_model.model) dx =
+  let ids = model.orth.ids in
+  if Array.length dx <> Array.length ids then err "stress: dx width mismatch";
+  let vol_points =
+    match Array.find_index (String.equal "VOL_EQ_VIX") ids with
+    | Some k -> dx.(k)
+    | None -> 0.
+  in
+  let engine = ref [] and pnl = ref [] in
+  let spread_map = Hashtbl.create 16 in
+  let add_spread curve v =
+    let cur = Hashtbl.find_opt spread_map curve |> Option.value ~default:0. in
+    Hashtbl.replace spread_map curve (cur +. v)
+  in
+  List.iter
+    (fun (fit : Stress_model.fit) ->
+      let v = Stress_model.predict_pnl fit dx in
+      pnl := (fit.target_id, v) :: !pnl;
+      match fit.target_kind with
+      | Stress_model.Instrument ->
+          engine := ("EQ:" ^ fit.target_id, v) :: !engine
+      | Stress_model.Fx -> engine := ("FX:" ^ fit.target_id, v) :: !engine
+      | Stress_model.Curve_tenor ->
+          let curve_id = curve_of_tenor_target fit.target_id in
+          if is_credit_curve curve_id then
+            (* D8: credit curves price via spread_shift, never IR vectors.
+                Stray tenor targets on one credit curve are summed into the
+                same key; callers should pre-aggregate into one curve target. *)
+            add_spread curve_id v
+          else engine := ("IR:" ^ fit.target_id, v) :: !engine
+      | Stress_model.Credit_curve -> add_spread fit.target_id v
+      | Stress_model.Portfolio -> ())
+    model.fits;
+  let spread =
+    Hashtbl.to_seq spread_map |> List.of_seq
+    |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+  in
+  {
+    engine_shocks = List.rev !engine;
+    spread_shift = spread;
+    beta_pnl = List.rev !pnl;
+    vol_points;
+  }
+
+(** Engine shock vector aligned with [factor_names]. Translated names not
+    present in the engine factor set are a loud error (target/book drift). *)
+let to_engine_vector (tr : translated) factor_names =
+  let vec = Array.make (Array.length factor_names) 0. in
+  List.iter
+    (fun (name, v) ->
+      match Array.find_index (String.equal name) factor_names with
+      | Some j -> vec.(j) <- vec.(j) +. v
+      | None -> err "stress: translated shock %s not in engine factors" name)
+    tr.engine_shocks;
+  vec
+
+let generated_to_translated model gen = translate model gen.dx
+
+(* --- JSON (scenario definitions carry in config/API payloads, P6) --- *)
+
+open Yojson.Basic.Util
+
+let shock_to_yojson (s : macro_shock) =
+  `Assoc
+    [
+      ("factor_id", `String s.factor_id);
+      ("value", `Float s.value);
+      ("unit", `String s.unit);
+    ]
+
+let shock_of_yojson j =
+  {
+    factor_id = j |> member "factor_id" |> to_string;
+    value = j |> member "value" |> to_number;
+    unit = j |> member "unit" |> to_string;
+  }
+
+let scenario_to_yojson (sc : scenario) =
+  `Assoc
+    [
+      ("id", `String sc.id);
+      ("label", `String sc.label);
+      ("kind", `String (kind_to_string sc.kind));
+      ("horizon_days", `Int sc.horizon_days);
+      ("shocks", `List (List.map shock_to_yojson sc.shocks));
+      ( "window",
+        match sc.window with
+        | None -> `Null
+        | Some (a, b) ->
+            `List
+              [ `String (Calendar.to_string a); `String (Calendar.to_string b) ]
+      );
+    ]
+
+let scenario_of_yojson j =
+  let kind =
+    match j |> member "kind" |> to_string with
+    | "hypothetical" -> Hypothetical
+    | "historical" -> Historical
+    | s -> err "stress: unknown scenario kind %S" s
+  in
+  let window =
+    match j |> member "window" with
+    | `Null -> None
+    | `List [ `String a; `String b ] ->
+        Some (Calendar.of_string a, Calendar.of_string b)
+    | _ -> err "stress: bad window in scenario JSON"
+  in
+  {
+    id = j |> member "id" |> to_string;
+    label = j |> member "label" |> to_string;
+    kind;
+    horizon_days =
+      (match j |> member "horizon_days" with `Null -> 1 | v -> to_int v);
+    shocks = j |> member "shocks" |> to_list |> List.map shock_of_yojson;
+    window;
+  }

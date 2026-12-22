@@ -501,15 +501,145 @@ let cmd_bench rest =
   | None -> Printf.printf "peak_rss: n/a (non-Linux?)\n"
   | Some kb -> Printf.printf "peak_rss: %d MB\n" (kb / 1024)
 
+(* --- stress-fit: macro factor fit + scenario repricing (P6 playground) --- *)
+
+let parse_scenario_arg s =
+  let shocks =
+    s |> String.split_on_char ',' |> List.filter_map (fun kv ->
+        match String.split_on_char '=' kv with
+        | [ fid; v ] ->
+            Some
+              Stress.
+                {
+                  factor_id = String.trim fid;
+                  value = float_of_string (String.trim v);
+                  unit = "factor_units";
+                }
+        | _ -> None)
+  in
+  Stress.
+    {
+      id = "CLI_MACRO";
+      label = "CLI macro scenario";
+      kind = Stress.Hypothetical;
+      horizon_days = 1;
+      shocks;
+      window = None;
+    }
+
+let cmd_stress_fit rest =
+  let dir = ref "" and panel_dir = ref "" and base = ref "EUR"
+  and scenarios_s = ref "" in
+  Arg.parse_argv
+    (Array.of_list ("stress-fit" :: rest))
+    [
+      ("--fixture", Arg.Set_string dir, "DIR fixture directory");
+      ("--panel", Arg.Set_string panel_dir, "DIR stress panel vintage directory");
+      ("--base", Arg.Set_string base, "CCY base currency (def EUR)");
+      ( "--scenarios",
+        Arg.Set_string scenarios_s,
+        "F1=v,F2=v macro shocks (def: built-in risk-off)" );
+    ]
+    (fun _ -> ())
+    "dev stress-fit --fixture DIR --panel DIR [--base CCY] [--scenarios ..]";
+  if !dir = "" || !panel_dir = "" then (
+    prerr_endline "dev stress-fit --fixture DIR --panel DIR [--base CCY]";
+    exit 2);
+  let holdings, instruments, bundle, config, as_of = load_fixture !dir in
+  let state = Market.market_state bundle as_of in
+  let book = Pricing.build_book holdings instruments state !base None in
+  let panel = Stress_panel.load_dir !panel_dir in
+  let fit =
+    Macro_fit.fit_from_panel_defaults panel bundle book
+      ~base_currency:!base
+  in
+  let fp = fit.factor_panel in
+  Printf.printf "stress fit: p=%d window=%s..%s targets=%d lambda=%g\n"
+    (Factors.size fp)
+    (Calendar.to_string fp.dates.(0))
+    (Calendar.to_string fp.dates.(Array.length fp.dates - 1))
+    (List.length fit.targets) fit.model.lambda;
+  List.iter
+    (fun (f : Stress_model.fit) ->
+      let ranked =
+        Array.mapi (fun j b -> (j, b)) f.beta_orig |> Array.to_list
+        |> List.sort (fun (_, a) (_, b) ->
+               Float.compare (abs_float b) (abs_float a))
+        |> List.filteri (fun i _ -> i < 3)
+      in
+      Printf.printf "  %-14s %-28s %s\n"
+        (Stress_model.kind_to_string f.target_kind)
+        f.target_id
+        (String.concat "  "
+           (List.map
+              (fun (j, b) ->
+                Printf.sprintf "%s=%+.4g" fp.ids.(j) b)
+              ranked)))
+    fit.model.fits;
+  let flagged =
+    Stress_model.diagnostics fit.model
+    |> List.filter_map (fun (d : Stress_model.factor_diag) ->
+           if d.mostly_explained then
+             Some (Printf.sprintf "%s(v=%.3f)" d.factor_id d.v_j)
+           else None)
+  in
+  Printf.printf "  mostly-explained (v<0.10): %s\n"
+    (match flagged with [] -> "none" | _ -> String.concat " " flagged);
+  let scenario =
+    if !scenarios_s = "" then
+      Stress.
+        {
+          id = "RISK_OFF_MACRO";
+          label = "CLI risk-off";
+          kind = Stress.Hypothetical;
+          horizon_days = 1;
+          shocks =
+            [
+              { factor_id = "EQ_WORLD"; value = -0.15; unit = "simple_return" };
+              { factor_id = "RATE_USD_LEVEL"; value = -0.005; unit = "diff" };
+              { factor_id = "CRED_IG"; value = 0.0015; unit = "diff" };
+              { factor_id = "CRED_HY"; value = 0.004; unit = "diff" };
+              { factor_id = "VOL_EQ_VIX"; value = 10.; unit = "vol_pts" };
+            ];
+          window = None;
+        }
+    else parse_scenario_arg !scenarios_s
+  in
+  let inputs : Run.engine_inputs =
+    {
+      holdings;
+      instruments;
+      bundle;
+      as_of;
+      base_currency = !base;
+      row_portfolios = None;
+      surf_fits = [];
+    }
+  in
+  let config = { config with Config.stress_macro = [ scenario ] } in
+  let res =
+    Run.run_engine inputs config
+      ~macro_stress:(Some (Macro_fit.to_run_macro fit))
+      ()
+  in
+  List.iter
+    (fun (r : Run.result_row) ->
+      if String.equal r.view "stress" then
+        Printf.printf "stress %-16s %-12s %14.2f %s\n"
+          (Option.value r.key ~default:"") r.measure r.value
+          (Option.value r.value_currency ~default:"ccy"))
+    res.rows
+
 let usage =
   "dev: engine playground (non-production diagnostics)\n\
-   usage: dev (book|price|option|bench-run) [opts]\n\
+   usage: dev (book|price|option|bench-run|stress-fit) [opts]\n\
   \  book --fixture DIR [--base CCY]\n\
   \  price --fixture DIR --id IID [--spot-bump F] [--vol-bump V] [--horizon N] \
    [--base CCY]\n\
   \  option --style european|american --right call|put --spot S --strike K \
    --years T [--rate R] [--div Q] [--vol SIG | --price P]\n\
-  \  bench-run --fixture DIR [--mc N] [--base CCY]"
+  \  bench-run --fixture DIR [--mc N] [--base CCY]\n\
+  \  stress-fit --fixture DIR --panel DIR [--base CCY] [--scenarios F1=v,...]"
 
 let () =
   match Array.to_list Sys.argv with
@@ -517,6 +647,7 @@ let () =
   | _ :: "price" :: rest -> cmd_price rest
   | _ :: "option" :: rest -> cmd_option rest
   | _ :: "bench-run" :: rest -> cmd_bench rest
+  | _ :: "stress-fit" :: rest -> cmd_stress_fit rest
   | _ ->
       prerr_endline usage;
       exit 2

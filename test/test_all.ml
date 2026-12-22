@@ -120,15 +120,15 @@ let test_taxonomy_rejects () =
       | None -> ()
       | Some _ -> Alcotest.fail ("accepted gov bond without " ^ drop))
     [ "country"; "issuer"; "issuer_rating"; "bond_rating"; "issue_date" ];
-  (match
-     try
-       Some
-         (Refdata.validate_terms Refdata.Corp_bond
-            (List.filter (fun (k, _) -> k <> "par_value") gov_base))
-     with Invalid_argument _ -> None
-   with
+  match
+    try
+      Some
+        (Refdata.validate_terms Refdata.Corp_bond
+           (List.filter (fun (k, _) -> k <> "par_value") gov_base))
+    with Invalid_argument _ -> None
+  with
   | None -> ()
-  | Some _ -> Alcotest.fail "accepted bond without par_value/notional")
+  | Some _ -> Alcotest.fail "accepted bond without par_value/notional"
 
 (* --- calendar --- *)
 
@@ -513,7 +513,8 @@ let bond_test_state ?(with_issuer = true) () =
     @ bond_test_grid "SWAP:USD" 0.035
     @ bond_test_grid "GOV:DE:EUR" 0.0202
     @ bond_test_grid "RATING:BBB:USD" 0.047
-    @ (if with_issuer then bond_test_grid "ISSUER:US energy co 0:USD" 0.05 else [])
+    @
+    if with_issuer then bond_test_grid "ISSUER:US energy co 0:USD" 0.05 else []
   in
   let bundle : Marketdata.bundle =
     {
@@ -598,8 +599,10 @@ let test_bond_gov_curve () =
   let state = bond_test_state () in
   let inst = bond_inst "GOV1" Refdata.Gov_bond "EUR" (gov_terms ()) in
   let book =
-    Pricing.build_book [ holding "GOV1" "10" ] [ ("GOV1", inst) ] state "EUR"
-      None
+    Pricing.build_book
+      [ holding "GOV1" "10" ]
+      [ ("GOV1", inst) ]
+      state "EUR" None
   in
   match book.Pricing.bonds with
   | [ b ] ->
@@ -615,8 +618,8 @@ let test_bond_issuer_preferred () =
   in
   match book.Pricing.bonds with
   | [ b ] ->
-      Alcotest.check Alcotest.string "issuer-curve"
-        "ISSUER:US energy co 0:USD" b.Pricing.curve;
+      Alcotest.check Alcotest.string "issuer-curve" "ISSUER:US energy co 0:USD"
+        b.Pricing.curve;
       Alcotest.check (Alcotest.float 1e-12) "corp-face" 500. b.Pricing.face
   | _ -> Alcotest.fail "expected one corp bond"
 
@@ -669,8 +672,10 @@ let test_bond_no_curve_fails () =
   match
     try
       Some
-        (Pricing.build_book [ holding "C1" "5" ] [ ("C1", inst) ] state "EUR"
-           None)
+        (Pricing.build_book
+           [ holding "C1" "5" ]
+           [ ("C1", inst) ]
+           state "EUR" None)
     with Pricing.Book_error _ -> None
   with
   | None -> ()
@@ -689,12 +694,13 @@ let test_bond_gov_uses_gov_not_swap () =
     !acc
   in
   let zg, zs = (z_of gov_grid, z_of swap_grid) in
-  Alcotest.check Alcotest.bool "curves-differ" true
-    (abs_float (zg -. zs) > 1e-9);
+  Alcotest.check Alcotest.bool "curves-differ" true (abs_float (zg -. zs) > 1e-9);
   let inst = bond_inst "GOV1" Refdata.Gov_bond "EUR" (gov_terms ()) in
   let book =
-    Pricing.build_book [ holding "GOV1" "1" ] [ ("GOV1", inst) ] state "EUR"
-      None
+    Pricing.build_book
+      [ holding "GOV1" "1" ]
+      [ ("GOV1", inst) ]
+      state "EUR" None
   in
   let b = List.hd book.Pricing.bonds in
   Alcotest.check Alcotest.string "uses-gov" "GOV:DE:EUR" b.Pricing.curve
@@ -710,8 +716,7 @@ let test_bond_ytm_par () =
   Alcotest.check (Alcotest.float 1e-9) "mod" (mac /. 1.05) modv;
   Alcotest.check Alcotest.bool "conv-pos" true (conv > 0.);
   (* roundtrip: price at solved y must be par *)
-  Alcotest.check (Alcotest.float 1e-9)
-    "price-roundtrip" 1.
+  Alcotest.check (Alcotest.float 1e-9) "price-roundtrip" 1.
     (Pricing.bond_price_at_y times cfs 1 y)
 
 let test_bond_ytm_zero () =
@@ -731,7 +736,8 @@ let test_bond_ytm_fixtures () =
   let gov = bond_inst "GOV1" Refdata.Gov_bond "EUR" (gov_terms ()) in
   let corp = bond_inst "C1" Refdata.Corp_bond "USD" (corp_terms ()) in
   let book =
-    Pricing.build_book [ holding "GOV1" "10"; holding "C1" "5" ]
+    Pricing.build_book
+      [ holding "GOV1" "10"; holding "C1" "5" ]
       [ ("GOV1", gov); ("C1", corp) ]
       state "EUR" None
   in
@@ -739,9 +745,7 @@ let test_bond_ytm_fixtures () =
   let ir_names =
     List.concat_map
       (fun cid ->
-        List.map
-          (fun (tenor, _) -> "IR:" ^ cid ^ ":" ^ tenor)
-          Marketdata.tenors)
+        List.map (fun (tenor, _) -> "IR:" ^ cid ^ ":" ^ tenor) Marketdata.tenors)
       curve_ids
   in
   let names = Array.of_list ([ "FX:USD" ] @ ir_names) in
@@ -774,8 +778,7 @@ let test_bond_ytm_fixtures () =
       let y = e.Pricing.ytm.(b.pos) in
       Alcotest.check Alcotest.bool "ytm-finite" true (Float.is_finite y);
       Alcotest.check Alcotest.bool "mac-range" true
-        (e.Pricing.mac.(b.pos) > 0.
-        && e.Pricing.mac.(b.pos) < 30.);
+        (e.Pricing.mac.(b.pos) > 0. && e.Pricing.mac.(b.pos) < 30.);
       Alcotest.check Alcotest.bool "mod-lt-mac" true
         (e.Pricing.mod_ytm.(b.pos) <= e.Pricing.mac.(b.pos));
       Alcotest.check Alcotest.bool "conv-pos" true
@@ -2111,6 +2114,1027 @@ let test_ssvi_roundtrip () =
   Alcotest.check eps "rho" s.Ssvi.rho s2.Ssvi.rho;
   Alcotest.check eps "eta" s.Ssvi.eta s2.Ssvi.eta
 
+(* --- stress panel (contract v1 loader) --- *)
+
+let sp_meta_csv =
+  "series_id,name,family,currency,unit,freq,adjustment,source,quote_convention\n\
+   IDX:A,A index,equity_index,USD,index_level,D,synthetic,test,\n\
+   IDX:B,B index,equity_index,EUR,index_level,D,synthetic,test,\n"
+
+let sp_panel_csv =
+  "date,series_id,value,currency,unit\n\
+   2024-01-02,IDX:A,100,USD,index_level\n\
+   2024-01-02,IDX:B,50,EUR,index_level\n\
+   2024-01-03,IDX:A,110,USD,index_level\n\
+   2024-01-04,IDX:A,121,USD,index_level\n\
+   2024-01-04,IDX:B,55,EUR,index_level\n"
+
+let sp_manifest = {|{"contract_version":1,"vintage":"test-v1"}|}
+
+let sp_panel () =
+  Stress_panel.of_csv_strings ~panel_csv:sp_panel_csv ~meta_csv:sp_meta_csv
+    ~manifest_json:sp_manifest
+
+let sp_rejects what f =
+  match
+    try
+      ignore (f ());
+      None
+    with Stress_panel.Panel_error _ -> Some ()
+  with
+  | Some () -> ()
+  | None -> Alcotest.fail ("accepted bad panel: " ^ what)
+
+let test_sp_load_align () =
+  let p = sp_panel () in
+  Alcotest.check Alcotest.string "vintage" "test-v1" p.Stress_panel.vintage;
+  Alcotest.check
+    (Alcotest.list Alcotest.string)
+    "ids" [ "IDX:A"; "IDX:B" ]
+    (Stress_panel.series_ids p);
+  let dates, mat =
+    Stress_panel.aligned p [ "IDX:A"; "IDX:B" ]
+      ~policy:Stress_panel.Intersection
+  in
+  Alcotest.check Alcotest.int "intersection-n" 2 (Array.length dates);
+  Alcotest.check eps "a0" 100. mat.(0).(0);
+  Alcotest.check eps "b1" 55. mat.(1).(1);
+  let dates, mat =
+    Stress_panel.aligned p [ "IDX:A"; "IDX:B" ] ~policy:Stress_panel.Union_ffill
+  in
+  Alcotest.check Alcotest.int "union-n" 3 (Array.length dates);
+  Alcotest.check eps "ffill" 50. mat.(1).(1);
+  Alcotest.check eps "union-last" 55. mat.(2).(1)
+
+let test_sp_rejects () =
+  let mk panel_csv =
+   fun () ->
+    Stress_panel.of_csv_strings ~panel_csv ~meta_csv:sp_meta_csv
+      ~manifest_json:sp_manifest
+  in
+  sp_rejects "duplicate"
+    (mk (sp_panel_csv ^ "2024-01-02,IDX:A,101,USD,index_level\n"));
+  sp_rejects "unknown-series"
+    (mk
+       "date,series_id,value,currency,unit\n\
+        2024-01-02,IDX:Z,1,USD,index_level\n");
+  sp_rejects "nan"
+    (mk
+       "date,series_id,value,currency,unit\n\
+        2024-01-02,IDX:A,nan,USD,index_level\n");
+  sp_rejects "ccy-mismatch"
+    (mk
+       "date,series_id,value,currency,unit\n\
+        2024-01-02,IDX:A,1,EUR,index_level\n");
+  sp_rejects "version2" (fun () ->
+      Stress_panel.of_csv_strings ~panel_csv:sp_panel_csv ~meta_csv:sp_meta_csv
+        ~manifest_json:{|{"contract_version":2,"vintage":"x"}|});
+  sp_rejects "leading-gap" (fun () ->
+      let p' =
+        Stress_panel.of_csv_strings
+          ~panel_csv:
+            "date,series_id,value,currency,unit\n\
+             2024-01-02,IDX:A,100,USD,index_level\n\
+             2024-01-03,IDX:B,50,EUR,index_level\n"
+          ~meta_csv:sp_meta_csv ~manifest_json:sp_manifest
+      in
+      Stress_panel.aligned p' [ "IDX:A"; "IDX:B" ]
+        ~policy:Stress_panel.Union_ffill)
+
+let test_sp_synthetic_smoke () =
+  let dir = "fixtures/stress-synthetic-v1" in
+  if Sys.file_exists (Filename.concat dir "series_panel.csv") then (
+    let p = Stress_panel.load_dir dir in
+    let ids = Stress_panel.series_ids p in
+    Alcotest.check Alcotest.bool "many-series" true (List.length ids >= 30);
+    Alcotest.check Alcotest.bool "has-spx" true (List.mem "IDX:SPX" ids);
+    let dates, mat =
+      Stress_panel.aligned p
+        [ "IDX:SPX"; "IDX:SXXP"; "VOL:VIX" ]
+        ~policy:Stress_panel.Intersection
+    in
+    Alcotest.check Alcotest.bool "aligned-rows" true (Array.length dates > 500);
+    Alcotest.check Alcotest.bool "finite" true
+      (let ok = ref true in
+       Array.iter
+         (fun r ->
+           Array.iter (fun v -> if not (Float.is_finite v) then ok := false) r)
+         mat;
+       !ok))
+
+(* --- macro factors (P2 primitives) --- *)
+
+let eps9 = Alcotest.float 1e-9
+
+let fx_meta =
+  "series_id,name,family,currency,unit,freq,adjustment,source,quote_convention\n\
+   IDX:A,A,equity_index,USD,index_level,D,synthetic,test,\n\
+   IDX:B,B,equity_index,EUR,index_level,D,synthetic,test,\n\
+   YLD:X:S,X short,rates,USD,yield,D,synthetic,test,\n\
+   YLD:X:L,X long,rates,USD,yield,D,synthetic,test,\n\
+   SPRD:S,S,credit,USD,spread,D,synthetic,test,\n\
+   VOL:V,V,vol,USD,vol_pct,D,synthetic,test,\n\
+   VOL:W,W,vol,USD,vol_pct,D,synthetic,test,\n"
+
+let fx_panel =
+  let rows =
+    [
+      ( "2024-01-02",
+        [
+          ("IDX:A", "100", "USD", "index_level");
+          ("IDX:B", "50", "EUR", "index_level");
+          ("YLD:X:S", "0.010", "USD", "yield");
+          ("YLD:X:L", "0.020", "USD", "yield");
+          ("SPRD:S", "0.010", "USD", "spread");
+          ("VOL:V", "10", "USD", "vol_pct");
+          ("VOL:W", "20", "USD", "vol_pct");
+        ] );
+      ( "2024-01-03",
+        [
+          ("IDX:A", "110", "USD", "index_level");
+          ("IDX:B", "50", "EUR", "index_level");
+          ("YLD:X:S", "0.011", "USD", "yield");
+          ("YLD:X:L", "0.022", "USD", "yield");
+          ("SPRD:S", "0.012", "USD", "spread");
+          ("VOL:V", "12", "USD", "vol_pct");
+          ("VOL:W", "40", "USD", "vol_pct");
+        ] );
+      ( "2024-01-04",
+        [
+          ("IDX:A", "121", "USD", "index_level");
+          ("IDX:B", "55", "EUR", "index_level");
+          ("YLD:X:S", "0.013", "USD", "yield");
+          ("YLD:X:L", "0.026", "USD", "yield");
+          ("SPRD:S", "0.015", "USD", "spread");
+          ("VOL:V", "11", "USD", "vol_pct");
+          ("VOL:W", "22", "USD", "vol_pct");
+        ] );
+      ( "2024-01-05",
+        [
+          ("IDX:A", "133.1", "USD", "index_level");
+          ("IDX:B", "60.5", "EUR", "index_level");
+          ("YLD:X:S", "0.012", "USD", "yield");
+          ("YLD:X:L", "0.024", "USD", "yield");
+          ("SPRD:S", "0.014", "USD", "spread");
+          ("VOL:V", "15", "USD", "vol_pct");
+          ("VOL:W", "45", "USD", "vol_pct");
+        ] );
+    ]
+  in
+  "date,series_id,value,currency,unit\n"
+  ^ String.concat ""
+      (List.concat_map
+         (fun (d, cells) ->
+           List.map
+             (fun (sid, v, ccy, unit) ->
+               Printf.sprintf "%s,%s,%s,%s,%s\n" d sid v ccy unit)
+             cells)
+         rows)
+
+let fx_panel_obj () =
+  Stress_panel.of_csv_strings ~panel_csv:fx_panel ~meta_csv:fx_meta
+    ~manifest_json:sp_manifest
+
+let fx_spec id construct ret_type = Factors.spec_of id "test" construct ret_type
+
+let fx_rejects what f =
+  match
+    try
+      ignore (f ());
+      None
+    with Factors.Factor_error _ -> Some ()
+  with
+  | Some () -> ()
+  | None -> Alcotest.fail ("accepted bad factor spec: " ^ what)
+
+let test_fx_weighted () =
+  let p = fx_panel_obj () in
+  let spec =
+    fx_spec "F1"
+      (Factors.Weighted
+         { constituents = [ "IDX:A"; "IDX:B" ]; weights = [ 0.5; 0.5 ] })
+      Factors.Simple
+  in
+  let dates, col = Factors.build_one p spec in
+  Alcotest.check Alcotest.int "n" 3 (Array.length dates);
+  Alcotest.check eps "w0" 0.05 col.(0);
+  Alcotest.check eps "w1" 0.1 col.(1);
+  Alcotest.check eps "w2" 0.1 col.(2);
+  let spec_log =
+    fx_spec "F1"
+      (Factors.Weighted { constituents = [ "IDX:A" ]; weights = [ 2. ] })
+      Factors.Log_return
+  in
+  let _, col = Factors.build_one p spec_log in
+  Alcotest.check eps "log-norm-weights" (Float.log 1.1) col.(0)
+
+let test_fx_curve_pc () =
+  let p = fx_panel_obj () in
+  let spec =
+    fx_spec "F1"
+      (Factors.Curve_pc { series_ids = [ "YLD:X:S"; "YLD:X:L" ]; pc_index = 0 })
+      Factors.Diff
+  in
+  let _, col = Factors.build_one p spec in
+  (* diffs [1,2,-1]bp and [2,4,-2]bp: PC1 = (1,2)/sqrt(5), scores = d * sqrt(5) *)
+  Alcotest.check eps9 "pc0" (0.001 *. sqrt 5.) col.(0);
+  Alcotest.check eps9 "pc1" (0.002 *. sqrt 5.) col.(1);
+  Alcotest.check eps9 "pc2" (-0.001 *. sqrt 5.) col.(2);
+  fx_rejects "pc-oob" (fun () ->
+      Factors.build_one p
+        (fx_spec "F1"
+           (Factors.Curve_pc { series_ids = [ "YLD:X:S" ]; pc_index = 1 })
+           Factors.Diff))
+
+let test_fx_diff_ratio_lag_z () =
+  let p = fx_panel_obj () in
+  let _, col =
+    Factors.build_one p
+      (fx_spec "F1" (Factors.Diff_series "SPRD:S") Factors.Diff)
+  in
+  Alcotest.check eps "d0" 0.002 col.(0);
+  Alcotest.check eps "d2" (-0.001) col.(2);
+  let _, col =
+    Factors.build_one p
+      (fx_spec "F1"
+         (Factors.Ratio_series { numerator = "VOL:V"; denominator = "VOL:W" })
+         Factors.Diff)
+  in
+  Alcotest.check eps "r0" 0.5 col.(0);
+  Alcotest.check eps9 "r3" (15. /. 45.) col.(3);
+  let base = fx_spec "F1" (Factors.Diff_series "SPRD:S") Factors.Diff in
+  let _, col_lag = Factors.build_one p { base with lag = 1 } in
+  Alcotest.check Alcotest.int "lag-n" 2 (Array.length col_lag);
+  Alcotest.check eps "lag0" 0.003 col_lag.(0);
+  let _, col_z = Factors.build_one p { base with zscore = true } in
+  let mean = Array.fold_left ( +. ) 0. col_z /. 3. in
+  Alcotest.check eps9 "z-mean" 0. mean
+
+let test_fx_rejects () =
+  let p = fx_panel_obj () in
+  fx_rejects "weights-mismatch" (fun () ->
+      Factors.build_one p
+        (fx_spec "F1"
+           (Factors.Weighted
+              { constituents = [ "IDX:A"; "IDX:B" ]; weights = [ 1. ] })
+           Factors.Simple));
+  fx_rejects "weights-zero-sum" (fun () ->
+      Factors.build_one p
+        (fx_spec "F1"
+           (Factors.Weighted { constituents = [ "IDX:A" ]; weights = [ 0. ] })
+           Factors.Simple));
+  fx_rejects "weighted-diff" (fun () ->
+      Factors.build_one p
+        (fx_spec "F1"
+           (Factors.Weighted { constituents = [ "IDX:A" ]; weights = [ 1. ] })
+           Factors.Diff));
+  fx_rejects "not-in-hierarchy" (fun () ->
+      Factors.build_panel p
+        [ fx_spec "NOPE" (Factors.Diff_series "SPRD:S") Factors.Diff ]
+        ~hierarchy:[ "F1" ]);
+  fx_rejects "duplicate-ids" (fun () ->
+      Factors.build_panel p
+        [
+          fx_spec "F1" (Factors.Diff_series "SPRD:S") Factors.Diff;
+          fx_spec "F1" (Factors.Diff_series "VOL:V") Factors.Diff;
+        ]
+        ~hierarchy:[ "F1" ])
+
+let test_fx_build_panel_order () =
+  let p = fx_panel_obj () in
+  let fp =
+    Factors.build_panel p
+      [
+        fx_spec "F2"
+          (Factors.Weighted
+             { constituents = [ "IDX:A"; "IDX:B" ]; weights = [ 0.5; 0.5 ] })
+          Factors.Simple;
+        fx_spec "F1" (Factors.Diff_series "SPRD:S") Factors.Diff;
+      ]
+      ~hierarchy:[ "F1"; "F2" ]
+  in
+  Alcotest.check
+    (Alcotest.array Alcotest.string)
+    "order" [| "F1"; "F2" |] fp.ids;
+  Alcotest.check Alcotest.int "n" 3 (Array.length fp.dates);
+  Alcotest.check eps "f1c0" 0.002 fp.values.(0).(0);
+  Alcotest.check eps "f2c0" 0.05 fp.values.(0).(1)
+
+let test_fx_mvp_smoke () =
+  let dir = "fixtures/stress-synthetic-v1" in
+  if Sys.file_exists (Filename.concat dir "series_panel.csv") then (
+    let panel = Stress_panel.load_dir dir in
+    let fp =
+      Factors.build_panel panel Factors.mvp_specs
+        ~hierarchy:Factors.h1_hierarchy
+    in
+    Alcotest.check Alcotest.int "mvp-p" 22 (Factors.size fp);
+    Alcotest.check Alcotest.string "first" "EQ_WORLD" fp.ids.(0);
+    Alcotest.check Alcotest.bool "has-curv" true
+      (Array.exists (String.equal "RATE_JPY_CURV") fp.ids);
+    Alcotest.check Alcotest.bool "dates" true (Array.length fp.dates > 500);
+    Alcotest.check Alcotest.bool "finite" true
+      (let ok = ref true in
+       Array.iter
+         (fun r ->
+           Array.iter (fun v -> if not (Float.is_finite v) then ok := false) r)
+         fp.values;
+       !ok);
+    let j = Factors.factor_index fp "EQ_WORLD" in
+    let mean =
+      Array.fold_left (fun a r -> a +. r.(j)) 0. fp.values
+      /. float_of_int (Array.length fp.values)
+    in
+    let var =
+      Array.fold_left (fun a r -> a +. ((r.(j) -. mean) ** 2.)) 0. fp.values
+      /. float_of_int (Array.length fp.values)
+    in
+    Alcotest.check Alcotest.bool "world-var" true (var > 0.))
+
+(* --- orthogonalization + ridge stress model (P3) --- *)
+
+let orth_example_matrix =
+  [| [| 1.; 1. |]; [| 0.; 1. |]; [| -1.; 0. |]; [| 0.; -2. |] |]
+
+let test_orth_goldens () =
+  let o = Orthogonalize.orthogonalize [| "F1"; "F2" |] orth_example_matrix in
+  Alcotest.check eps "mean0" 0. o.means.(0);
+  Alcotest.check eps9 "v0" 1. o.v.(0);
+  Alcotest.check eps9 "v1" (11. /. 12.) o.v.(1);
+  Alcotest.check eps9 "r00" 1. o.r.(0).(0);
+  Alcotest.check eps9 "r01" 0.5 o.r.(0).(1);
+  Alcotest.check eps9 "r11" (sqrt (11. /. 12.)) o.r.(1).(1);
+  Alcotest.check eps9 "r10" 0. o.r.(1).(0);
+  (* reconstruction X = Z R (means are zero here) *)
+  for i = 0 to 3 do
+    for k = 0 to 1 do
+      let s = ref 0. in
+      for j = 0 to 1 do
+        s := !s +. (o.z.(i).(j) *. o.r.(j).(k))
+      done;
+      Alcotest.check eps9 "recon" orth_example_matrix.(i).(k) !s
+    done
+  done;
+  let dz = Orthogonalize.shock_to_z o [| 2.; 3. |] in
+  Alcotest.check eps9 "dz0" 2. dz.(0);
+  Alcotest.check eps9 "dz1" (2. /. sqrt (11. /. 12.)) dz.(1);
+  let dx = Orthogonalize.z_to_shock o dz in
+  Alcotest.check eps9 "dx0" 2. dx.(0);
+  Alcotest.check eps9 "dx1" 3. dx.(1)
+
+let test_orth_rejects () =
+  let bad what mat =
+    match
+      try
+        ignore (Orthogonalize.orthogonalize [| "F1"; "F2" |] mat);
+        None
+      with Orthogonalize.Orthogonalize_error _ -> Some ()
+    with
+    | Some () -> ()
+    | None -> Alcotest.fail ("accepted degenerate matrix: " ^ what)
+  in
+  bad "collinear" [| [| 1.; 2. |]; [| 0.; 0. |]; [| -1.; -2. |]; [| 0.; 0. |] |];
+  bad "constant" [| [| 1.; 5. |]; [| 0.; 5. |]; [| -1.; 5. |]; [| 0.; 5. |] |]
+
+let orth_example_y o =
+  Array.map (fun row -> (2. *. row.(0)) +. row.(1)) o.Orthogonalize.z
+
+let test_ridge_goldens () =
+  let o = Orthogonalize.orthogonalize [| "F1"; "F2" |] orth_example_matrix in
+  let target =
+    Stress_model.{ kind = Instrument; id = "T"; y = orth_example_y o }
+  in
+  let fit0 = Stress_model.ridge_fit o target ~lambda:0. in
+  Alcotest.check eps9 "bz0" 2. fit0.beta_z.(0);
+  Alcotest.check eps9 "bz1" 1. fit0.beta_z.(1);
+  let b1 = sqrt (12. /. 11.) in
+  Alcotest.check eps9 "bo1" b1 fit0.beta_orig.(1);
+  Alcotest.check eps9 "bo0" (2. -. (0.5 *. b1)) fit0.beta_orig.(0);
+  Alcotest.check eps9 "r2" 1. fit0.r2;
+  Alcotest.check eps9 "attrib0" (16. /. 28.) fit0.attrib.(0);
+  Alcotest.check eps9 "attrib1" (36. /. 84.) fit0.attrib.(1);
+  (* s = mean(z_j'z_j) = (2+6)/2 = 4; lambda=0.5 -> denom +2 *)
+  let fit5 = Stress_model.ridge_fit o target ~lambda:0.5 in
+  Alcotest.check eps9 "shrunk0" 1. fit5.beta_z.(0);
+  Alcotest.check eps9 "shrunk1" 0.75 fit5.beta_z.(1);
+  (* dz=[1,0] -> dx = first row of R = [1, 0.5]; pnl = dz.beta_z = 1 *)
+  Alcotest.check eps9 "predict" 1. (Stress_model.predict_pnl fit5 [| 1.; 0.5 |])
+
+let test_cv_recovery () =
+  let dates =
+    Array.of_list
+      (List.map Calendar.of_string
+         [
+           "2024-01-02";
+           "2024-01-03";
+           "2024-01-04";
+           "2024-01-05";
+           "2024-01-08";
+           "2024-01-09";
+           "2024-01-10";
+           "2024-01-11";
+         ])
+  in
+  let values =
+    [|
+      [| 1.; 0. |];
+      [| -1.; 2. |];
+      [| 2.; 1. |];
+      [| -2.; -1. |];
+      [| 1.; 3. |];
+      [| -1.; 0. |];
+      [| 2.; -2. |];
+      [| -2.; 1. |];
+    |]
+  in
+  let fp = Factors.{ ids = [| "F1"; "F2" |]; dates; values } in
+  let y = Array.map (fun r -> (1.5 *. r.(0)) -. (0.5 *. r.(1))) values in
+  let target = Stress_model.{ kind = Stress_model.Instrument; id = "T"; y } in
+  let model =
+    Stress_model.fit_model fp [ target ] ~grid:[ 0.; 0.01; 0.1; 1. ]
+      ~min_train:5 ~n_folds:2
+  in
+  Alcotest.check eps "lambda0" 0. model.lambda;
+  let fit = List.hd model.fits in
+  Alcotest.check eps9 "beta0" 1.5 fit.beta_orig.(0);
+  Alcotest.check eps9 "beta1" (-0.5) fit.beta_orig.(1);
+  let diag = Stress_model.diagnostics model in
+  Alcotest.check Alcotest.int "diag-n" 2 (List.length diag);
+  Alcotest.check Alcotest.bool "first-clean" false
+    (List.hd diag).Stress_model.mostly_explained
+
+let test_stress_model_mvp_smoke () =
+  let dir = "fixtures/stress-synthetic-v1" in
+  if Sys.file_exists (Filename.concat dir "series_panel.csv") then (
+    let panel = Stress_panel.load_dir dir in
+    let fp =
+      Factors.build_panel panel Factors.mvp_specs
+        ~hierarchy:Factors.h1_hierarchy
+    in
+    let j_world = Factors.factor_index fp "EQ_WORLD" in
+    let j_level = Factors.factor_index fp "RATE_USD_LEVEL" in
+    let y_port = Array.map (fun r -> 1000. *. r.(j_world)) fp.values in
+    let y_inst =
+      Array.map (fun r -> (2. *. r.(j_level)) +. (0.5 *. r.(j_world))) fp.values
+    in
+    let targets =
+      [
+        Stress_model.{ kind = Portfolio; id = "PORT"; y = y_port };
+        Stress_model.{ kind = Instrument; id = "INST"; y = y_inst };
+      ]
+    in
+    let model =
+      Stress_model.fit_model fp targets ~grid:[ 0.; 0.03; 0.3; 3. ]
+        ~min_train:400 ~n_folds:3
+    in
+    Alcotest.check Alcotest.bool "lambda-in-grid" true
+      (List.mem model.lambda [ 0.; 0.03; 0.3; 3. ]);
+    Alcotest.check Alcotest.int "n-fits" 2 (List.length model.fits);
+    let fit = List.hd model.fits in
+    Alcotest.check Alcotest.bool "port-beta-finite" true
+      (Array.for_all Float.is_finite fit.beta_orig);
+    if model.lambda = 0. then
+      Alcotest.check eps "port-world-beta" 1000. fit.beta_orig.(j_world);
+    let diag = Stress_model.diagnostics model in
+    Alcotest.check Alcotest.int "diag-22" 22 (List.length diag);
+    Alcotest.check eps9 "v-world" 1. (List.hd diag).Stress_model.v_j)
+
+(* --- macro stress scenarios + spread_shift pricing (P4/P5) --- *)
+
+let st_scenario id kind shocks window =
+  Stress.{ id; label = id; kind; horizon_days = 1; shocks; window }
+
+let st_shock fid v = Stress.{ factor_id = fid; value = v; unit = "decimal" }
+
+let st_fit kind id beta_orig =
+  let p = Array.length beta_orig in
+  Stress_model.
+    {
+      target_kind = kind;
+      target_id = id;
+      beta_z = Array.make p 0.;
+      beta_orig;
+      se_orig = Array.make p 0.;
+      attrib = Array.make p 0.;
+      mean_y = 0.;
+      sigma = 0.;
+      r2 = 0.;
+    }
+
+let test_st_complete () =
+  let o = Orthogonalize.orthogonalize [| "F1"; "F2" |] orth_example_matrix in
+  let fp =
+    Factors.
+      {
+        ids = [| "F1"; "F2" |];
+        dates =
+          Array.of_list
+            (List.map Calendar.of_string
+               [ "2024-01-02"; "2024-01-03"; "2024-01-04"; "2024-01-05" ]);
+        values = orth_example_matrix;
+      }
+  in
+  let gen =
+    Stress.generate o fp
+      (st_scenario "S1" Stress.Hypothetical [ st_shock "F1" (-0.2) ] None)
+  in
+  Alcotest.check eps9 "dz0" (-0.2) gen.dz.(0);
+  Alcotest.check eps9 "dz1" 0. gen.dz.(1);
+  Alcotest.check eps9 "dx0" (-0.2) gen.dx.(0);
+  Alcotest.check eps9 "dx1-cond" (-0.1) gen.dx.(1);
+  let gen2 =
+    Stress.generate o fp
+      (st_scenario "S2" Stress.Hypothetical
+         [ st_shock "F1" (-0.2); st_shock "F2" 0.05 ]
+         None)
+  in
+  Alcotest.check eps9 "dx0-repro" (-0.2) gen2.dx.(0);
+  Alcotest.check eps9 "dx1-repro" 0.05 gen2.dx.(1);
+  Alcotest.check eps9 "dz1-both" (0.15 /. sqrt (11. /. 12.)) gen2.dz.(1);
+  (match
+     try
+       ignore
+         (Stress.generate o fp
+            (st_scenario "BAD" Stress.Hypothetical [ st_shock "ZZ" 1. ] None));
+       None
+     with Stress.Stress_error _ -> Some ()
+   with
+  | Some () -> ()
+  | None -> Alcotest.fail "accepted unknown factor shock");
+  let hist =
+    Stress.generate o fp
+      (st_scenario "H1" Stress.Historical []
+         (Some (Calendar.of_string "2024-01-03", Calendar.of_string "2024-01-04")))
+  in
+  Alcotest.check eps "hist0" (-1.) hist.dx.(0);
+  Alcotest.check eps "hist1" 1. hist.dx.(1);
+  ignore
+    (Stress.scenario_to_yojson (st_scenario "S1" Stress.Hypothetical [] None));
+  (match
+     try
+       ignore
+         (Stress.generate o
+            { fp with Factors.ids = [| "F2"; "F1" |] }
+            (st_scenario "BAD" Stress.Hypothetical [] None));
+       None
+     with Stress.Stress_error _ -> Some ()
+   with
+  | Some () -> ()
+  | None -> Alcotest.fail "accepted hierarchy id/order mismatch");
+  match
+    try
+      ignore
+        (Stress_model.predict_pnl
+           (st_fit Stress_model.Portfolio "P" [| 1.; 2. |])
+           [| 1. |]);
+      None
+    with Stress_model.Stress_model_error _ -> Some ()
+  with
+  | Some () -> ()
+  | None -> Alcotest.fail "accepted shock width mismatch"
+
+let test_st_translate () =
+  let o = Orthogonalize.orthogonalize [| "F1"; "F2" |] orth_example_matrix in
+  let model : Stress_model.model =
+    {
+      orth = o;
+      lambda = 0.;
+      fits =
+        [
+          st_fit Stress_model.Instrument "A" [| 1.; 2. |];
+          st_fit Stress_model.Fx "USD" [| 0.; 1. |];
+          st_fit Stress_model.Curve_tenor "SWAP:EUR:2Y" [| 1.; 0. |];
+          st_fit Stress_model.Credit_curve "RATING:BBB:EUR" [| 0.; 3. |];
+          st_fit Stress_model.Curve_tenor "RATING:BBB:EUR:5Y" [| 1.; 0. |];
+          st_fit Stress_model.Portfolio "PORT" [| 1.; 1. |];
+        ];
+    }
+  in
+  let tr = Stress.translate model [| 0.1; -0.2 |] in
+  Alcotest.check Alcotest.bool "no-rating-ir" false
+    (List.exists
+       (fun (n, _) ->
+         String.length n >= 14 && String.sub n 0 14 = "IR:RATING:BBB:")
+       tr.engine_shocks);
+  Alcotest.check eps "eq-a" (-0.3) (List.assoc "EQ:A" tr.engine_shocks);
+  Alcotest.check eps "fx-usd" (-0.2) (List.assoc "FX:USD" tr.engine_shocks);
+  Alcotest.check eps "ir-swap" 0.1
+    (List.assoc "IR:SWAP:EUR:2Y" tr.engine_shocks);
+  Alcotest.check eps "spread-sum" (-0.5)
+    (List.assoc "RATING:BBB:EUR" tr.spread_shift);
+  Alcotest.check eps "port-beta" (-0.1) (List.assoc "PORT" tr.beta_pnl);
+  Alcotest.check eps "no-vix" 0. tr.vol_points;
+  let vec =
+    Stress.to_engine_vector tr [| "EQ:A"; "FX:USD"; "IR:SWAP:EUR:2Y" |]
+  in
+  Alcotest.check eps "vec0" (-0.3) vec.(0);
+  Alcotest.check eps "vec2" 0.1 vec.(2);
+  match
+    try
+      ignore
+        (Stress.to_engine_vector
+           { tr with engine_shocks = [ ("EQ:ZZ", 1.) ] }
+           [| "EQ:A" |]);
+      None
+    with Stress.Stress_error _ -> Some ()
+  with
+  | Some () -> ()
+  | None -> Alcotest.fail "accepted unknown engine shock"
+
+let test_st_spread_shift_pricing () =
+  let d1 = Calendar.of_string "2024-08-21" in
+  let d2 = Calendar.of_string "2024-08-22" in
+  let grid cid base =
+    List.concat_map
+      (fun date ->
+        List.map
+          (fun (tenor, yrs) ->
+            {
+              Marketdata.date;
+              curve_id = cid;
+              tenor;
+              tenor_years = yrs;
+              zero_rate = base +. (0.0005 *. yrs);
+            })
+          Marketdata.tenors)
+      [ d1; d2 ]
+  in
+  let bundle : Marketdata.bundle =
+    {
+      prices =
+        List.map
+          (fun date ->
+            {
+              Marketdata.date;
+              instrument_id = "DUMMY";
+              close = Money.decimal_of_string "100.00";
+              currency = "EUR";
+            })
+          [ d1; d2 ];
+      fx =
+        List.concat_map
+          (fun date ->
+            [
+              {
+                Marketdata.date;
+                currency = "EUR";
+                rate_to_eur = Money.decimal_of_string "1.0";
+              };
+              {
+                Marketdata.date;
+                currency = "USD";
+                rate_to_eur = Money.decimal_of_string "0.9";
+              };
+            ])
+          [ d1; d2 ];
+      curves = grid "SWAP:USD" 0.035 @ grid "ISSUER:US energy co 0:USD" 0.05;
+      vols = [];
+      spreads = [];
+      dividends = [];
+    }
+  in
+  let state = Market.market_state bundle d2 in
+  let inst = bond_inst "C1" Refdata.Corp_bond "USD" (corp_terms ()) in
+  let book =
+    Pricing.build_book [ holding "C1" "5" ] [ ("C1", inst) ] state "EUR" None
+  in
+  let factors =
+    Market.build_factors bundle ~equity_ids:[] ~fx_ccys:[ "USD" ]
+      ~curve_ccys:[ "ISSUER:US energy co 0:USD"; "SWAP:USD" ]
+      ~history_days:(Some 1)
+  in
+  let pricer = Pricing.make_pricer book state factors in
+  let zero = Array.make (Market.size factors) 0. in
+  let v0 = (Pricing.values pricer [| zero |] ()).(0).(0) in
+  let v1 =
+    (Pricing.values pricer [| zero |]
+       ~spread_shift:[ ("ISSUER:US energy co 0:USD", 0.015) ]
+       ()).(0).(0)
+  in
+  let v_other =
+    (Pricing.values pricer [| zero |] ~spread_shift:[ ("SWAP:USD", 0.015) ] ()).(
+    0).(0)
+  in
+  Alcotest.check Alcotest.bool "widens-falls" true (v1 < v0);
+  Alcotest.check eps9 "other-curve-immune" v0 v_other;
+  let e = Pricing.exposures pricer in
+  let expected_drop = e.dv01.(0) *. 150. in
+  Alcotest.check Alcotest.bool "dv01-magnitude" true
+    (abs_float (v0 -. v1 -. expected_drop) < 0.25 *. expected_drop)
+
+let test_st_macro_rows () =
+  (* Tiny 2-day bond book (same shape as the spread_shift pricing test). *)
+  let d1 = Calendar.of_string "2024-08-21" in
+  let d2 = Calendar.of_string "2024-08-22" in
+  let grid cid base =
+    List.concat_map
+      (fun date ->
+        List.map
+          (fun (tenor, yrs) ->
+            {
+              Marketdata.date;
+              curve_id = cid;
+              tenor;
+              tenor_years = yrs;
+              zero_rate = base +. (0.0005 *. yrs);
+            })
+          Marketdata.tenors)
+      [ d1; d2 ]
+  in
+  let bundle : Marketdata.bundle =
+    {
+      prices =
+        List.map
+          (fun date ->
+            {
+              Marketdata.date;
+              instrument_id = "DUMMY";
+              close = Money.decimal_of_string "100.00";
+              currency = "EUR";
+            })
+          [ d1; d2 ];
+      fx =
+        List.concat_map
+          (fun date ->
+            [
+              {
+                Marketdata.date;
+                currency = "EUR";
+                rate_to_eur = Money.decimal_of_string "1.0";
+              };
+              {
+                Marketdata.date;
+                currency = "USD";
+                rate_to_eur = Money.decimal_of_string "0.9";
+              };
+            ])
+          [ d1; d2 ];
+      curves = grid "SWAP:USD" 0.035 @ grid "ISSUER:US energy co 0:USD" 0.05;
+      vols = [];
+      spreads = [];
+      dividends = [];
+    }
+  in
+  let state = Market.market_state bundle d2 in
+  let inst = bond_inst "C1" Refdata.Corp_bond "USD" (corp_terms ()) in
+  let book =
+    Pricing.build_book [ holding "C1" "5" ] [ ("C1", inst) ] state "EUR" None
+  in
+  let factors =
+    Market.build_factors bundle ~equity_ids:[] ~fx_ccys:[ "USD" ]
+      ~curve_ccys:[ "ISSUER:US energy co 0:USD"; "SWAP:USD" ]
+      ~history_days:(Some 1)
+  in
+  let pricer = Pricing.make_pricer book state factors in
+  let fp =
+    Factors.
+      {
+        ids = [| "EQ_WORLD"; "CRED_IG" |];
+        dates =
+          Array.of_list
+            (List.map Calendar.of_string
+               [ "2024-01-02"; "2024-01-03"; "2024-01-04"; "2024-01-05" ]);
+        values = orth_example_matrix;
+      }
+  in
+  let orth = Orthogonalize.orthogonalize fp.ids fp.values in
+  let fit =
+    st_fit Stress_model.Credit_curve "ISSUER:US energy co 0:USD" [| 0.; 1. |]
+  in
+  let macro : Run.macro_stress =
+    {
+      model = { orth; lambda = 0.; fits = [ fit ] };
+      factor_panel = fp;
+      specs = [];
+      hierarchy_version = "H1";
+      data_vintage = "test";
+      cv_scheme = "expanding-window";
+    }
+  in
+  let scenarios =
+    [
+      st_scenario "CRED_UP" Stress.Hypothetical
+        [ st_shock "CRED_IG" 0.015 ]
+        None;
+    ]
+  in
+  let v0 = Pricing.base_values pricer in
+  let nav = Array.fold_left ( +. ) 0. v0 in
+  let rows = Run.macro_stress_rows pricer book v0 nav factors macro scenarios in
+  let pnl_row =
+    List.find
+      (fun (r : Run.result_row) -> r.measure = "pnl" && r.key = Some "CRED_UP")
+      rows
+  in
+  let zero = Array.make (Market.size factors) 0. in
+  let expected =
+    Array.fold_left ( +. ) 0.
+      (Pricing.values pricer [| zero |]
+         ~spread_shift:[ ("ISSUER:US energy co 0:USD", 0.015) ]
+         ()).(0)
+    -. nav
+  in
+  Alcotest.check eps9 "macro-pnl" expected pnl_row.value;
+  Alcotest.check Alcotest.bool "macro-negative" true (pnl_row.value < 0.)
+
+(* --- P6: config macro scenarios, auto targets, PG extraction --- *)
+
+let test_config_macro_roundtrip () =
+  let sc =
+    st_scenario "M1" Stress.Hypothetical [ st_shock "EQ_WORLD" (-0.2) ] None
+  in
+  let cfg = { Config.default with stress_macro = [ sc ] } in
+  let back = Config.of_yojson (Config.to_yojson cfg) in
+  Alcotest.check Alcotest.int "n" 1 (List.length back.stress_macro);
+  Alcotest.check Alcotest.string "id" "M1" (List.hd back.stress_macro).id;
+  Alcotest.check eps "val" (-0.2)
+    (List.hd (List.hd back.stress_macro).shocks).value;
+  match Config.to_yojson cfg with
+  | `Assoc l ->
+      let legacy =
+        Config.of_yojson (`Assoc (List.remove_assoc "stress_macro" l))
+      in
+      Alcotest.check Alcotest.int "legacy-default" 0
+        (List.length legacy.stress_macro)
+  | _ -> Alcotest.fail "config json not assoc"
+
+let test_macro_fit_targets () =
+  let start = Calendar.of_string "2024-01-02" in
+  let dates = Array.init 40 (fun i -> Calendar.add_business_days start i) in
+  let money x = Money.decimal_of_string (Printf.sprintf "%.8f" x) in
+  let curve_rows cid base spread_slope =
+    Array.to_list dates
+    |> List.mapi (fun i date ->
+        List.map
+          (fun (tenor, yrs) ->
+            {
+              Marketdata.date;
+              curve_id = cid;
+              tenor;
+              tenor_years = yrs;
+              zero_rate =
+                base +. (0.001 *. yrs)
+                +. ((0.00005 +. spread_slope) *. float_of_int i);
+            })
+          Marketdata.tenors)
+    |> List.concat
+  in
+  let bundle : Marketdata.bundle =
+    {
+      prices =
+        List.filter_map
+          (fun (i, date) ->
+            if i = 0 then None
+            else
+              Some
+                {
+                  Marketdata.date;
+                  instrument_id = "E1";
+                  close = money (100. *. exp (0.001 *. float_of_int i));
+                  currency = "USD";
+                })
+          (List.mapi (fun i d -> (i, d)) (Array.to_list dates));
+      fx =
+        List.concat_map
+          (fun date ->
+            [
+              { Marketdata.date; currency = "EUR"; rate_to_eur = money 1. };
+              {
+                Marketdata.date;
+                currency = "USD";
+                rate_to_eur = money (0.9 *. exp (0.0005 *. 1.));
+              };
+            ])
+          (Array.to_list dates);
+      curves =
+        curve_rows "SWAP:USD" 0.03 0.
+        @ curve_rows "ISSUER:US energy co 0:USD" 0.03 0.0002
+        @ curve_rows "GOV:DE:EUR" 0.025 0.;
+      vols = [];
+      spreads = [];
+      dividends = [];
+    }
+  in
+  (* fx above is constant by construction except the placeholder factor;
+     rebuild fx with the intended per-day drift: *)
+  let bundle =
+    {
+      bundle with
+      fx =
+        List.mapi
+          (fun i date ->
+            [
+              { Marketdata.date; currency = "EUR"; rate_to_eur = money 1. };
+              {
+                Marketdata.date;
+                currency = "USD";
+                rate_to_eur = money (0.9 *. exp (0.0005 *. float_of_int i));
+              };
+            ])
+          (Array.to_list dates)
+        |> List.concat;
+    }
+  in
+  let eq_inst : Refdata.instrument_record =
+    {
+      instrument_id = "E1";
+      inst_type = Refdata.Equity;
+      currency = "USD";
+      terms = [];
+      overlay = false;
+      base_instrument_id = None;
+    }
+  in
+  let bond = bond_inst "C1" Refdata.Corp_bond "USD" (corp_terms ()) in
+  let gov = bond_inst "GOV1" Refdata.Gov_bond "EUR" (gov_terms ()) in
+  let as_of = dates.(Array.length dates - 1) in
+  let state = Market.market_state bundle as_of in
+  let book =
+    Pricing.build_book
+      [ holding "E1" "10"; holding "C1" "5"; holding "GOV1" "3" ]
+      [ ("E1", eq_inst); ("C1", bond); ("GOV1", gov) ]
+      state "EUR" None
+  in
+  let fp =
+    Factors.
+      {
+        ids = [| "F1" |];
+        dates;
+        values = Array.make_matrix (Array.length dates) 1 0.;
+      }
+  in
+  let fp', targets = Macro_fit.build_targets bundle book fp in
+  Alcotest.check Alcotest.int "common" 38 (Array.length fp'.dates);
+  let has kind id =
+    List.exists
+      (fun (t : Stress_model.target) -> t.kind = kind && t.id = id)
+      targets
+  in
+  Alcotest.check Alcotest.bool "inst" true (has Stress_model.Instrument "E1");
+  Alcotest.check Alcotest.bool "fx" true (has Stress_model.Fx "USD");
+  Alcotest.check Alcotest.bool "tenor" true
+    (has Stress_model.Curve_tenor "GOV:DE:EUR:2Y");
+  Alcotest.check Alcotest.bool "credit" true
+    (has Stress_model.Credit_curve "ISSUER:US energy co 0:USD");
+  let credit =
+    List.find
+      (fun (t : Stress_model.target) -> t.kind = Stress_model.Credit_curve)
+      targets
+  in
+  Alcotest.check Alcotest.int "credit-len" 38 (Array.length credit.y);
+  Alcotest.check eps "credit-slope" 0.0002 credit.y.(0)
+
+let test_pg_stress_extract () =
+  let payload =
+    `Assoc
+      [
+        ( "diagnostics",
+          `Assoc [ ("stress_model", `Assoc [ ("lambda", `Float 0.1) ]) ] );
+      ]
+  in
+  (match Risk_api.Pg.stress_model_of_payload payload with
+  | Some _ -> ()
+  | None -> Alcotest.fail "stress_model not extracted");
+  match
+    Risk_api.Pg.stress_model_of_payload (`Assoc [ ("diagnostics", `Assoc []) ])
+  with
+  | None -> ()
+  | Some _ -> Alcotest.fail "phantom stress_model"
+
+let test_macro_fit_mini_smoke () =
+  let dir = "fixtures/mini-v1" in
+  let panel_dir = "fixtures/stress-synthetic-v1" in
+  if
+    Sys.file_exists (Filename.concat dir "marketdata.json")
+    && Sys.file_exists (Filename.concat panel_dir "series_panel.csv")
+  then (
+    let open Yojson.Basic.Util in
+    let manifest =
+      Yojson.Basic.from_file (Filename.concat dir "manifest.json")
+    in
+    let as_of = manifest |> member "as_of" |> to_string |> Calendar.of_string in
+    let holdings =
+      Holdings.holdings_of_file (Filename.concat dir "holdings.json")
+    in
+    let instruments =
+      Refdata.instruments_of_file (Filename.concat dir "instruments.json")
+    in
+    let bundle =
+      Marketdata.bundle_of_file (Filename.concat dir "marketdata.json")
+    in
+    let state = Market.market_state bundle as_of in
+    let book = Pricing.build_book holdings instruments state "EUR" None in
+    let panel = Stress_panel.load_dir panel_dir in
+    let fit =
+      Macro_fit.fit_from_panel panel bundle book ~base_currency:"EUR"
+        ~grid:Macro_fit.default_grid ~min_train:250 ~n_folds:3
+    in
+    Alcotest.check Alcotest.bool "fits" true (fit.model.fits <> []);
+    Alcotest.check Alcotest.bool "lambda-in-grid" true
+      (List.mem fit.model.lambda Macro_fit.default_grid);
+    Alcotest.check Alcotest.bool "aligned" true
+      (Array.length fit.factor_panel.dates >= 50))
+
 let () =
   Alcotest.run "risk-ai"
     [
@@ -2168,7 +3192,8 @@ let () =
             test_bond_issuer_preferred;
           Alcotest.test_case "rating-fallback" `Quick test_bond_rating_fallback;
           Alcotest.test_case "no-curve-fails" `Quick test_bond_no_curve_fails;
-          Alcotest.test_case "gov-not-swap" `Quick test_bond_gov_uses_gov_not_swap;
+          Alcotest.test_case "gov-not-swap" `Quick
+            test_bond_gov_uses_gov_not_swap;
           Alcotest.test_case "ytm-par" `Quick test_bond_ytm_par;
           Alcotest.test_case "ytm-zero" `Quick test_bond_ytm_zero;
           Alcotest.test_case "ytm-fixtures" `Quick test_bond_ytm_fixtures;
@@ -2228,5 +3253,43 @@ let () =
           Alcotest.test_case "calendar" `Quick test_sc_calendar;
           Alcotest.test_case "shape" `Quick test_sc_shape;
           Alcotest.test_case "gj" `Quick test_sc_gj;
+        ] );
+      ( "stress-panel",
+        [
+          Alcotest.test_case "load-align" `Quick test_sp_load_align;
+          Alcotest.test_case "rejects" `Quick test_sp_rejects;
+          Alcotest.test_case "synthetic-smoke" `Quick test_sp_synthetic_smoke;
+        ] );
+      ( "stress-factors",
+        [
+          Alcotest.test_case "weighted" `Quick test_fx_weighted;
+          Alcotest.test_case "curve-pc" `Quick test_fx_curve_pc;
+          Alcotest.test_case "diff-ratio-lag-z" `Quick test_fx_diff_ratio_lag_z;
+          Alcotest.test_case "rejects" `Quick test_fx_rejects;
+          Alcotest.test_case "panel-order" `Quick test_fx_build_panel_order;
+          Alcotest.test_case "mvp-smoke" `Quick test_fx_mvp_smoke;
+        ] );
+      ( "orthogonalize",
+        [
+          Alcotest.test_case "goldens" `Quick test_orth_goldens;
+          Alcotest.test_case "rejects" `Quick test_orth_rejects;
+        ] );
+      ( "stress-model",
+        [
+          Alcotest.test_case "ridge-goldens" `Quick test_ridge_goldens;
+          Alcotest.test_case "cv-recovery" `Quick test_cv_recovery;
+          Alcotest.test_case "mvp-smoke" `Quick test_stress_model_mvp_smoke;
+        ] );
+      ( "stress-scenarios",
+        [
+          Alcotest.test_case "complete" `Quick test_st_complete;
+          Alcotest.test_case "translate" `Quick test_st_translate;
+          Alcotest.test_case "spread-shift-pricing" `Quick
+            test_st_spread_shift_pricing;
+          Alcotest.test_case "macro-rows" `Quick test_st_macro_rows;
+          Alcotest.test_case "config-macro" `Quick test_config_macro_roundtrip;
+          Alcotest.test_case "fit-targets" `Quick test_macro_fit_targets;
+          Alcotest.test_case "pg-extract" `Quick test_pg_stress_extract;
+          Alcotest.test_case "fit-mini-smoke" `Quick test_macro_fit_mini_smoke;
         ] );
     ]

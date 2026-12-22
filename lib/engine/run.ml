@@ -501,7 +501,9 @@ let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
                       in
                       let s = s0 *. exp (shocks.(r).(eq_j) *. scale) in
                       let cid = Pricing.swap_curve_id o.Pricing.currency in
-                      let grid = Pricing.find_curve_grid pricer.Pricing.state cid in
+                      let grid =
+                        Pricing.find_curve_grid pricer.Pricing.state cid
+                      in
                       let cols =
                         try Market.ir factors cid
                         with Market.Market_data_error _ ->
@@ -738,8 +740,7 @@ let hypothetical (scenario : Config.stress_scenario)
                 match String.rindex_opt curve_id ':' with
                 | None -> curve_id
                 | Some i ->
-                    String.sub curve_id (i + 1)
-                      (String.length curve_id - i - 1)
+                    String.sub curve_id (i + 1) (String.length curve_id - i - 1)
               in
               if
                 shock.scope = Config.All
@@ -858,6 +859,138 @@ let stress_rows pricer (book : Pricing.book) v0 nav
       ]);
   List.rev !rows
 
+(* --- macro stress (plan P4/P5; absent by default = legacy behaviour) --- *)
+
+type macro_stress = {
+  model : Stress_model.model;
+  factor_panel : Factors.factor_panel;
+  specs : Factors.factor_spec list;
+  hierarchy_version : string;
+  data_vintage : string;
+  cv_scheme : string;
+}
+
+let stress_model_diag (macro : macro_stress) =
+  let fits =
+    List.map
+      (fun (fit : Stress_model.fit) ->
+        `Assoc
+          [
+            ("kind", `String (Stress_model.kind_to_string fit.target_kind));
+            ("id", `String fit.target_id);
+            ( "beta_orig",
+              `List (List.map (fun x -> `Float x) (Array.to_list fit.beta_orig))
+            );
+            ( "se_orig",
+              `List (List.map (fun x -> `Float x) (Array.to_list fit.se_orig))
+            );
+            ( "attrib",
+              `List (List.map (fun x -> `Float x) (Array.to_list fit.attrib)) );
+          ])
+      macro.model.fits
+  in
+  let window =
+    match macro.factor_panel.dates with
+    | [||] -> `List []
+    | a ->
+        `List
+          [
+            `String (Calendar.to_string a.(0));
+            `String (Calendar.to_string a.(Array.length a - 1));
+          ]
+  in
+  [
+    ( "stress_model",
+      `Assoc
+        [
+          ("lambda", `Float macro.model.lambda);
+          ("hierarchy_version", `String macro.hierarchy_version);
+          ("data_vintage", `String macro.data_vintage);
+          ("cv_scheme", `String macro.cv_scheme);
+          ( "hierarchy",
+            `List
+              (List.map
+                 (fun s -> `String s)
+                 (Array.to_list macro.model.orth.ids)) );
+          ("window", window);
+          ( "v",
+            `List
+              (List.map (fun x -> `Float x) (Array.to_list macro.model.orth.v))
+          );
+          ( "r_matrix",
+            `List
+              (List.map
+                 (fun row ->
+                   `List (List.map (fun x -> `Float x) (Array.to_list row)))
+                 (Array.to_list macro.model.orth.r)) );
+          ("fits", `List fits);
+          ("specs", Factors.specs_to_yojson macro.specs);
+        ] );
+  ]
+
+let macro_stress_rows pricer (book : Pricing.book) v0 nav
+    (factors : Market.factor_set) (macro : macro_stress)
+    (scenarios : Stress.scenario list) =
+  let base = book.base_currency in
+  let v0_sum = Array.fold_left ( +. ) 0. v0 in
+  let underlyings =
+    List.map (fun (o : Pricing.option_spec) -> o.underlying) book.options
+    |> List.sort_uniq String.compare
+  in
+  let rows = ref [] in
+  let emit key measure value ccy meta =
+    rows :=
+      {
+        view = "stress";
+        dimension = None;
+        key = Some key;
+        measure;
+        slice = meta;
+        value;
+        value_currency = ccy;
+      }
+      :: !rows
+  in
+  List.iter
+    (fun (sc : Stress.scenario) ->
+      let gen = Stress.generate macro.model.orth macro.factor_panel sc in
+      let tr = Stress.translate macro.model gen.dx in
+      let vec = Stress.to_engine_vector tr factors.names in
+      let vol_shift =
+        List.map (fun u -> (u, tr.vol_points /. 100.)) underlyings
+      in
+      let vals =
+        Pricing.values pricer [| vec |] ~horizon_days:0 ~vol_shift
+          ~spread_shift:tr.spread_shift ()
+      in
+      let pnl = Array.fold_left ( +. ) 0. vals.(0) -. v0_sum in
+      let meta =
+        [
+          ("kind", `String ("macro_" ^ Stress.kind_to_string sc.kind));
+          ("label", `String sc.label);
+          ("horizon_days", `Int sc.horizon_days);
+          ("lambda", `Float macro.model.lambda);
+          ("vol_points", `Float tr.vol_points);
+        ]
+      in
+      emit sc.id "pnl" pnl (Some base) meta;
+      emit sc.id "pnl_pct_nav"
+        (if nav = 0. then Float.nan else pnl /. nav)
+        None meta;
+      match
+        List.find_opt
+          (fun (fit : Stress_model.fit) ->
+            fit.target_kind = Stress_model.Portfolio)
+          macro.model.fits
+      with
+      | Some fit -> (
+          match List.assoc_opt fit.target_id tr.beta_pnl with
+          | Some bp -> emit sc.id "beta_pnl" bp (Some base) meta
+          | None -> ())
+      | None -> ())
+    scenarios;
+  List.rev !rows
+
 (* --- exposures --- *)
 
 let exposure_rows pricer (book : Pricing.book) =
@@ -925,9 +1058,7 @@ let exposure_rows pricer (book : Pricing.book) =
             value = (if mv = 0. then 0. else e.dv01.(i) *. 10_000. /. mv);
             value_currency = None;
           });
-      if
-        p.inst_type = Refdata.Gov_bond || p.inst_type = Refdata.Corp_bond
-      then (
+      if p.inst_type = Refdata.Gov_bond || p.inst_type = Refdata.Corp_bond then (
         let put measure value =
           if Float.is_finite value then
             push
@@ -980,7 +1111,7 @@ let exposure_rows pricer (book : Pricing.book) =
 (* --- entry point --- *)
 
 let run_engine (inputs : engine_inputs) (config : Config.run_config)
-    ?(should_cancel = None) () =
+    ?(macro_stress : macro_stress option = None) ?(should_cancel = None) () =
   let state = Market.market_state inputs.bundle inputs.as_of in
   let rp = inputs.row_portfolios in
   let book =
@@ -992,8 +1123,7 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
   in
   let factors =
     Market.build_factors inputs.bundle ~equity_ids:(Pricing.equity_ids book)
-      ~fx_ccys:(Pricing.currencies book)
-      ~curve_ccys:(Pricing.curve_ids book)
+      ~fx_ccys:(Pricing.currencies book) ~curve_ccys:(Pricing.curve_ids book)
       ~history_days:(Some config.history_days)
   in
   let pricer = Pricing.make_pricer book state factors in
@@ -1122,6 +1252,12 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
   batches := exposure_rows pricer book :: !batches;
   batches :=
     stress_rows pricer book v0 nav factors inputs.instruments config :: !batches;
+  (match macro_stress with
+  | None -> ()
+  | Some macro ->
+      batches :=
+        macro_stress_rows pricer book v0 nav factors macro config.stress_macro
+        :: !batches);
   let vdiag =
     ("vol_model", `String (Config.vol_model_to_string config.vol_model))
     :: ("vol_pcs", `Int config.vol_pcs)
@@ -1149,6 +1285,9 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
   in
   let diag =
     diag @ vdiag
+    @ (match macro_stress with
+      | None -> []
+      | Some macro -> stress_model_diag macro)
     @ [
         ( "method",
           `String

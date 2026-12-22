@@ -1,7 +1,7 @@
 SWITCH ?= 5.3.0
 DUNE := opam exec --switch=$(SWITCH) -- dune
 
-.PHONY: switch deps build test test-unit fixtures parity api fmt clean
+.PHONY: switch deps build test test-unit fixtures parity api fmt clean stress-panel
 
 switch: # one-time: create the OCaml 5.3.0 opam switch
 	opam switch create $(SWITCH) ocaml-base-compiler.5.3.0
@@ -17,6 +17,9 @@ test-unit test:
 
 fixtures: # regenerate the deterministic mini universe (stdlib-only python)
 	python3 python/export_fixtures.py --out fixtures/mini-v1 --seed 42
+
+stress-panel: # synthetic macro panel (contract v1) for stress testing P1+
+	python3 python/gen_stress_panel.py --out fixtures/stress-synthetic-v1 --seed 42 --days 750
 
 # NOTE: the cross-language oracle goldens (fixtures/mini-v1/oracle_p*.json)
 # were generated outside this repo by running RiskStartUp's engine on the

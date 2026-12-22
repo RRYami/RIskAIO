@@ -577,7 +577,12 @@ let make_pricer book state factors =
   List.iter
     (fun (f : fx_forward_spec) -> pos_ccy.(f.pos) <- Marketdata.base_currency)
     book.fx_forwards;
-  let fx_ccys = List.sort_uniq String.compare (Array.to_list pos_ccy) in
+  (* Include the base currency explicitly: values_into always looks it up
+     (conversion divisor), even when no position is denominated in it. *)
+  let fx_ccys =
+    List.sort_uniq String.compare
+      (book.base_currency :: Array.to_list pos_ccy)
+  in
   let pricer =
     {
       book;
@@ -635,7 +640,15 @@ let shocked_curves pricer shocks ~lo ~n ~scale =
 let fx_levels pricer shocks ~lo ~n ~scale =
   List.map
     (fun ccy ->
-      let level = List.assoc ccy pricer.state.Market.fx in
+      let level =
+        match List.assoc_opt ccy pricer.state.Market.fx with
+        | Some v -> v
+        | None ->
+            if String.equal ccy Marketdata.base_currency then 1.
+            else
+              invalid_arg
+                (Printf.sprintf "pricing: no fx rate for %s in market state" ccy)
+      in
       let arr =
         match Market.fx pricer.factors ccy with
         | None -> Array.make n level
@@ -709,7 +722,7 @@ let ws_out pricer n =
     [(hi-lo) × n_pos]. Pure apart from the [out] writes and the (pre-warmed)
     roll cache. *)
 let values_into pricer shocks ~lo ~hi ?(horizon_days = 0) ?(vol_shift = [])
-    ?(scale = 1.0) ?(vol_sigma = None) ~out () =
+    ?(spread_shift = []) ?(scale = 1.0) ?(vol_sigma = None) ~out () =
   let n = hi - lo in
   let k = Market.size pricer.factors in
   for i = lo to hi - 1 do
@@ -796,6 +809,12 @@ let values_into pricer shocks ~lo ~hi ?(horizon_days = 0) ?(vol_shift = [])
   List.iter2
     (fun (b : bond_spec) (times, w, received) ->
       let crow = curve_of b.curve in
+      (* Credit channel (plan D8): per-curve spread shift added to the
+         bond's residual spread. Zero default ⇒ identical legacy pricing;
+         rates factors never touch this term. *)
+      let s_shift =
+        match List.assoc_opt b.curve spread_shift with Some v -> v | None -> 0.
+      in
       let n_cf = Array.length times in
       let remaining =
         Array.sub b.cashflows (Array.length b.cashflows - n_cf) n_cf
@@ -810,7 +829,10 @@ let values_into pricer shocks ~lo ~hi ?(horizon_days = 0) ?(vol_shift = [])
               for tt = 0 to Array.length crow.(r) - 1 do
                 z := !z +. (crow.(r).(tt) *. w.(c).(tt))
               done;
-              s := !s +. (exp (-.(!z +. b.spread) *. times.(c)) *. remaining.(c))
+              s :=
+                !s
+                +. (exp (-.(!z +. b.spread +. s_shift) *. times.(c))
+                    *. remaining.(c))
             done;
             !s
         in
@@ -853,14 +875,14 @@ let values_into pricer shocks ~lo ~hi ?(horizon_days = 0) ?(vol_shift = [])
   done
 
 (** Position values in base currency, shape (n_scenarios, n_positions). *)
-let values pricer shocks ?(horizon_days = 0) ?(vol_shift = []) ?(scale = 1.0)
-    ?(vol_sigma = None) () =
+let values pricer shocks ?(horizon_days = 0) ?(vol_shift = [])
+    ?(spread_shift = []) ?(scale = 1.0) ?(vol_sigma = None) () =
   let n = Array.length shocks in
   if n = 0 then [||]
   else
     let out = Array.make_matrix n pricer.n_pos 0. in
-    values_into pricer shocks ~lo:0 ~hi:n ~horizon_days ~vol_shift ~scale
-      ~vol_sigma ~out ();
+    values_into pricer shocks ~lo:0 ~hi:n ~horizon_days ~vol_shift
+      ~spread_shift ~scale ~vol_sigma ~out ();
     out
 
 let base_values pricer =
