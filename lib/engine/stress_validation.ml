@@ -20,7 +20,8 @@ open Risk_core
 
 let pearson a b =
   let n = Array.length a in
-  if n <> Array.length b || n < 2 then err "validation: pearson length mismatch";
+  if n <> Array.length b then err "validation: pearson length mismatch";
+  if n < 2 then err "validation: pearson needs at least 2 observations";
   let mean v = Array.fold_left ( +. ) 0. v /. float_of_int n in
   let ma, mb = (mean a, mean b) in
   let cov = ref 0. and va = ref 0. and vb = ref 0. in
@@ -30,7 +31,8 @@ let pearson a b =
     va := !va +. (da ** 2.);
     vb := !vb +. (db ** 2.)
   done;
-  if !va = 0. || !vb = 0. then Float.nan else !cov /. sqrt (!va *. !vb)
+  if !va = 0. || !vb = 0. then err "validation: pearson zero-variance series"
+  else !cov /. sqrt (!va *. !vb)
 
 type benchmark_row = {
   factor_id : string;
@@ -52,9 +54,17 @@ let changes_on_dates panel sid ret_type =
         Array.init
           (Array.length col - 1)
           (fun i ->
+            let prev = col.(i) and cur = col.(i + 1) in
             match ret_type with
-            | Factors.Simple -> (col.(i + 1) /. col.(i)) -. 1.
-            | Factors.Log_return -> Float.log (col.(i + 1) /. col.(i))
+            | Factors.Simple ->
+                if prev <= 0. then
+                  err "validation: non-positive level in simple return for %s"
+                    sid
+                else (cur /. prev) -. 1.
+            | Factors.Log_return ->
+                if prev <= 0. || cur <= 0. then
+                  err "validation: non-positive level in log return for %s" sid
+                else Float.log (cur /. prev)
             | Factors.Diff -> assert false)
   in
   let tbl = Hashtbl.create 1024 in
@@ -76,15 +86,18 @@ let factor_benchmarks (panel : Stress_panel.panel) specs
       | Some (spec : Factors.factor_spec) -> (
           let j = Factors.factor_index fp fid in
           let built = Array.map (fun r -> r.(j)) fp.values in
+          let lookup_change tbl d =
+            match Hashtbl.find_opt tbl (Calendar.to_ordinal d) with
+            | Some v -> v
+            | None ->
+                err "validation: factor %s missing benchmark change on %s" fid
+                  (Calendar.to_string d)
+          in
           let bench =
             match spec.construct with
             | Factors.Weighted { constituents = c0 :: _; _ } ->
                 let tbl = changes_on_dates panel c0 spec.ret_type in
-                let b =
-                  Array.map
-                    (fun d -> Hashtbl.find tbl (Calendar.to_ordinal d))
-                    fp.dates
-                in
+                let b = Array.map (fun d -> lookup_change tbl d) fp.dates in
                 Some (c0, b)
             | Factors.Curve_pc { series_ids; _ } ->
                 let tbls =
@@ -96,10 +109,7 @@ let factor_benchmarks (panel : Stress_panel.panel) specs
                   Array.map
                     (fun d ->
                       let s = ref 0. in
-                      List.iter
-                        (fun tbl ->
-                          s := !s +. Hashtbl.find tbl (Calendar.to_ordinal d))
-                        tbls;
+                      List.iter (fun tbl -> s := !s +. lookup_change tbl d) tbls;
                       !s /. float_of_int (List.length tbls))
                     fp.dates
                 in
@@ -159,12 +169,12 @@ let window_backtest (fp : Factors.factor_panel) targets ~lambda ~window_days
   let stats = Hashtbl.create 64 in
   List.iter
     (fun (tg : Stress_model.target) ->
-      Hashtbl.replace stats tg.id (tg.kind, 0, 0., 0., 0.))
+      Hashtbl.replace stats (tg.kind, tg.id) (0, 0., 0., 0.))
     targets;
   let add_err (tg : Stress_model.target) e =
-    let kind, n, sae, sse, sbias = Hashtbl.find stats tg.id in
-    Hashtbl.replace stats tg.id
-      (kind, n + 1, sae +. abs_float e, sse +. (e ** 2.), sbias +. e)
+    let n, sae, sse, sbias = Hashtbl.find stats (tg.kind, tg.id) in
+    Hashtbl.replace stats (tg.kind, tg.id)
+      (n + 1, sae +. abs_float e, sse +. (e ** 2.), sbias +. e)
   in
   let n_windows = ref 0 in
   let origin = ref min_train in
@@ -198,7 +208,7 @@ let window_backtest (fp : Factors.factor_panel) targets ~lambda ~window_days
   done;
   let errors =
     Hashtbl.to_seq stats |> List.of_seq
-    |> List.map (fun (tid, (kind, n, sae, sse, sbias)) ->
+    |> List.map (fun ((kind, tid), (n, sae, sse, sbias)) ->
         {
           kind;
           target_id = tid;

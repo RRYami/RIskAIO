@@ -36,6 +36,24 @@ runbook for hierarchy changes, flags, and known limitations.
   pass/fail for slope/curvature. Single-constituent factors correlate 1.0
   by construction.
 
+## Statistical caveats
+
+- Per-window refits in `window_backtest` use only data before each origin, so
+  the beta map itself is leak-free. `lambda` still comes from full-sample CV,
+  and `Curve_pc` PCA loadings are fitted on the full history in
+  `Factors.build_panel`. Read the window errors as a walk-forward check of
+  that beta map.
+- `window_backtest` drops the intercept: `predict_pnl` is `β · dx` without
+  `mean_y * window_days`, matching stress P&L. Target drift therefore shows
+  up in `bias`.
+- `beta_churn` scales `|Δβ|` by an OLS-style `se_orig` that ignores ridge
+  shrinkage. `dev stress-validate` compares nested half vs full samples, so
+  a ratio `> 3` is a rule of thumb for investigation, not a formal
+  hypothesis test.
+- For any `Curve_pc` row, RMS deviation compares a PCA score with the
+  tenor-mean diff. Those series live on different scales, so only the
+  correlation is meaningful.
+
 ## Scenario semantics worth remembering
 
 - S1 shocks are in **original factor units** (decimal returns/diffs, vol in
