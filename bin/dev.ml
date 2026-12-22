@@ -125,8 +125,7 @@ let cmd_book rest =
   let pricer =
     Pricing.make_pricer book state
       (Market.build_factors bundle ~equity_ids:(Pricing.equity_ids book)
-         ~fx_ccys:(Pricing.currencies book)
-         ~curve_ccys:(Pricing.curve_ids book)
+         ~fx_ccys:(Pricing.currencies book) ~curve_ccys:(Pricing.curve_ids book)
          ~history_days:None)
   in
   let v0 = Pricing.base_values pricer in
@@ -194,8 +193,7 @@ let cmd_price rest =
   let book = Pricing.build_book holdings instruments state !base None in
   let factors =
     Market.build_factors bundle ~equity_ids:(Pricing.equity_ids book)
-      ~fx_ccys:(Pricing.currencies book)
-      ~curve_ccys:(Pricing.curve_ids book)
+      ~fx_ccys:(Pricing.currencies book) ~curve_ccys:(Pricing.curve_ids book)
       ~history_days:None
   in
   let pricer = Pricing.make_pricer book state factors in
@@ -505,7 +503,8 @@ let cmd_bench rest =
 
 let parse_scenario_arg s =
   let shocks =
-    s |> String.split_on_char ',' |> List.filter_map (fun kv ->
+    s |> String.split_on_char ','
+    |> List.filter_map (fun kv ->
         match String.split_on_char '=' kv with
         | [ fid; v ] ->
             Some
@@ -528,7 +527,9 @@ let parse_scenario_arg s =
     }
 
 let cmd_stress_fit rest =
-  let dir = ref "" and panel_dir = ref "" and base = ref "EUR"
+  let dir = ref ""
+  and panel_dir = ref ""
+  and base = ref "EUR"
   and scenarios_s = ref "" in
   Arg.parse_argv
     (Array.of_list ("stress-fit" :: rest))
@@ -550,8 +551,7 @@ let cmd_stress_fit rest =
   let book = Pricing.build_book holdings instruments state !base None in
   let panel = Stress_panel.load_dir !panel_dir in
   let fit =
-    Macro_fit.fit_from_panel_defaults panel bundle book
-      ~base_currency:!base
+    Macro_fit.fit_from_panel_defaults panel bundle book ~base_currency:!base
   in
   let fp = fit.factor_panel in
   Printf.printf "stress fit: p=%d window=%s..%s targets=%d lambda=%g\n"
@@ -562,9 +562,10 @@ let cmd_stress_fit rest =
   List.iter
     (fun (f : Stress_model.fit) ->
       let ranked =
-        Array.mapi (fun j b -> (j, b)) f.beta_orig |> Array.to_list
+        Array.mapi (fun j b -> (j, b)) f.beta_orig
+        |> Array.to_list
         |> List.sort (fun (_, a) (_, b) ->
-               Float.compare (abs_float b) (abs_float a))
+            Float.compare (abs_float b) (abs_float a))
         |> List.filteri (fun i _ -> i < 3)
       in
       Printf.printf "  %-14s %-28s %s\n"
@@ -572,16 +573,15 @@ let cmd_stress_fit rest =
         f.target_id
         (String.concat "  "
            (List.map
-              (fun (j, b) ->
-                Printf.sprintf "%s=%+.4g" fp.ids.(j) b)
+              (fun (j, b) -> Printf.sprintf "%s=%+.4g" fp.ids.(j) b)
               ranked)))
     fit.model.fits;
   let flagged =
     Stress_model.diagnostics fit.model
     |> List.filter_map (fun (d : Stress_model.factor_diag) ->
-           if d.mostly_explained then
-             Some (Printf.sprintf "%s(v=%.3f)" d.factor_id d.v_j)
-           else None)
+        if d.mostly_explained then
+          Some (Printf.sprintf "%s(v=%.3f)" d.factor_id d.v_j)
+        else None)
   in
   Printf.printf "  mostly-explained (v<0.10): %s\n"
     (match flagged with [] -> "none" | _ -> String.concat " " flagged);
@@ -626,9 +626,88 @@ let cmd_stress_fit rest =
     (fun (r : Run.result_row) ->
       if String.equal r.view "stress" then
         Printf.printf "stress %-16s %-12s %14.2f %s\n"
-          (Option.value r.key ~default:"") r.measure r.value
+          (Option.value r.key ~default:"")
+          r.measure r.value
           (Option.value r.value_currency ~default:"ccy"))
     res.rows
+
+let cmd_stress_validate rest =
+  let dir = ref "" and panel_dir = ref "" and base = ref "EUR" in
+  Arg.parse_argv
+    (Array.of_list ("stress-validate" :: rest))
+    [
+      ("--fixture", Arg.Set_string dir, "DIR fixture directory");
+      ("--panel", Arg.Set_string panel_dir, "DIR stress panel vintage directory");
+      ("--base", Arg.Set_string base, "CCY base currency (def EUR)");
+    ]
+    (fun _ -> ())
+    "dev stress-validate --fixture DIR --panel DIR [--base CCY]";
+  if !dir = "" || !panel_dir = "" then (
+    prerr_endline "dev stress-validate --fixture DIR --panel DIR [--base CCY]";
+    exit 2);
+  let holdings, instruments, bundle, _config, as_of = load_fixture !dir in
+  let state = Market.market_state bundle as_of in
+  let book = Pricing.build_book holdings instruments state !base None in
+  let panel = Stress_panel.load_dir !panel_dir in
+  let fit =
+    Macro_fit.fit_from_panel_defaults panel bundle book ~base_currency:!base
+  in
+  let fp = fit.factor_panel in
+  let t = Array.length fp.dates in
+  Printf.printf "validate: window=%s..%s rows=%d lambda=%g\n"
+    (Calendar.to_string fp.dates.(0))
+    (Calendar.to_string fp.dates.(t - 1))
+    t fit.model.lambda;
+  Printf.printf "-- factor benchmarks --\n";
+  List.iter
+    (fun (r : Stress_validation.benchmark_row) ->
+      Printf.printf "  %-18s vs %-24s corr=%+.4f rms=%.6g\n" r.factor_id
+        r.benchmark_id r.correlation r.rms_deviation)
+    (Stress_validation.factor_benchmarks panel fit.specs fp);
+  let p = Factors.size fp in
+  let min_train = max (p + 2) (t / 2) in
+  let bt =
+    Stress_validation.window_backtest fp fit.targets ~lambda:fit.model.lambda
+      ~window_days:20 ~step_days:20 ~min_train
+  in
+  Printf.printf "-- walk-forward 20d window backtest (%d windows) --\n"
+    bt.n_windows;
+  List.iteri
+    (fun i (e : Stress_validation.target_error) ->
+      if i < 10 then
+        Printf.printf "  %-14s %-36s mae=%.6g rmse=%.6g bias=%+.6g\n"
+          (Stress_model.kind_to_string e.kind)
+          e.target_id e.mae e.rmse e.bias)
+    bt.errors;
+  (* churn: first-half fit vs full fit *)
+  let half = t / 2 in
+  let orth_half =
+    Orthogonalize.orthogonalize fp.ids (Array.sub fp.values 0 half)
+  in
+  let fits_half =
+    List.map
+      (fun (tg : Stress_model.target) ->
+        Stress_model.ridge_fit orth_half
+          { tg with y = Array.sub tg.y 0 half }
+          ~lambda:fit.model.lambda)
+      fit.targets
+  in
+  let churn =
+    Stress_validation.beta_churn
+      { orth = orth_half; lambda = fit.model.lambda; fits = fits_half }
+      fit.model
+    |> List.sort (fun (a : Stress_validation.churn_row)
+                        (b : Stress_validation.churn_row) ->
+         Float.compare b.se_ratio a.se_ratio)
+  in
+  Printf.printf "-- beta churn half->full (top 5 by |delta|/SE) --\n";
+  List.iteri
+    (fun i (c : Stress_validation.churn_row) ->
+      if i < 5 then
+        Printf.printf "  %-14s %-36s %-18s delta=%+.6g ratio=%.2f\n"
+          (Stress_model.kind_to_string c.target_kind)
+          c.target_id c.factor_id c.delta c.se_ratio)
+    churn
 
 let usage =
   "dev: engine playground (non-production diagnostics)\n\
@@ -639,7 +718,8 @@ let usage =
   \  option --style european|american --right call|put --spot S --strike K \
    --years T [--rate R] [--div Q] [--vol SIG | --price P]\n\
   \  bench-run --fixture DIR [--mc N] [--base CCY]\n\
-  \  stress-fit --fixture DIR --panel DIR [--base CCY] [--scenarios F1=v,...]"
+  \  stress-fit --fixture DIR --panel DIR [--base CCY] [--scenarios F1=v,...]\n\
+  \  stress-validate --fixture DIR --panel DIR [--base CCY]"
 
 let () =
   match Array.to_list Sys.argv with
@@ -648,6 +728,7 @@ let () =
   | _ :: "option" :: rest -> cmd_option rest
   | _ :: "bench-run" :: rest -> cmd_bench rest
   | _ :: "stress-fit" :: rest -> cmd_stress_fit rest
+  | _ :: "stress-validate" :: rest -> cmd_stress_validate rest
   | _ ->
       prerr_endline usage;
       exit 2
