@@ -1,5 +1,6 @@
-"""Thin vendor extractor interface. Concrete FRED/ECB/Databento clients land in follow-on work."""
+"""Vendor extractor contracts and concrete clients."""
 
 from riskai_data.extractors.base import Extractor, IngestionRun, RawRecord
+from riskai_data.extractors.databento import DatabentoExtractor
 
-__all__ = ["Extractor", "IngestionRun", "RawRecord"]
+__all__ = ["DatabentoExtractor", "Extractor", "IngestionRun", "RawRecord"]
