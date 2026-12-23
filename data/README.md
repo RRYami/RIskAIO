@@ -6,10 +6,17 @@ transforms. Bronze tables live in Postgres/TimescaleDB (`db/bronze.sql`);
 Gold publishes into the existing `market_*` tables behind the OCaml `v_*`
 read contract.
 
-Vendor extractors for FRED, ECB, and Databento land in follow-on work. Until
-then, the test/dev-only `bronze_gold_fixture_job` loads deterministic Bronze
-fixtures and runs `dbt build`. Production Gold assets do not depend on that
-fixture load.
+FRED and ECB extractors live in `riskai_data.extractors` and write Bronze
+through the append-only loader in `riskai_data.bronze`. Their Dagster assets
+(`raw_fred_observations`, `raw_ecb_observations`; keys `bronze/fred_observations`
+and `bronze/ecb_observations`) are daily-partitioned. A single-day partition
+fetches `start_date=end_date=partition_date` and defaults `data_vintage` to the
+partition date; multi-day backfill windows fetch the inclusive range. Override
+with asset config `data_vintage` (ISO date or `"today"`), `use_today_vintage`,
+or explicit `start_date`/`end_date`. `fred_extractor` reads `FRED_API_KEY` lazily
+only when a run fetches; ECB needs no key. The test/dev-only
+`bronze_gold_fixture_job` remains isolated and loads deterministic Bronze
+fixtures before `dbt build`; production Gold assets do not depend on it.
 
 ## Setup
 

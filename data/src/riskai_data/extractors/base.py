@@ -25,6 +25,11 @@ class RawRecord:
     obs_date: date
     vendor_id: str
     payload: Mapping[str, Any] = field(default_factory=dict)
+    # Optional source-shaped fields written to dedicated Bronze columns.
+    # `payload` still carries the full vendor row/metadata.
+    value: str | None = None
+    realtime_start: date | None = None
+    realtime_end: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
