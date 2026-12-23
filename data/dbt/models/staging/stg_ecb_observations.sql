@@ -25,11 +25,11 @@ select
     payload,
     case
         when value_text is null then null
-        when btrim(value_text) in ('', '.') then null
+        when lower(btrim(value_text)) in ('', '.', 'nan', 'na', 'n/a') then null
         else value_text::numeric
     end as value_numeric
 from ranked
 where
     vintage_rank = 1
     and value_text is not null
-    and btrim(value_text) not in ('', '.')
+    and lower(btrim(value_text)) not in ('', '.', 'nan', 'na', 'n/a')

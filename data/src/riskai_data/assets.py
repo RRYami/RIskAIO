@@ -16,6 +16,13 @@ from dagster import (
 )
 from dagster_dbt import DbtCliResource, DbtProject, dbt_assets
 
+from riskai_data.connectors import (  # noqa: F401 - re-exported asset definitions
+    ecb_bronze_job,
+    macro_bronze_job,
+    raw_ecb_observations,
+    raw_fred_observations,
+)
+from riskai_data.connectors import fred_bronze_job as fred_bronze_job
 from riskai_data.dbt_project import (
     DBT_PROFILES_DIR,
     DBT_PROJECT_DIR,

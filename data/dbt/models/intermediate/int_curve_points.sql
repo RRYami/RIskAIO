@@ -18,6 +18,7 @@ ecb as (
         m.tenor,
         t.tenor_years,
         (e.value_numeric / {{ var('curve_percent_scale') }})::double precision as zero_rate,
+        e.data_vintage,
         e.ingested_at
     from {{ ref('stg_ecb_observations') }} as e
     inner join {{ ref('stg_sources_map') }} as m
@@ -40,7 +41,7 @@ ecb_ranked as (
         zero_rate,
         row_number() over (
             partition by date, curve_id, tenor
-            order by ingested_at desc
+            order by data_vintage desc, ingested_at desc
         ) as source_rank
     from ecb
 )
