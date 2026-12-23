@@ -542,6 +542,10 @@ def _cleanup_e2e_vintage(vintage: str) -> None:
                 (vintage,),
             )
             cur.execute(
+                "DELETE FROM raw.ecb_observations WHERE data_vintage = %s",
+                (vintage,),
+            )
+            cur.execute(
                 "DELETE FROM raw.ingestion_runs WHERE data_vintage = %s",
                 (vintage,),
             )
@@ -578,6 +582,25 @@ def test_databento_e2e_bronze_to_gold_exact_numeric_and_idempotent() -> None:
         assert len(records) == 1
 
         started_at = datetime(2026, 12, 23, 12, 0, tzinfo=UTC)
+        with psycopg.connect(database_url_from_env()) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO raw.ecb_observations
+                        (series_key, obs_date, value, source, data_vintage,
+                         ingested_at, payload)
+                    VALUES (%s, %s, %s, 'ECB', %s, %s, %s)
+                    """,
+                    (
+                        "EXR.D.USD.EUR.SP00.A",
+                        obs_date,
+                        "1.0876543210",
+                        vintage,
+                        started_at,
+                        Jsonb({"test": "ris9"}),
+                    ),
+                )
+            conn.commit()
         with psycopg.connect(database_url_from_env()) as conn:
             assert (
                 load_databento_ohlcv(
