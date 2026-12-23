@@ -16,8 +16,45 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      ocaml: ${{ steps.filter.outputs.ocaml }}
+      data: ${{ steps.filter.outputs.data }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Filter paths
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            ocaml:
+              - 'lib/**'
+              - 'bin/**'
+              - 'test/**'
+              - 'db/**'
+              - 'python/**'
+              - 'Makefile'
+              - 'dune'
+              - 'dune-project'
+              - '*.opam'
+              - '.ocamlformat'
+              - '.github/workflows/ci.yml'
+            data:
+              - 'data/**'
+              - 'docker-compose.yml'
+              - '.env.example'
+              - 'db/**'
+              - '.github/workflows/ci.yml'
+
   build-and-test:
     name: Build and test
+    needs: changes
+    # Path filters apply to pull requests. Pushes to main always run.
+    if: github.event_name == 'push' || needs.changes.outputs.ocaml == 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -52,3 +89,90 @@ jobs:
 
       - name: Test
         run: opam exec -- dune runtest
+
+  data-tests:
+    name: Data tests
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.data == 'true'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: data
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: data/uv.lock
+
+      - name: Sync Python dependencies
+        run: uv sync --frozen --group dev
+
+      - name: Ruff
+        run: uv run ruff check
+
+      - name: Pytest
+        run: uv run pytest
+
+      - name: Validate Dagster definitions
+        run: uv run dagster definitions validate
+
+  ci-ok:
+    name: CI
+    needs: [changes, build-and-test, data-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check required jobs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          OCAML_CHANGED: ${{ needs.changes.outputs.ocaml }}
+          DATA_CHANGED: ${{ needs.changes.outputs.data }}
+          OCAML_RESULT: ${{ needs.build-and-test.result }}
+          DATA_RESULT: ${{ needs.data-tests.result }}
+        run: |
+          set -euo pipefail
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "Path filter job failed: $CHANGES_RESULT"
+            exit 1
+          fi
+
+          ocaml_required=false
+          data_required=false
+          if [ "$EVENT_NAME" = "push" ] || [ "$OCAML_CHANGED" = "true" ]; then
+            ocaml_required=true
+          fi
+          if [ "$EVENT_NAME" = "push" ] || [ "$DATA_CHANGED" = "true" ]; then
+            data_required=true
+          fi
+
+          fail=0
+          if [ "$ocaml_required" = true ]; then
+            if [ "$OCAML_RESULT" != "success" ]; then
+              echo "OCaml Build and test was required and finished: $OCAML_RESULT"
+              fail=1
+            fi
+          elif [ "$OCAML_RESULT" != "skipped" ] && [ "$OCAML_RESULT" != "success" ]; then
+            echo "OCaml Build and test finished unexpectedly: $OCAML_RESULT"
+            fail=1
+          fi
+
+          if [ "$data_required" = true ]; then
+            if [ "$DATA_RESULT" != "success" ]; then
+              echo "Data tests were required and finished: $DATA_RESULT"
+              fail=1
+            fi
+          elif [ "$DATA_RESULT" != "skipped" ] && [ "$DATA_RESULT" != "success" ]; then
+            echo "Data tests finished unexpectedly: $DATA_RESULT"
+            fail=1
+          fi
+
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "CI gate passed (ocaml_required=$ocaml_required data_required=$data_required)"

@@ -7,3 +7,9 @@ __pycache__/
 *.pyc
 .DS_Store
 .env
+.venv/
+data/.venv/
+.ruff_cache/
+.pytest_cache/
+.dagster/
+.tmp_dagster_home_*/

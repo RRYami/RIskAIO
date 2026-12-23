@@ -1,0 +1,161 @@
+# Vendor series id → canonical engine id.
+# Extractors read this registry; Gold/dbt later joins Bronze rows onto
+# market_curves / market_fx / market_prices / factor series.
+#
+# Canonical ids:
+#   curve  SWAP:<CCY> | GOV:<COUNTRY>:<CCY> | ISSUER:<issuer>:<CCY> | RATING:<rating>:<CCY>
+#   fx     FX:<CCY>   (Gold publishes market_fx.currency + rate_to_eur)
+#   macro  series_id matching ^[A-Z0-9:_-]+$
+#   price  instrument id
+# Curve tenors are the Q14 grid: 1M 3M 6M 1Y 2Y 3Y 5Y 7Y 10Y 15Y 20Y 30Y.
+
+version: 1
+
+vendors:
+  fred:
+    source: FRED
+    series:
+      # US Treasury constant-maturity yields → GOV:US:USD
+      - vendor_id: DGS1MO
+        kind: curve
+        canonical_id: GOV:US:USD
+        tenor: 1M
+      - vendor_id: DGS3MO
+        kind: curve
+        canonical_id: GOV:US:USD
+        tenor: 3M
+      - vendor_id: DGS6MO
+        kind: curve
+        canonical_id: GOV:US:USD
+        tenor: 6M
+      - vendor_id: DGS1
+        kind: curve
+        canonical_id: GOV:US:USD
+        tenor: 1Y
+      - vendor_id: DGS2
+        kind: curve
+        canonical_id: GOV:US:USD
+        tenor: 2Y
+      - vendor_id: DGS3
+        kind: curve
+        canonical_id: GOV:US:USD
+        tenor: 3Y
+      - vendor_id: DGS5
+        kind: curve
+        canonical_id: GOV:US:USD
+        tenor: 5Y
+      - vendor_id: DGS7
+        kind: curve
+        canonical_id: GOV:US:USD
+        tenor: 7Y
+      - vendor_id: DGS10
+        kind: curve
+        canonical_id: GOV:US:USD
+        tenor: 10Y
+      - vendor_id: DGS20
+        kind: curve
+        canonical_id: GOV:US:USD
+        tenor: 20Y
+      - vendor_id: DGS30
+        kind: curve
+        canonical_id: GOV:US:USD
+        tenor: 30Y
+      # Macro / vol / commodity / credit anchors used by the stress panel
+      - vendor_id: VIXCLS
+        kind: macro
+        canonical_id: VIXCLS
+      - vendor_id: DCOILWTICO
+        kind: macro
+        canonical_id: DCOILWTICO
+      - vendor_id: BAMLC0A0CM
+        kind: macro
+        canonical_id: BAMLC0A0CM
+      - vendor_id: BAMLH0A0HYM2
+        kind: macro
+        canonical_id: BAMLH0A0HYM2
+      # USD per 1 EUR; Gold inverts to rate_to_eur (EUR per 1 USD)
+      - vendor_id: DEXUSEU
+        kind: fx
+        canonical_id: FX:USD
+        currency: USD
+
+  ecb:
+    source: ECB
+    series:
+      # Euro-area AAA government spot curve, used as the EUR sovereign proxy
+      # until a dedicated GOV:DE:EUR feed is wired.
+      - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_3M
+        kind: curve
+        canonical_id: GOV:DE:EUR
+        tenor: 3M
+      - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_6M
+        kind: curve
+        canonical_id: GOV:DE:EUR
+        tenor: 6M
+      - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_1Y
+        kind: curve
+        canonical_id: GOV:DE:EUR
+        tenor: 1Y
+      - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_2Y
+        kind: curve
+        canonical_id: GOV:DE:EUR
+        tenor: 2Y
+      - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_5Y
+        kind: curve
+        canonical_id: GOV:DE:EUR
+        tenor: 5Y
+      - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_10Y
+        kind: curve
+        canonical_id: GOV:DE:EUR
+        tenor: 10Y
+      - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_30Y
+        kind: curve
+        canonical_id: GOV:DE:EUR
+        tenor: 30Y
+      # Euro-area all-issuer curve as the SWAP:EUR scaffold (RIS-8 fills the
+      # remaining Q14 tenors from the live ECB/swap feed).
+      - vendor_id: YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_2Y
+        kind: curve
+        canonical_id: SWAP:EUR
+        tenor: 2Y
+      - vendor_id: YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y
+        kind: curve
+        canonical_id: SWAP:EUR
+        tenor: 10Y
+      # ECB reference rates: foreign currency per 1 EUR
+      - vendor_id: EXR.D.USD.EUR.SP00.A
+        kind: fx
+        canonical_id: FX:USD
+        currency: USD
+      - vendor_id: EXR.D.GBP.EUR.SP00.A
+        kind: fx
+        canonical_id: FX:GBP
+        currency: GBP
+      - vendor_id: EXR.D.JPY.EUR.SP00.A
+        kind: fx
+        canonical_id: FX:JPY
+        currency: JPY
+
+  databento:
+    source: DATABENTO
+    series:
+      - vendor_id: SPY
+        kind: price
+        canonical_id: SPY
+        currency: USD
+        dataset: EQUS.SUMMARY
+      - vendor_id: SOXX
+        kind: price
+        canonical_id: SOXX
+        currency: USD
+        dataset: EQUS.SUMMARY
+      - vendor_id: AAPL
+        kind: price
+        canonical_id: AAPL
+        currency: USD
+        dataset: EQUS.SUMMARY
+      - vendor_id: MSFT
+        kind: price
+        canonical_id: MSFT
+        currency: USD
+        dataset: EQUS.SUMMARY
