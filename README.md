@@ -4,7 +4,7 @@ OCaml 5.3 + dune portfolio risk engine: valuation, exposures, backtesting,
 Monte Carlo, constrained SSVI volatility surfaces, BS-2002 American options,
 bond curves/YTM/convexity, macro stress testing, a REST API worker, and
 Postgres persistence. Calibration, simulation, and pricing are pure OCaml.
-Data ingestion is a separate service.
+Data ingestion is a separate service; see [`docs/data-architecture.md`](docs/data-architecture.md).
 
 ## Capabilities
 
@@ -42,7 +42,8 @@ lib/db/       Postgres read contract: v_* views → Marketdata.bundle (no DB dri
 lib/api/      REST worker: jobs, memory/Postgres stores, service, HTTP routes
 db/           schema.sql (market contract), runs.sql (run archive),
               stress.sql (factor/model registry)
-docs/         stress-panel-contract.md, stress-testing.md
+docs/         stress-panel-contract.md, stress-testing.md,
+              data-architecture.md
 bin/          risk-ai (check | parity), perf, surface (calibrate|recanon|run),
               dev (book | price | option | bench-run | stress-fit |
               stress-validate — playground, non-production),
