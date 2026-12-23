@@ -66,6 +66,8 @@ Engine matrices stay `float array array`. Fixtures stay JSON/CSV. `lib/core` and
 
 ## Setup, build, test, format
 
+**Docs-only PRs:** If `git diff` touches only Markdown/documentation files (`README.md`, `AGENTS.md`, `PERF.md`, files under `docs/` or `Plan/`), skip local OCaml setup. Do not install or create an opam/OCaml switch (`make switch`, `make deps`) and do not run `make fmt`, `make build`, or `make test`. Verify the diff contains only documentation files, commit, push, and let GitHub Actions CI run on the PR. Any non-documentation change uses the setup below.
+
 Put opam on `PATH` (`$HOME/.local/bin` in the documented setup). Makefile dune invocations go through `opam exec --switch=5.3.0`.
 
 ```bash
@@ -136,7 +138,7 @@ When changing numerics:
 
 ## Code conventions
 
-- Format with `make fmt` before opening a PR.
+- Format with `make fmt` before opening a PR. Docs-only PRs skip `make fmt`; see Setup, build, test, format.
 - Keep Python helpers stdlib-only and deterministic for a given `--seed`.
 - `fixtures/` is gitignored. Generated universes and panels stay out of git.
 - Config that changes results belongs in `lib/engine/config.ml` and must round-trip through `to_yojson` / `of_yojson`.
@@ -148,7 +150,7 @@ When changing numerics:
 
 - Branch from `main`. Open the PR against `main`.
 - Keep the change focused. A numeric or contract change stays separate from unrelated refactors.
-- Run `make fmt` and `make test` at minimum. Run `make parity` for engine/fixture changes. Generate `make fixtures` and `make stress-panel` when those paths are in scope.
+- Docs-only PRs skip local opam setup and `make` targets; see Setup, build, test, format. For all other PRs, run `make fmt` and `make test` at minimum. Run `make parity` for engine/fixture changes. Generate `make fixtures` and `make stress-panel` when those paths are in scope.
 - If `dune-project` deps change, rebuild so `risk-ai.opam` stays generated and consistent, and update the `make deps` package list when a new opam package is required.
 - If `db/stress.sql` changes, update `Risk_api.Pg.stress_ddl` to match.
-- In the PR, name the make targets you ran and whether fixtures/oracles were present.
+- In the PR, name the make targets you ran and whether fixtures/oracles were present. Docs-only PRs should say that local `make` was skipped and CI will run on the PR.
