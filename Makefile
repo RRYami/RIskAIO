@@ -2,7 +2,7 @@ SWITCH ?= 5.3.0
 DUNE := opam exec --switch=$(SWITCH) -- dune
 
 .PHONY: switch deps build test test-unit fixtures parity api fmt clean stress-panel \
-	db-up db-migrate db-reset db-down
+	db-up db-migrate db-reset db-down data-sync data-test dagster-dev
 
 switch: # one-time: create the OCaml 5.3.0 opam switch
 	opam switch create $(SWITCH) ocaml-base-compiler.5.3.0
@@ -63,3 +63,15 @@ db-reset: # drop the named volume and recreate a fresh migrated database
 
 db-down:
 	docker compose down
+
+# Python data platform (no OCaml toolchain required).
+data-sync: # install data/ package + dev tools via uv
+	cd data && uv sync --group dev
+
+data-test: data-sync # ruff + pytest + Dagster definition load
+	cd data && uv run ruff check
+	cd data && uv run pytest
+	cd data && uv run dagster definitions validate
+
+dagster-dev: data-sync # Dagster UI (http://127.0.0.1:3000)
+	cd data && uv run dagster dev

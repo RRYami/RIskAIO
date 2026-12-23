@@ -2,7 +2,7 @@
 
 Practical notes for coding agents. Commands, paths, and names below match the current tree, `Makefile`, `dune-project`, and tests.
 
-RiskAI is an OCaml 5.3 + dune port of the RiskStartUp risk engine (engine-first). Calibration, simulation, and pricing are pure OCaml. Fixture generation is stdlib Python. Cross-language oracle goldens and real market ingestion live outside this repo.
+RiskAI is an OCaml 5.3 + dune port of the RiskStartUp risk engine (engine-first). Calibration, simulation, and pricing are pure OCaml. Fixture generation is stdlib Python. Cross-language oracle goldens live outside this repo. Market-data ingestion is the `data/` Python package (Dagster + `sources.yaml`); see `docs/data-architecture.md`.
 
 Read `README.md` for product status and agreed divergences from Python. Read `PERF.md` before changing BLAS, allocation, or domain parallelism. Design specs live in `Plan/` (`StressTest_plan.md`, `Factors_design_plan.md`, `PCA-IVol-Shock_riskEngine.txt`). The stress-panel wire format is `docs/stress-panel-contract.md`.
 
@@ -26,8 +26,10 @@ bin/          main.ml (risk-ai check|parity), perf.ml, surface.ml,
               dev.ml (playground), api.ml (REST worker)
 test/         alcotest: test_all.ml, test_p3.ml, test_p4.ml, test_p5.ml
 python/       export_fixtures.py, gen_stress_panel.py (stdlib only)
+data/         uv package: Dagster definitions, Extractor protocol,
+              sources.yaml registry (`src/riskai_data/`)
 fixtures/     generated, gitignored
-docs/         stress-panel-contract.md
+docs/         stress-panel-contract.md, data-architecture.md
 ```
 
 Dune wraps each `lib/*` directory. Callers use `Risk_core.Money`, `Risk_engine.Run`, `Risk_db.Db`, `Risk_api.Server`. There are no `.mli` files; module comments are the public contract.
@@ -67,7 +69,9 @@ Engine matrices stay `float array array`. Fixtures stay JSON/CSV. `lib/core` and
 
 ## Setup, build, test, format
 
-**Docs-only PRs:** If `git diff` touches only Markdown/documentation files (`README.md`, `AGENTS.md`, `PERF.md`, files under `docs/` or `Plan/`), skip local OCaml setup. Do not install or create an opam/OCaml switch (`make switch`, `make deps`) and do not run `make fmt`, `make build`, or `make test`. Verify the diff contains only documentation files, commit, push, and let GitHub Actions CI run on the PR. Any non-documentation change uses the setup below.
+**Docs-only PRs:** If `git diff` touches only Markdown/documentation files (`README.md`, `AGENTS.md`, `PERF.md`, files under `docs/` or `Plan/`), skip local OCaml setup. Do not install or create an opam/OCaml switch (`make switch`, `make deps`) and do not run `make fmt`, `make build`, or `make test`. Verify the diff contains only documentation files, commit, push, and let GitHub Actions CI run on the PR.
+
+**Data-platform PRs:** If `git diff` touches `data/` (and optionally docs, `Makefile` data targets, or `.github/workflows/ci.yml`) and does not touch OCaml sources (`lib/`, `bin/`, `test/`, dune/opam files), skip local opam/dune builds. Run `make data-test` instead. Any OCaml or mixed change uses the setup below.
 
 Put opam on `PATH` (`$HOME/.local/bin` in the documented setup). Makefile dune invocations go through `opam exec --switch=5.3.0`.
 
@@ -91,6 +95,9 @@ make clean     # dune clean, then rm -rf fixtures/mini-v1
 | `make parity` | `build` + `fixtures`, then `RISK_AI_FIXTURES=… dune runtest --force` and `risk-ai parity --fixture fixtures/mini-v1` |
 | `make api` | `dune exec bin/api.exe -- --port 8080` (memory store) |
 | `make perf` / `make perf-big` | scaled probes; see `PERF.md` |
+| `make data-sync` | `uv sync` in `data/` |
+| `make data-test` | `data/`: ruff, pytest, `dagster definitions validate` |
+| `make dagster-dev` | Dagster UI for the `data/` location |
 
 Useful binaries after `make build`:
 
@@ -140,7 +147,7 @@ When changing numerics:
 ## Code conventions
 
 - Format with `make fmt` before opening a PR. Docs-only PRs skip `make fmt`; see Setup, build, test, format.
-- Keep Python helpers stdlib-only and deterministic for a given `--seed`.
+- Keep fixture/panel Python helpers (`python/`) stdlib-only and deterministic for a given `--seed`. The `data/` package uses `uv`, Dagster, and third-party libraries.
 - `fixtures/` is gitignored. Generated universes and panels stay out of git.
 - Config that changes results belongs in `lib/engine/config.ml` and must round-trip through `to_yojson` / `of_yojson`.
 - API request bodies reuse the fixture JSON shapes (`holdings`, `instruments`, `marketdata`, `config`, optional `surf_fits`).
@@ -151,7 +158,7 @@ When changing numerics:
 
 - Branch from `main`. Open the PR against `main`.
 - Keep the change focused. A numeric or contract change stays separate from unrelated refactors.
-- Docs-only PRs skip local opam setup and `make` targets; see Setup, build, test, format. For all other PRs, run `make fmt` and `make test` at minimum. Run `make parity` for engine/fixture changes. Generate `make fixtures` and `make stress-panel` when those paths are in scope.
+- Docs-only PRs skip local opam setup and `make` targets; see Setup, build, test, format. Data-platform PRs that do not touch OCaml sources run `make data-test` and skip opam/dune. For all other PRs, run `make fmt` and `make test` at minimum. Run `make parity` for engine/fixture changes. Generate `make fixtures` and `make stress-panel` when those paths are in scope.
 - If `dune-project` deps change, rebuild so `risk-ai.opam` stays generated and consistent, and update the `make deps` package list when a new opam package is required.
 - If `db/stress.sql` changes, update `Risk_api.Pg.stress_ddl` to match.
-- In the PR, name the make targets you ran and whether fixtures/oracles were present. Docs-only PRs should say that local `make` was skipped and CI will run on the PR.
+- In the PR, name the make targets you ran and whether fixtures/oracles were present. Docs-only PRs should say that local `make` was skipped and CI will run on the PR. Data-platform PRs should name `make data-test` and whether TimescaleDB was running.

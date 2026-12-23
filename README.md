@@ -41,7 +41,8 @@ lib/engine/   config, stats, options, market, pricing, run, backtest,
 lib/db/       Postgres read contract: v_* views → Marketdata.bundle (no DB driver)
 lib/api/      REST worker: jobs, memory/Postgres stores, service, HTTP routes
 db/           schema.sql (market contract), runs.sql (run archive),
-              stress.sql (factor/model registry)
+              stress.sql (factor/model registry), bronze.sql, timescale.sql
+data/         uv Python package: Dagster, sources.yaml, extractor protocol
 docs/         stress-panel-contract.md, stress-testing.md,
               data-architecture.md
 bin/          risk-ai (check | parity), perf, surface (calibrate|recanon|run),
@@ -54,8 +55,18 @@ python/       export_fixtures.py — synthetic fixture generator (stdlib);
               gen_stress_panel.py — synthetic macro stress panel
 fixtures/     generated (gitignored); soxx-v1 is the real-data demo book
 Plan/         design specs (stress testing, factors, PCA IV shocks)
-.github/workflows/  GitHub Actions CI (build + unit tests)
+.github/workflows/  GitHub Actions CI (path-filtered OCaml + data jobs)
 ```
+
+## Data platform (local)
+
+```bash
+make data-sync     # uv sync in data/
+make data-test     # ruff, pytest, Dagster definitions validate
+make dagster-dev   # http://127.0.0.1:3000
+```
+
+See [`data/README.md`](data/README.md) and [`docs/data-architecture.md`](docs/data-architecture.md).
 
 ## API worker (production path)
 

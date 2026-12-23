@@ -189,10 +189,11 @@ GitHub Actions is path-filtered so the two pipelines run independently:
 | Paths | Job |
 |---|---|
 | `lib/`, `bin/`, `test/`, `db/`, OCaml CI files | Existing OCaml 5.3 build + unit tests |
-| `data/`, `data/dbt/`, `docker-compose.yml` | Python / dbt checks |
+| `data/`, `data/dbt/`, `db/`, `docker-compose.yml` | Python / dbt checks |
 
-Docs-only changes under `docs/` skip local language toolchains;
-GitHub Actions CI still runs on the PR.
+Pushes to `main` run both jobs. Docs-only pull requests skip both language
+jobs; a final `CI` gate reports success so required checks do not stick
+pending. Docs-only changes under `docs/` skip local language toolchains.
 
 ## 7. Local database quickstart
 
@@ -209,9 +210,23 @@ Default URL: `postgresql://riskai:riskai@127.0.0.1:5432/riskai`.
 Migration order is `schema.sql`, `runs.sql`, `stress.sql`, `bronze.sql`,
 `timescale.sql` (`db/migrate.sh`). Details: [`db/README.md`](../db/README.md).
 
+## 8. Local data-platform commands
+
+```bash
+make data-sync       # uv sync in data/
+make data-test       # ruff check, pytest, dagster definitions validate
+make dagster-dev     # Dagster UI at http://127.0.0.1:3000
+```
+
+`data/sources.yaml` maps vendor series onto canonical ids. The loader
+(`riskai_data.registry.load_sources_registry`) checks curve-id shape, Q14
+tenors, vendor names, and duplicate keys. Extractors implement the thin
+`Extractor.fetch(...)` protocol and stamp Bronze `source`, `data_vintage`,
+and `ingested_at`. Details: [`data/README.md`](../data/README.md).
+
 ## Out of scope for this document
 
-- Implementing `data/` or dbt models (follow-on PRs)
+- dbt models and live vendor extractors (follow-on PRs)
 - Changing `v_*` column contracts or Q14 tenors
 - Tick / intraday storage
 - Replacing the JSON fixture bridge used by tests and `make parity`
