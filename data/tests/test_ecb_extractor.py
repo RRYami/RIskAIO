@@ -28,6 +28,13 @@ EXR_CSV = (
 )
 
 
+def _body_fetcher(body: str):
+    def fetcher(url: str, params: dict[str, str]) -> str:
+        return body
+
+    return fetcher
+
+
 def _specs(ids: set[str]) -> list:
     return [
         spec
@@ -229,3 +236,73 @@ def test_ecb_extractor_rejects_bad_vintage_and_window() -> None:
         extractor.fetch(specs, date(2026, 12, 23), date(2026, 12, 22), "2026-12-22")
     with pytest.raises(Exception, match="data_vintage"):
         extractor.fetch(specs, date(2026, 12, 22), date(2026, 12, 22), "bad")
+
+
+class _FakeResponse:
+    def __init__(self, status_code: int, content: bytes = b"") -> None:
+        self.status_code = status_code
+        self.content = content
+
+
+class _FakeHttpClient:
+    def __init__(self, response: _FakeResponse) -> None:
+        self.response = response
+        self.calls = 0
+
+    def get(
+        self,
+        url: str,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> _FakeResponse:
+        self.calls += 1
+        return self.response
+
+
+def test_ecb_extractor_empty_csv_body_returns_no_rows() -> None:
+    specs = _specs({"EXR.D.USD.EUR.SP00.A"})
+    for body in ("", "  \n\t "):
+        extractor = EcbExtractor(fetcher=_body_fetcher(body), clock=lambda: FIXED_NOW)
+        rows = extractor.fetch(
+            specs,
+            date(2026, 12, 22),
+            date(2026, 12, 22),
+            "2026-12-22",
+        )
+        assert rows == []
+
+
+def test_ecb_extractor_empty_json_body_returns_no_rows() -> None:
+    specs = _specs({"YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_2Y"})
+    for body in ("", "  \n "):
+        extractor = EcbExtractor(
+            format="sdmx-json",
+            fetcher=_body_fetcher(body),
+            clock=lambda: FIXED_NOW,
+        )
+        rows = extractor.fetch(
+            specs,
+            date(2026, 12, 21),
+            date(2026, 12, 22),
+            "2026-12-22",
+        )
+        assert rows == []
+
+
+def test_ecb_extractor_http_404_returns_no_rows() -> None:
+    client = _FakeHttpClient(_FakeResponse(404, b""))
+    extractor = EcbExtractor(
+        http_client=client,
+        max_retries=3,
+        backoff_seconds=0,
+        clock=lambda: FIXED_NOW,
+    )
+    rows = extractor.fetch(
+        _specs({"EXR.D.USD.EUR.SP00.A"}),
+        date(2026, 12, 22),
+        date(2026, 12, 22),
+        "2026-12-22",
+    )
+    assert rows == []
+    assert client.calls == 1

@@ -30,6 +30,7 @@ from dagster import (
 from riskai_data.bronze import load_bronze_records, make_run_id, record_failed_run
 from riskai_data.extractors.ecb import DEFAULT_ECB_BASE_URL, EcbExtractor
 from riskai_data.extractors.fred import DEFAULT_FRED_BASE_URL, FRED_API_KEY_ENV, FredExtractor
+from riskai_data.extractors.http import redact_api_key
 from riskai_data.registry import load_sources_registry
 from riskai_data.resources import PostgresResource
 
@@ -207,7 +208,7 @@ def _run_connector_asset(
                     started_at=started_at,
                     metadata={
                         **run_metadata,
-                        "error": str(exc),
+                        "error": redact_api_key(str(exc)),
                         "error_type": type(exc).__name__,
                     },
                 )
@@ -248,7 +249,7 @@ def _run_connector_asset(
     key=AssetKey(["bronze", "fred_observations"]),
     group_name="bronze",
     partitions_def=FRED_PARTITIONS,
-    backfill_policy=BackfillPolicy.multi_run(),
+    backfill_policy=BackfillPolicy.single_run(),
 )
 def raw_fred_observations(
     context: AssetExecutionContext,
@@ -274,7 +275,7 @@ def raw_fred_observations(
     key=AssetKey(["bronze", "ecb_observations"]),
     group_name="bronze",
     partitions_def=ECB_PARTITIONS,
-    backfill_policy=BackfillPolicy.multi_run(),
+    backfill_policy=BackfillPolicy.single_run(),
 )
 def raw_ecb_observations(
     context: AssetExecutionContext,

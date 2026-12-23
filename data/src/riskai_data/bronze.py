@@ -16,6 +16,7 @@ from psycopg import Connection
 from psycopg.types.json import Jsonb
 
 from riskai_data.extractors.base import IngestionRun, RawRecord
+from riskai_data.extractors.http import redact_api_key
 
 FRED_SOURCE = "FRED"
 ECB_SOURCE = "ECB"
@@ -104,7 +105,7 @@ def load_bronze_records(
         _rollback(conn)
         failure_metadata = {
             **base_metadata,
-            "error": str(exc),
+            "error": redact_api_key(str(exc)),
             "error_type": type(exc).__name__,
             "attempted_rows": len(record_list),
         }
@@ -149,7 +150,7 @@ def load_with_audit(
             started_at=run_started,
             metadata={
                 **dict(metadata or {}),
-                "error": str(exc),
+                "error": redact_api_key(str(exc)),
                 "error_type": type(exc).__name__,
             },
         )

@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import io
 import json
 from datetime import UTC, date, datetime
 from typing import Any
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -261,3 +263,75 @@ def test_fred_extractor_can_disable_realtime_params() -> None:
     ) == []
     assert "realtime_start" not in seen[0]
     assert "realtime_end" not in seen[0]
+
+
+def _assert_api_key_not_in_exception_chain(exc: BaseException, api_key: str) -> None:
+    pending: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        assert api_key not in str(current)
+        assert api_key not in repr(current)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        if current.__context__ is not None:
+            pending.append(current.__context__)
+
+
+def test_fred_extractor_redacts_api_key_on_http_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api_key = "secret-http-api-key-12345"
+
+    def fake_urlopen(request: Any, timeout: float | None = None) -> Any:
+        url = request.full_url
+        body = f"rejected api_key={api_key} for {url}".encode()
+        raise HTTPError(url, 400, f"Bad request for {url}", None, io.BytesIO(body))
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    extractor = FredExtractor(
+        api_key=api_key,
+        max_retries=0,
+        backoff_seconds=0,
+        clock=lambda: FIXED_NOW,
+    )
+    with pytest.raises(FredAPIError) as exc_info:
+        extractor.fetch(
+            _specs({"DGS10"}),
+            date(2026, 12, 22),
+            date(2026, 12, 22),
+            "2026-12-22",
+        )
+    exc = exc_info.value
+    _assert_api_key_not_in_exception_chain(exc, api_key)
+    assert "api_key=REDACTED" in str(exc)
+
+
+def test_fred_extractor_redacts_api_key_on_url_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api_key = "secret-url-api-key-67890"
+
+    def fake_urlopen(request: Any, timeout: float | None = None) -> Any:
+        raise URLError(f"unreachable {request.full_url} api_key={api_key}")
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    extractor = FredExtractor(
+        api_key=api_key,
+        max_retries=0,
+        backoff_seconds=0,
+        clock=lambda: FIXED_NOW,
+    )
+    with pytest.raises(FredAPIError) as exc_info:
+        extractor.fetch(
+            _specs({"DGS10"}),
+            date(2026, 12, 22),
+            date(2026, 12, 22),
+            "2026-12-22",
+        )
+    exc = exc_info.value
+    _assert_api_key_not_in_exception_chain(exc, api_key)
+    assert "api_key=REDACTED" in str(exc)

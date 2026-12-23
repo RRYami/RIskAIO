@@ -111,9 +111,11 @@ class EcbExtractor:
                     url, params=params, headers={"Accept": accept}
                 )
             except HttpTransportError as exc:
+                if exc.status_code == 404:
+                    continue
                 raise EcbAPIError(
                     f"ECB request failed for {spec.vendor_id}: {exc}"
-                ) from exc
+                ) from None
 
             if self._parse_format == "csv":
                 rows = _parse_csv_body(body, spec.vendor_id)
@@ -173,7 +175,7 @@ def _parse_csv_body(body: bytes, vendor_id: str) -> list[tuple[str, str | None, 
     except UnicodeDecodeError as exc:
         raise EcbAPIError(f"invalid ECB CSV body for {vendor_id}: {exc}") from exc
     if not text.strip():
-        raise EcbAPIError(f"empty ECB CSV response for {vendor_id}")
+        return []
     reader = csv.DictReader(io.StringIO(text))
     if reader.fieldnames is None:
         raise EcbAPIError(f"ECB CSV response for {vendor_id} has no header")
@@ -200,8 +202,14 @@ def _parse_sdmx_json_body(
     body: bytes, vendor_id: str
 ) -> list[tuple[str, str | None, dict[str, Any]]]:
     try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise EcbAPIError(f"invalid ECB JSON response for {vendor_id}: {exc}") from exc
+    if not text.strip():
+        return []
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
         raise EcbAPIError(f"invalid ECB JSON response for {vendor_id}: {exc}") from exc
     if not isinstance(payload, dict):
         raise EcbAPIError(f"ECB JSON response for {vendor_id} must be an object")

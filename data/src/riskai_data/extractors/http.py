@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 import time
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -18,6 +19,15 @@ from urllib.parse import urlencode
 
 DEFAULT_USER_AGENT = "riskai-data/0.1"
 RETRYABLE_STATUS_CODES = {408, 425, 429, 500, 502, 503, 504}
+_API_KEY_PATTERN = re.compile(r"api_key=[^&\s'\"]+")
+
+
+def redact_api_key(text: str, api_key: str | None = None) -> str:
+    """Replace API key query values and any resolved literal key in error text."""
+    redacted = _API_KEY_PATTERN.sub("api_key=REDACTED", text)
+    if api_key:
+        redacted = redacted.replace(api_key, "REDACTED")
+    return redacted
 
 
 class HttpTransportError(RuntimeError):
@@ -69,18 +79,28 @@ class HttpTransport:
                     time.sleep(self.backoff_seconds * (2**attempt))
         if last_error is not None:  # pragma: no cover - defensive
             raise last_error
-        raise HttpTransportError(f"request failed for {url}")  # pragma: no cover
+        raise HttpTransportError(  # pragma: no cover - defensive
+            redact_api_key(f"request failed for {url}", (params or {}).get("api_key"))
+        )
 
     def _get_once(
         self, url: str, params: dict[str, str], headers: dict[str, str]
     ) -> bytes:
+        api_key = params.get("api_key")
         if self.fetcher is not None:
+            failure: HttpTransportError | None = None
+            result: Any = None
             try:
-                return _normalize_body(_call_fetcher(self.fetcher, url, params, headers))
+                result = _call_fetcher(self.fetcher, url, params, headers)
             except HttpTransportError:
                 raise
             except Exception as exc:
-                raise HttpTransportError(f"request fetcher failed for {url}: {exc}") from exc
+                failure = HttpTransportError(
+                    redact_api_key(f"request fetcher failed for {url}: {exc}", api_key)
+                )
+            if failure is not None:
+                raise failure from None
+            return _normalize_body(result)
         if self.http_client is not None:
             return _response_body(self.http_client, url, params, headers, self.timeout)
         return _urllib_get(url, params, headers, self.timeout)
@@ -156,6 +176,7 @@ def _response_body(
     headers: dict[str, str],
     timeout: float,
 ) -> bytes:
+    api_key = params.get("api_key")
     get = client.get
     kwargs: dict[str, Any] = {"params": params}
     try:
@@ -173,12 +194,18 @@ def _response_body(
             kwargs["headers"] = headers
         if "timeout" in names or has_var_kw:
             kwargs["timeout"] = timeout
+    failure: HttpTransportError | None = None
+    response: Any = None
     try:
         response = get(url, **kwargs)
     except HttpTransportError:
         raise
     except Exception as exc:
-        raise HttpTransportError(f"HTTP client failed for {url}: {exc}") from exc
+        failure = HttpTransportError(
+            redact_api_key(f"HTTP client failed for {url}: {exc}", api_key)
+        )
+    if failure is not None:
+        raise failure from None
 
     status = getattr(response, "status_code", None)
     if status is None:
@@ -186,19 +213,24 @@ def _response_body(
     if isinstance(status, int) and status >= 400:
         body = _response_text(response)
         raise HttpTransportError(
-            f"HTTP {status} for {url}: {body[:300]}", status_code=status
+            redact_api_key(f"HTTP {status} for {url}: {body[:300]}", api_key),
+            status_code=status,
         )
     raise_for_status = getattr(response, "raise_for_status", None)
     if callable(raise_for_status):
+        status_failure: HttpTransportError | None = None
         try:
             raise_for_status()
         except Exception as exc:
             status_code = getattr(getattr(exc, "response", None), "status_code", None)
             if not isinstance(status_code, int):
                 status_code = status if isinstance(status, int) else None
-            raise HttpTransportError(
-                f"HTTP error for {url}: {exc}", status_code=status_code
-            ) from exc
+            status_failure = HttpTransportError(
+                redact_api_key(f"HTTP error for {url}: {exc}", api_key),
+                status_code=status_code,
+            )
+        if status_failure is not None:
+            raise status_failure from None
 
     content = getattr(response, "content", None)
     if isinstance(content, (bytes, bytearray)):
@@ -229,17 +261,27 @@ def _urllib_get(
     headers: dict[str, str],
     timeout: float,
 ) -> bytes:
+    api_key = params.get("api_key")
     full_url = f"{url}?{urlencode(params)}" if params else url
     request = urllib.request.Request(full_url, headers=headers, method="GET")
+    failure_message: str | None = None
+    status_code: int | None = None
     try:
         with urllib.request.urlopen(  # noqa: S310 - https vendor URLs
             request, timeout=timeout
         ) as response:
             return response.read()
     except HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise HttpTransportError(
-            f"HTTP {exc.code} for {url}: {body[:300]}", status_code=exc.code
-        ) from exc
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            body = ""
+        failure_message = redact_api_key(
+            f"HTTP {exc.code} for {url}: {body[:300]}", api_key
+        )
+        status_code = exc.code
     except (URLError, TimeoutError, OSError) as exc:
-        raise HttpTransportError(f"request failed for {url}: {exc}") from exc
+        failure_message = redact_api_key(f"request failed for {url}: {exc}", api_key)
+    if failure_message is not None:
+        raise HttpTransportError(failure_message, status_code=status_code) from None
+    raise HttpTransportError(redact_api_key(f"request failed for {url}", api_key))

@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from typing import Any
 
-from dagster import AssetKey, DailyPartitionsDefinition, materialize
+from dagster import AssetKey, BackfillPolicy, DailyPartitionsDefinition, materialize
 
 from riskai_data import connectors
 from riskai_data.connectors import (
@@ -237,6 +237,8 @@ def test_new_bronze_assets_align_with_dbt_and_stay_fixture_isolated() -> None:
     assert raw_ecb_observations.key == ecb_key
     assert isinstance(raw_fred_observations.partitions_def, DailyPartitionsDefinition)
     assert isinstance(raw_ecb_observations.partitions_def, DailyPartitionsDefinition)
+    assert raw_fred_observations.backfill_policy == BackfillPolicy.single_run()
+    assert raw_ecb_observations.backfill_policy == BackfillPolicy.single_run()
     assert graph.get(fred_key).parent_keys == set()
     assert graph.get(ecb_key).parent_keys == set()
     stg_fred = graph.get(AssetKey(["staging", "stg_fred_observations"]))

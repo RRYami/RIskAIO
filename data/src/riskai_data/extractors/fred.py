@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from riskai_data.extractors.base import RawRecord
-from riskai_data.extractors.http import HttpTransport, HttpTransportError
+from riskai_data.extractors.http import HttpTransport, HttpTransportError, redact_api_key
 from riskai_data.registry import SeriesMapping
 
 DEFAULT_FRED_BASE_URL = "https://api.stlouisfed.org/fred/series/observations"
@@ -102,6 +102,7 @@ class FredExtractor:
                 params["realtime_start"] = vintage_text
                 params["realtime_end"] = vintage_text
 
+            transport_failure: FredAPIError | None = None
             try:
                 body = self._transport.get(
                     self._base_url,
@@ -109,11 +110,16 @@ class FredExtractor:
                     headers={"Accept": "application/json"},
                 )
             except HttpTransportError as exc:
-                raise FredAPIError(
-                    f"FRED request failed for {spec.vendor_id}: {exc}"
-                ) from exc
+                transport_failure = FredAPIError(
+                    redact_api_key(
+                        f"FRED request failed for {spec.vendor_id}: {exc}",
+                        api_key,
+                    )
+                )
+            if transport_failure is not None:
+                raise transport_failure from None
 
-            payload = _parse_json_object(body, spec.vendor_id)
+            payload = _parse_json_object(body, spec.vendor_id, api_key=api_key)
             observations = payload.get("observations")
             if not isinstance(observations, list):
                 raise FredAPIError(
@@ -195,16 +201,27 @@ class FredExtractor:
         return str(api_key).strip()
 
 
-def _parse_json_object(body: bytes, vendor_id: str) -> dict[str, Any]:
+def _parse_json_object(
+    body: bytes, vendor_id: str, *, api_key: str | None = None
+) -> dict[str, Any]:
+    decode_failure: FredAPIError | None = None
     try:
         payload = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise FredAPIError(f"invalid FRED JSON response for {vendor_id}: {exc}") from exc
+        decode_failure = FredAPIError(
+            redact_api_key(
+                f"invalid FRED JSON response for {vendor_id}: {exc}", api_key
+            )
+        )
+    if decode_failure is not None:
+        raise decode_failure from None
     if not isinstance(payload, dict):
         raise FredAPIError(f"FRED response for {vendor_id} must be a JSON object")
     if "error_message" in payload or "error_code" in payload:
         message = payload.get("error_message") or payload.get("error_code")
-        raise FredAPIError(f"FRED API error for {vendor_id}: {message}")
+        raise FredAPIError(
+            redact_api_key(f"FRED API error for {vendor_id}: {message}", api_key)
+        )
     return payload
 
 
