@@ -670,7 +670,7 @@ def test_databento_e2e_bronze_to_gold_exact_numeric_and_idempotent() -> None:
             project_dir=str(DBT_PROJECT_DIR),
             profiles_dir=str(DBT_PROFILES_DIR),
         )
-        invocation = dbt.cli(["build", "--select", "+market_prices"])
+        invocation = dbt.cli(["build", "--select", "+market_prices", "+market_fx"])
         invocation.wait()
         assert invocation.is_successful()
 
