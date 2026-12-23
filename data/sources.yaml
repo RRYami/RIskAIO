@@ -15,7 +15,8 @@ vendors:
   fred:
     source: FRED
     series:
-      # US Treasury constant-maturity yields → GOV:US:USD
+      # US Treasury constant-maturity par yields. Gold bootstraps these into
+      # GOV:US:USD zero rates; DGS* values are never written as zeros.
       - vendor_id: DGS1MO
         kind: curve
         canonical_id: GOV:US:USD
@@ -82,46 +83,64 @@ vendors:
   ecb:
     source: ECB
     series:
-      # Euro-area AAA government spot curve, used as the EUR sovereign proxy
-      # until a dedicated GOV:DE:EUR feed is wired.
+      # Euro-area AAA government spot/zero curve (G_N_C, SR_*).
       - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_3M
         kind: curve
-        canonical_id: GOV:DE:EUR
+        canonical_id: GOV:EA_AAA:EUR
         tenor: 3M
       - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_6M
         kind: curve
-        canonical_id: GOV:DE:EUR
+        canonical_id: GOV:EA_AAA:EUR
         tenor: 6M
       - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_1Y
         kind: curve
-        canonical_id: GOV:DE:EUR
+        canonical_id: GOV:EA_AAA:EUR
         tenor: 1Y
       - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_2Y
         kind: curve
-        canonical_id: GOV:DE:EUR
+        canonical_id: GOV:EA_AAA:EUR
         tenor: 2Y
       - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_5Y
         kind: curve
-        canonical_id: GOV:DE:EUR
+        canonical_id: GOV:EA_AAA:EUR
         tenor: 5Y
       - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_10Y
         kind: curve
-        canonical_id: GOV:DE:EUR
+        canonical_id: GOV:EA_AAA:EUR
         tenor: 10Y
       - vendor_id: YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_30Y
         kind: curve
-        canonical_id: GOV:DE:EUR
+        canonical_id: GOV:EA_AAA:EUR
         tenor: 30Y
-      # Euro-area all-issuer curve as the SWAP:EUR scaffold (RIS-8 fills the
-      # remaining Q14 tenors from the live ECB/swap feed).
+      # All euro-area government bonds, spot/zero curve (G_N_A, SR_*).
+      - vendor_id: YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_3M
+        kind: curve
+        canonical_id: GOV:EA:EUR
+        tenor: 3M
+      - vendor_id: YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_6M
+        kind: curve
+        canonical_id: GOV:EA:EUR
+        tenor: 6M
+      - vendor_id: YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_1Y
+        kind: curve
+        canonical_id: GOV:EA:EUR
+        tenor: 1Y
       - vendor_id: YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_2Y
         kind: curve
-        canonical_id: SWAP:EUR
+        canonical_id: GOV:EA:EUR
         tenor: 2Y
+      - vendor_id: YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_5Y
+        kind: curve
+        canonical_id: GOV:EA:EUR
+        tenor: 5Y
       - vendor_id: YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y
         kind: curve
-        canonical_id: SWAP:EUR
+        canonical_id: GOV:EA:EUR
         tenor: 10Y
+      - vendor_id: YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_30Y
+        kind: curve
+        canonical_id: GOV:EA:EUR
+        tenor: 30Y
       # ECB reference rates: foreign currency per 1 EUR
       - vendor_id: EXR.D.USD.EUR.SP00.A
         kind: fx

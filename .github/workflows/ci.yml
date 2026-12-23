@@ -98,6 +98,29 @@ jobs:
     defaults:
       run:
         working-directory: data
+    services:
+      timescaledb:
+        image: timescale/timescaledb:latest-pg16
+        env:
+          POSTGRES_USER: riskai
+          POSTGRES_PASSWORD: riskai
+          POSTGRES_DB: riskai
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U riskai -d riskai"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      POSTGRES_USER: riskai
+      POSTGRES_PASSWORD: riskai
+      POSTGRES_DB: riskai
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: 5432
+      DATABASE_URL: postgresql://riskai:riskai@127.0.0.1:5432/riskai
+      RISKAI_REQUIRE_DB: "1"
+      DBT_PROFILES_DIR: dbt
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -109,11 +132,27 @@ jobs:
           enable-cache: true
           cache-dependency-glob: data/uv.lock
 
+      - name: Install psql client
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql-client
+
+      - name: Apply database migrations
+        working-directory: .
+        run: bash db/migrate.sh
+
       - name: Sync Python dependencies
         run: uv sync --frozen --group dev
 
       - name: Ruff
         run: uv run ruff check
+
+      - name: SQLFluff
+        run: uv run sqlfluff lint dbt/models dbt/tests
+
+      - name: Parse dbt project
+        run: uv run dbt parse --project-dir dbt --profiles-dir dbt
 
       - name: Pytest
         run: uv run pytest

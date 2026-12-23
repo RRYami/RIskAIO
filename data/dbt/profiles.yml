@@ -1,0 +1,16 @@
+# Connection defaults match `.env.example` and `riskai_data.resources`.
+# Override with POSTGRES_* or DATABASE_URL (the latter is expanded by
+# `riskai_data.dbt_project.ensure_dbt_environment` before Dagster/dbt run).
+riskai:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('POSTGRES_HOST', '127.0.0.1') }}"
+      port: "{{ env_var('POSTGRES_PORT', '5432') | int }}"
+      user: "{{ env_var('POSTGRES_USER', 'riskai') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD', 'riskai') }}"
+      dbname: "{{ env_var('POSTGRES_DB', 'riskai') }}"
+      schema: public
+      threads: 4
+      keepalives_idle: 0

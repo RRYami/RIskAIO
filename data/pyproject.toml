@@ -1,12 +1,15 @@
 [project]
 name = "riskai-data"
 version = "0.1.0"
-description = "RiskAI market-data platform: Dagster orchestration, vendor extractors, and the sources registry"
+description = "RiskAI market-data platform: Dagster orchestration, vendor extractors, sources registry, and dbt Bronze-to-Gold transforms"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "dagster>=1.9",
     "dagster-webserver>=1.9",
+    "dagster-dbt>=0.25",
+    "dbt-core>=1.8",
+    "dbt-postgres>=1.8",
     "psycopg[binary]>=3.2",
     "pydantic>=2.0",
     "pyyaml>=6.0",
@@ -16,6 +19,7 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "ruff>=0.8",
+    "sqlfluff>=3.2",
 ]
 
 [build-system]
@@ -37,3 +41,12 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.sqlfluff.core]
+dialect = "postgres"
+templater = "jinja"
+max_line_length = 100
+exclude_rules = "LT05,RF04"
+
+[tool.sqlfluff.templater.jinja]
+apply_dbt_builtins = true

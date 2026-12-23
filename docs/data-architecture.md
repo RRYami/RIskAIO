@@ -214,7 +214,7 @@ Migration order is `schema.sql`, `runs.sql`, `stress.sql`, `bronze.sql`,
 
 ```bash
 make data-sync       # uv sync in data/
-make data-test       # ruff check, pytest, dagster definitions validate
+make data-test       # ruff, sqlfluff, dbt parse, pytest, dagster definitions validate
 make dagster-dev     # Dagster UI at http://127.0.0.1:3000
 ```
 
@@ -222,11 +222,13 @@ make dagster-dev     # Dagster UI at http://127.0.0.1:3000
 (`riskai_data.registry.load_sources_registry`) checks curve-id shape, Q14
 tenors, vendor names, and duplicate keys. Extractors implement the thin
 `Extractor.fetch(...)` protocol and stamp Bronze `source`, `data_vintage`,
-and `ingested_at`. Details: [`data/README.md`](../data/README.md).
+and `ingested_at`. dbt Core in `data/dbt/` publishes Gold tables and runs
+contract tests. Details: [`data/README.md`](../data/README.md) and
+[`data/dbt/README.md`](../data/dbt/README.md).
 
 ## Out of scope for this document
 
-- dbt models and live vendor extractors (follow-on PRs)
+- Live vendor extractors (follow-on PRs)
 - Changing `v_*` column contracts or Q14 tenors
 - Tick / intraday storage
 - Replacing the JSON fixture bridge used by tests and `make parity`

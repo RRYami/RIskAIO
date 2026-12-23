@@ -1,20 +1,22 @@
 # RiskAI data platform
 
 Python 3.12+ package (`uv`) for vendor extract, the declarative
-`sources.yaml` registry, and Dagster orchestration. Bronze tables live in
-Postgres/TimescaleDB (`db/bronze.sql`); this package does not change the
-OCaml `v_*` read contract.
+`sources.yaml` registry, Dagster orchestration, and dbt Core Bronze → Gold
+transforms. Bronze tables live in Postgres/TimescaleDB (`db/bronze.sql`);
+Gold publishes into the existing `market_*` tables behind the OCaml `v_*`
+read contract.
 
-Vendor extractors for FRED, ECB, and Databento land in follow-on work. This
-scaffold provides the thin `Extractor` protocol, registry validation, and a
-Dagster location that loads without a running database.
+Vendor extractors for FRED, ECB, and Databento land in follow-on work. Until
+then, the test/dev-only `bronze_gold_fixture_job` loads deterministic Bronze
+fixtures and runs `dbt build`. Production Gold assets do not depend on that
+fixture load.
 
 ## Setup
 
 ```bash
 # from the repo root
 make data-sync          # uv sync in data/
-make data-test          # ruff check + pytest
+make data-test          # ruff, sqlfluff, dbt parse, pytest, Dagster validate
 make dagster-dev        # Dagster UI on http://127.0.0.1:3000
 ```
 
@@ -23,6 +25,8 @@ Equivalent commands from `data/`:
 ```bash
 uv sync
 uv run ruff check
+uv run sqlfluff lint dbt/models dbt/tests
+DBT_PROFILES_DIR=dbt uv run dbt parse --project-dir dbt --profiles-dir dbt
 uv run pytest
 uv run dagster definitions validate
 uv run dagster dev
@@ -42,13 +46,18 @@ The Postgres resource reads `DATABASE_URL` when set, otherwise
 `postgresql://riskai:riskai@127.0.0.1:5432/riskai`).
 
 `sources_registry_health` only needs `sources.yaml`. Materialize
-`postgres_contract_ping` after the database is up.
+`postgres_contract_ping` after the database is up. The
+`bronze_gold_fixture_job` is test/dev-only: it loads fixture Bronze rows
+and runs `dbt build` (Gold models + contract tests).
 
 ## Registry
 
 `sources.yaml` maps vendor ids onto canonical ids (`GOV:US:USD` + tenor,
-`SWAP:EUR`, `FX:USD`, instrument tickers, macro `series_id`s).
+`GOV:EA:EUR`, `GOV:EA_AAA:EUR`, `FX:USD`, instrument tickers, macro
+`series_id`s). FRED `DGS*` par yields are bootstrapped to zeros before Gold
+publish.
 `load_sources_registry()` rejects unknown vendors, malformed canonical ids,
 non-Q14 curve tenors, and duplicate keys.
 
-See [`docs/data-architecture.md`](../docs/data-architecture.md).
+See [`docs/data-architecture.md`](../docs/data-architecture.md) and
+[`dbt/README.md`](dbt/README.md).

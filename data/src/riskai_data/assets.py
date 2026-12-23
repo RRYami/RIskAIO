@@ -1,13 +1,38 @@
-"""Registry-driven placeholder assets.
+"""Dagster assets for registry health and Gold dbt builds.
 
-Vendor extract and Bronze loads land in follow-on issues. These assets prove
-the Dagster location loads and that `sources.yaml` is readable.
+Fixture Bronze loads live in a test/dev-only job (`bronze_gold_fixture_job`) so
+production Gold materializations never insert synthetic `raw.*` rows.
 """
 
-from dagster import AssetExecutionContext, MaterializeResult, MetadataValue, asset
+from pathlib import Path
 
+from dagster import (
+    AssetExecutionContext,
+    MaterializeResult,
+    MetadataValue,
+    asset,
+    job,
+    op,
+)
+from dagster_dbt import DbtCliResource, DbtProject, dbt_assets
+
+from riskai_data.dbt_project import (
+    DBT_PROFILES_DIR,
+    DBT_PROJECT_DIR,
+    dbt_manifest_path,
+    ensure_dbt_environment,
+)
+from riskai_data.fixtures import load_bronze_fixtures
 from riskai_data.registry import load_sources_registry
 from riskai_data.resources import PostgresResource
+
+ensure_dbt_environment()
+
+DBT_PROJECT = DbtProject(
+    project_dir=DBT_PROJECT_DIR,
+    profiles_dir=DBT_PROFILES_DIR,
+)
+DBT_PROJECT.prepare_if_dev()
 
 
 @asset(group_name="registry")
@@ -44,3 +69,56 @@ def postgres_contract_ping(postgres: PostgresResource) -> MaterializeResult:
     if count == 0:
         raise RuntimeError("Bronze schema raw.* is missing; run make db-migrate")
     return MaterializeResult(metadata={"reachable": True, "raw_table_count": count})
+
+
+def _ensure_manifest() -> Path:
+    manifest = dbt_manifest_path()
+    if not manifest.is_file():
+        DBT_PROJECT.prepare_if_dev()
+        if not manifest.is_file():
+            # `dagster definitions validate` is not `dagster dev`; parse explicitly.
+            from dagster_dbt import DbtCliResource as _DbtCliResource
+
+            resource = _DbtCliResource(
+                project_dir=str(DBT_PROJECT_DIR),
+                profiles_dir=str(DBT_PROFILES_DIR),
+            )
+            invocation = resource.cli(["parse"], manifest=manifest)
+            invocation.wait()
+    if not manifest.is_file():
+        raise RuntimeError(
+            f"dbt manifest missing at {manifest}; run `dbt parse --project-dir {DBT_PROJECT_DIR}`"
+        )
+    return manifest
+
+
+@dbt_assets(
+    manifest=_ensure_manifest(),
+    project=DBT_PROJECT,
+)
+def riskai_dbt_assets(context: AssetExecutionContext, dbt: DbtCliResource):
+    """Run `dbt build` so Gold models and contract tests publish together."""
+    yield from dbt.cli(["build"], context=context).stream()
+
+
+@op(required_resource_keys={"postgres"})
+def load_bronze_fixture_rows(context) -> dict[str, int]:
+    """Test/dev-only Bronze fixture load. Not part of the production asset graph."""
+    postgres: PostgresResource = context.resources.postgres
+    with postgres.connect() as conn:
+        counts = load_bronze_fixtures(conn)
+    context.log.info("loaded Bronze fixture rows: %s", counts)
+    return counts
+
+
+@op(required_resource_keys={"dbt"})
+def run_dbt_build(context, fixture_counts: dict[str, int]) -> dict[str, int]:
+    """Run `dbt build` after the test/dev fixture load."""
+    context.resources.dbt.cli(["build"], context=context).wait()
+    return fixture_counts
+
+
+@job
+def bronze_gold_fixture_job():
+    """Dev/test job: load fixture Bronze rows, then publish Gold with dbt."""
+    run_dbt_build(load_bronze_fixture_rows())

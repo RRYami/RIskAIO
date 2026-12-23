@@ -1,0 +1,15 @@
+version: 2
+
+sources:
+  - name: bronze
+    schema: raw
+    description: Append-only vendor extracts (`db/bronze.sql`).
+    tables:
+      - name: fred_observations
+        description: FRED/ALFRED observations; `value` stays TEXT so vendor missing markers survive.
+      - name: ecb_observations
+        description: ECB Data Portal observations keyed by vendor series key.
+      - name: databento_ohlcv
+        description: Databento daily OHLCV; `close` is NUMERIC.
+      - name: ingestion_runs
+        description: Bronze load audit rows.
