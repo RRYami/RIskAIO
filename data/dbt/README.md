@@ -11,7 +11,7 @@ read contract.
 |---|---|
 | `models/staging/` | Latest-vintage Bronze casts and the `sources.yaml` map |
 | `models/intermediate/` | Canonical curve knots, FX quotes, and prices |
-| `models/marts/` | Gold `market_prices`, `market_fx`, `market_curves`, `market_vols`, `market_spreads`, `market_dividends` |
+| `models/marts/` | Gold `market_prices`, `market_fx`, `market_curves`. Snapshot tables `market_vols`, `market_spreads`, and `market_dividends` stay unpublished until real sources exist. |
 | `macros/gold_contract.sql` | Truncate+insert into migrated contract tables (no DROP) |
 | `tests/` | Q14 grid, non-null FX, primary keys, NUMERIC types |
 | `seeds/` | `sources_map.csv` (from `data/sources.yaml`) and Q14 tenors |
@@ -33,3 +33,4 @@ uv run dbt build --project-dir dbt
 
 Dagster materializes the same project through `dagster-dbt`. Apply
 `make db-migrate` first so the Gold tables and `v_*` views exist.
+Fixture Bronze loads are confined to the test/dev `bronze_gold_fixture_job`.

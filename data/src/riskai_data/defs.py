@@ -4,7 +4,6 @@ from dagster import Definitions
 from dagster_dbt import DbtCliResource
 
 from riskai_data.assets import (
-    bronze_fixture_rows,
     bronze_gold_fixture_job,
     postgres_contract_ping,
     riskai_dbt_assets,
@@ -19,7 +18,6 @@ defs = Definitions(
     assets=[
         sources_registry_health,
         postgres_contract_ping,
-        bronze_fixture_rows,
         riskai_dbt_assets,
     ],
     jobs=[bronze_gold_fixture_job],

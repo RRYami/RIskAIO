@@ -7,10 +7,6 @@ select
 from information_schema.columns
 where
     table_schema = 'public'
-    and (
-        (table_name = 'market_curves' and column_name in ('tenor_years', 'zero_rate'))
-        or (table_name = 'market_vols' and column_name = 'atm_vol_30d')
-        or (table_name = 'market_spreads' and column_name = 'spread')
-        or (table_name = 'market_dividends' and column_name = 'dividend_yield')
-    )
+    and table_name = 'market_curves'
+    and column_name in ('tenor_years', 'zero_rate')
     and data_type <> 'double precision'

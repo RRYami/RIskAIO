@@ -112,16 +112,6 @@ vendors:
         kind: curve
         canonical_id: GOV:DE:EUR
         tenor: 30Y
-      # Euro-area all-issuer curve as the SWAP:EUR scaffold (RIS-8 fills the
-      # remaining Q14 tenors from the live ECB/swap feed).
-      - vendor_id: YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_2Y
-        kind: curve
-        canonical_id: SWAP:EUR
-        tenor: 2Y
-      - vendor_id: YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y
-        kind: curve
-        canonical_id: SWAP:EUR
-        tenor: 10Y
       # ECB reference rates: foreign currency per 1 EUR
       - vendor_id: EXR.D.USD.EUR.SP00.A
         kind: fx

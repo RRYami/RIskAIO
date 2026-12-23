@@ -26,33 +26,3 @@ select
 from {{ ref('market_curves') }}
 group by date, curve_id, tenor
 having count(*) > 1
-
-union all
-
-select
-    'market_vols' as table_name,
-    instrument_id as pk,
-    count(*) as n
-from {{ ref('market_vols') }}
-group by instrument_id
-having count(*) > 1
-
-union all
-
-select
-    'market_spreads' as table_name,
-    instrument_id as pk,
-    count(*) as n
-from {{ ref('market_spreads') }}
-group by instrument_id
-having count(*) > 1
-
-union all
-
-select
-    'market_dividends' as table_name,
-    instrument_id as pk,
-    count(*) as n
-from {{ ref('market_dividends') }}
-group by instrument_id
-having count(*) > 1

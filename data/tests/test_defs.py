@@ -9,13 +9,19 @@ def test_definitions_are_loadable() -> None:
     asset_keys = {key.to_user_string() for key in defs.resolve_asset_graph().get_all_asset_keys()}
     assert "sources_registry_health" in asset_keys
     assert "postgres_contract_ping" in asset_keys
-    assert "bronze_fixture_rows" in asset_keys
+    assert "bronze_fixture_rows" not in asset_keys
     assert "public/market_prices" in asset_keys
     assert "public/market_fx" in asset_keys
     assert "public/market_curves" in asset_keys
+    assert "public/market_vols" not in asset_keys
+    graph = defs.resolve_asset_graph()
+    for key in graph.get_all_asset_keys():
+        parents = {parent.to_user_string() for parent in graph.get(key).parent_keys}
+        assert "bronze_fixture_rows" not in parents
+        assert "load_bronze_fixture_rows" not in parents
     assert "postgres" in defs.resources
     assert "dbt" in defs.resources
-    assert defs.resolve_job_def("bronze_gold_fixture").name == "bronze_gold_fixture"
+    assert defs.resolve_job_def("bronze_gold_fixture_job").name == "bronze_gold_fixture_job"
 
 
 def test_database_url_defaults_match_env_example(monkeypatch) -> None:

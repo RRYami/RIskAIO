@@ -16,7 +16,8 @@ def test_sources_yaml_loads(sources_yaml: Path) -> None:
     assert dgs10.canonical_id == "GOV:US:USD"
     assert dgs10.tenor == "10Y"
     ecb_ids = {m.canonical_id for m in registry.series_for("ecb")}
-    assert {"GOV:DE:EUR", "SWAP:EUR", "FX:USD"} <= ecb_ids
+    assert {"GOV:DE:EUR", "FX:USD"} <= ecb_ids
+    assert "SWAP:EUR" not in ecb_ids
     prices = {m.canonical_id for m in registry.series_for("databento")}
     assert {"SPY", "SOXX"} <= prices
     assert registry.series_count >= 20

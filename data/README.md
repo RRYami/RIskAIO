@@ -7,8 +7,9 @@ Gold publishes into the existing `market_*` tables behind the OCaml `v_*`
 read contract.
 
 Vendor extractors for FRED, ECB, and Databento land in follow-on work. Until
-then, `bronze_fixture_rows` loads deterministic Bronze fixtures so
-`dbt build` can run from Dagster.
+then, the test/dev-only `bronze_gold_fixture_job` loads deterministic Bronze
+fixtures and runs `dbt build`. Production Gold assets do not depend on that
+fixture load.
 
 ## Setup
 
@@ -46,8 +47,8 @@ The Postgres resource reads `DATABASE_URL` when set, otherwise
 
 `sources_registry_health` only needs `sources.yaml`. Materialize
 `postgres_contract_ping` after the database is up. The
-`bronze_gold_fixture` job loads fixture Bronze rows and runs `dbt build`
-(Gold models + contract tests).
+`bronze_gold_fixture_job` is test/dev-only: it loads fixture Bronze rows
+and runs `dbt build` (Gold models + contract tests).
 
 ## Registry
 

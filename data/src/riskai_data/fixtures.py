@@ -49,11 +49,6 @@ ECB_GOV_PCT = {
     "YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_10Y": Decimal("2.60"),
     "YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_30Y": Decimal("2.90"),
 }
-ECB_SWAP_PCT = {
-    "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_2Y": Decimal("2.35"),
-    "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y": Decimal("2.65"),
-}
-
 # Foreign units per 1 EUR. Gold inverts to rate_to_eur.
 ECB_FX = {
     "EXR.D.USD.EUR.SP00.A": Decimal("1.0876543210"),
@@ -68,36 +63,33 @@ PRICE_CLOSES = {
     "AAPL": Decimal("198.760000"),
     "MSFT": Decimal("415.090000"),
 }
-PRICE_SNAPSHOT = {
-    "SPY": {"atm_vol_30d": 0.16, "dividend_yield": 0.012, "spread": 0.0},
-    "SOXX": {"atm_vol_30d": 0.28, "dividend_yield": 0.006, "spread": 0.0},
-    "AAPL": {"atm_vol_30d": 0.22, "dividend_yield": 0.004, "spread": 0.0},
-    "MSFT": {"atm_vol_30d": 0.20, "dividend_yield": 0.007, "spread": 0.0},
-}
+# Out-of-order backfill vintages: older vintage arrives later than the newer one.
+BACKFILL_OLD_VINTAGE = "fixture-backfill-v0"
+BACKFILL_NEW_VINTAGE = "fixture-backfill-v1"
 
 
 def load_bronze_fixtures(conn: Connection[Any]) -> dict[str, int]:
     """Replace fixture-vintage Bronze rows and return insert counts."""
     registry = load_sources_registry()
-    ingested_prior = datetime(2026, 12, 22, 8, 0, tzinfo=UTC)
-    ingested_latest = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+    ingested_prior = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
+    ingested_latest = datetime(2026, 12, 22, 8, 0, tzinfo=UTC)
 
     with conn.cursor() as cur:
         cur.execute(
-            "DELETE FROM raw.fred_observations WHERE data_vintage IN (%s, %s)",
-            (FIXTURE_VINTAGE, PRIOR_VINTAGE),
+            "DELETE FROM raw.fred_observations WHERE data_vintage IN (%s, %s, %s, %s)",
+            (FIXTURE_VINTAGE, PRIOR_VINTAGE, BACKFILL_OLD_VINTAGE, BACKFILL_NEW_VINTAGE),
         )
         cur.execute(
-            "DELETE FROM raw.ecb_observations WHERE data_vintage IN (%s, %s)",
-            (FIXTURE_VINTAGE, PRIOR_VINTAGE),
+            "DELETE FROM raw.ecb_observations WHERE data_vintage IN (%s, %s, %s, %s)",
+            (FIXTURE_VINTAGE, PRIOR_VINTAGE, BACKFILL_OLD_VINTAGE, BACKFILL_NEW_VINTAGE),
         )
         cur.execute(
-            "DELETE FROM raw.databento_ohlcv WHERE data_vintage IN (%s, %s)",
-            (FIXTURE_VINTAGE, PRIOR_VINTAGE),
+            "DELETE FROM raw.databento_ohlcv WHERE data_vintage IN (%s, %s, %s, %s)",
+            (FIXTURE_VINTAGE, PRIOR_VINTAGE, BACKFILL_OLD_VINTAGE, BACKFILL_NEW_VINTAGE),
         )
         cur.execute(
-            "DELETE FROM raw.ingestion_runs WHERE data_vintage IN (%s, %s)",
-            (FIXTURE_VINTAGE, PRIOR_VINTAGE),
+            "DELETE FROM raw.ingestion_runs WHERE data_vintage IN (%s, %s, %s, %s)",
+            (FIXTURE_VINTAGE, PRIOR_VINTAGE, BACKFILL_OLD_VINTAGE, BACKFILL_NEW_VINTAGE),
         )
 
         fred_rows = 0
@@ -121,10 +113,8 @@ def load_bronze_fixtures(conn: Connection[Any]) -> dict[str, int]:
                     ingested_latest,
                 )
                 fred_rows += 2
-            # Prior vintage carries a stale FX quote; Gold must keep the latest.
-            _insert_fred(
-                cur, "DEXUSEU", obs_date, "1.0000000000", PRIOR_VINTAGE, ingested_prior
-            )
+            # Newer vintage ingested first; older vintage backfilled later.
+            # Gold must keep the newer data_vintage, not the later ingested_at.
             _insert_fred(
                 cur,
                 "DEXUSEU",
@@ -133,13 +123,16 @@ def load_bronze_fixtures(conn: Connection[Any]) -> dict[str, int]:
                 FIXTURE_VINTAGE,
                 ingested_latest,
             )
+            _insert_fred(
+                cur, "DEXUSEU", obs_date, "1.0000000000", PRIOR_VINTAGE, ingested_prior
+            )
             _insert_fred(cur, "VIXCLS", obs_date, "16.40", FIXTURE_VINTAGE, ingested_latest)
             fred_rows += 3
 
         ecb_rows = 0
         for obs_date in FIXTURE_DATES:
             day_shift = Decimal(FIXTURE_DATES.index(obs_date)) * Decimal("0.01")
-            for series_key, pct in {**ECB_GOV_PCT, **ECB_SWAP_PCT}.items():
+            for series_key, pct in ECB_GOV_PCT.items():
                 _insert_ecb(
                     cur,
                     series_key,
@@ -165,10 +158,7 @@ def load_bronze_fixtures(conn: Connection[Any]) -> dict[str, int]:
         for obs_date in FIXTURE_DATES:
             for symbol, close in PRICE_CLOSES.items():
                 mapping = databento[symbol]
-                payload = {
-                    **PRICE_SNAPSHOT[symbol],
-                    "canonical_id": mapping.canonical_id,
-                }
+                payload = {"canonical_id": mapping.canonical_id}
                 _insert_databento(
                     cur,
                     symbol=symbol,
@@ -181,6 +171,68 @@ def load_bronze_fixtures(conn: Connection[Any]) -> dict[str, int]:
                     payload=payload,
                 )
                 price_rows += 1
+
+        # Dedicated out-of-order backfill rows for staging vintage tests.
+        backfill_date = FIXTURE_DATES[-1]
+        newer_ingest = datetime(2026, 12, 21, 8, 0, tzinfo=UTC)
+        older_ingest_later = datetime(2026, 12, 24, 8, 0, tzinfo=UTC)
+        _insert_fred(
+            cur,
+            "BACKFILL_TEST",
+            backfill_date,
+            "4.250000",
+            BACKFILL_NEW_VINTAGE,
+            newer_ingest,
+        )
+        _insert_fred(
+            cur,
+            "BACKFILL_TEST",
+            backfill_date,
+            "9.990000",
+            BACKFILL_OLD_VINTAGE,
+            older_ingest_later,
+        )
+        _insert_ecb(
+            cur,
+            "BACKFILL.TEST",
+            backfill_date,
+            "2.600000",
+            BACKFILL_NEW_VINTAGE,
+            newer_ingest,
+        )
+        _insert_ecb(
+            cur,
+            "BACKFILL.TEST",
+            backfill_date,
+            "8.880000",
+            BACKFILL_OLD_VINTAGE,
+            older_ingest_later,
+        )
+        _insert_databento(
+            cur,
+            symbol="BACKFILL",
+            dataset="EQUS.SUMMARY",
+            obs_date=backfill_date,
+            close=Decimal("101.230000"),
+            currency="USD",
+            vintage=BACKFILL_NEW_VINTAGE,
+            ingested_at=newer_ingest,
+            payload={"fixture": True},
+        )
+        _insert_databento(
+            cur,
+            symbol="BACKFILL",
+            dataset="EQUS.SUMMARY",
+            obs_date=backfill_date,
+            close=Decimal("999.990000"),
+            currency="USD",
+            vintage=BACKFILL_OLD_VINTAGE,
+            ingested_at=older_ingest_later,
+            payload={"fixture": True},
+        )
+        fred_rows += 2
+        ecb_rows += 2
+        price_rows += 2
 
         for source, row_count in (
             ("FRED", fred_rows),

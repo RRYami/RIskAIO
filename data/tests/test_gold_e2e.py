@@ -49,7 +49,33 @@ def test_dagster_dbt_build_publishes_gold_contract() -> None:
     if not _db_available():
         pytest.fail("RISKAI_REQUIRE_DB=1 but TimescaleDB is not reachable")
 
-    result = defs.resolve_job_def("bronze_gold_fixture").execute_in_process()
+    with psycopg.connect(database_url_from_env()) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO market_vols (instrument_id, atm_vol_30d)
+                VALUES ('SENTINEL', 0.33)
+                ON CONFLICT (instrument_id) DO UPDATE SET atm_vol_30d = EXCLUDED.atm_vol_30d
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO market_spreads (instrument_id, spread)
+                VALUES ('SENTINEL', 0.01)
+                ON CONFLICT (instrument_id) DO UPDATE SET spread = EXCLUDED.spread
+                """
+            )
+            cur.execute(
+                """
+                INSERT INTO market_dividends (instrument_id, dividend_yield)
+                VALUES ('SENTINEL', 0.02)
+                ON CONFLICT (instrument_id) DO UPDATE
+                SET dividend_yield = EXCLUDED.dividend_yield
+                """
+            )
+        conn.commit()
+
+    result = defs.resolve_job_def("bronze_gold_fixture_job").execute_in_process()
     assert result.success
 
     with psycopg.connect(database_url_from_env()) as conn:
@@ -104,7 +130,8 @@ def test_dagster_dbt_build_publishes_gold_contract() -> None:
                 """
             )
             grids = cur.fetchall()
-            assert {row[0] for row in grids} >= {"GOV:US:USD", "GOV:DE:EUR", "SWAP:EUR"}
+            assert {row[0] for row in grids} >= {"GOV:US:USD", "GOV:DE:EUR"}
+            assert "SWAP:EUR" not in {row[0] for row in grids}
             for curve_id, tenors in grids:
                 assert tuple(tenors) == Q14, curve_id
 
@@ -119,12 +146,14 @@ def test_dagster_dbt_build_publishes_gold_contract() -> None:
             )
             assert knots["15Y"] == pytest.approx(expected_15y)
 
-            cur.execute("SELECT COUNT(*) FROM market_vols")
-            assert cur.fetchone()[0] == 4
-            cur.execute("SELECT COUNT(*) FROM market_spreads")
-            assert cur.fetchone()[0] == 4
-            cur.execute("SELECT COUNT(*) FROM market_dividends")
-            assert cur.fetchone()[0] == 4
+            cur.execute("SELECT atm_vol_30d FROM market_vols WHERE instrument_id = 'SENTINEL'")
+            assert cur.fetchone() == (0.33,)
+            cur.execute("SELECT spread FROM market_spreads WHERE instrument_id = 'SENTINEL'")
+            assert cur.fetchone() == (0.01,)
+            cur.execute(
+                "SELECT dividend_yield FROM market_dividends WHERE instrument_id = 'SENTINEL'"
+            )
+            assert cur.fetchone() == (0.02,)
 
             cur.execute(
                 "SELECT hypertable_name FROM timescaledb_information.hypertables "

@@ -10,7 +10,7 @@ with ranked as (
         payload,
         row_number() over (
             partition by series_id, obs_date
-            order by ingested_at desc, data_vintage desc, id desc
+            order by data_vintage desc, ingested_at desc, id desc
         ) as vintage_rank
     from {{ source('bronze', 'fred_observations') }}
 )
