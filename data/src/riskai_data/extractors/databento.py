@@ -13,6 +13,7 @@ import inspect
 import json
 import os
 import re
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -29,6 +30,8 @@ DATABENTO_SCHEMA = "ohlcv-1d"
 DATABENTO_DATASET_DEFAULT = "EQUS.SUMMARY"
 NANODOLLAR_SCALE = Decimal("1000000000")
 UNDEF_PRICE = 9223372036854775807
+MAX_RETRIES = 3
+RETRY_BASE_DELAY_SECONDS = 0.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +77,7 @@ class DatabentoExtractor:
         endpoint_url: str | None = None,
         timeout: float = 30.0,
         now: Callable[[], datetime] | None = None,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         if transport is not None and http_transport is not None:
             raise ValueError("pass only one of transport or http_transport")
@@ -82,6 +86,7 @@ class DatabentoExtractor:
         self.base_url = endpoint_url or base_url
         self.timeout = timeout
         self._now = now or _now_utc
+        self._sleep = sleep
 
     @property
     def source(self) -> str:
@@ -115,6 +120,7 @@ class DatabentoExtractor:
             params = {
                 "dataset": dataset,
                 "symbols": ",".join(symbols),
+                "map_symbols": "true",
                 "schema": DATABENTO_SCHEMA,
                 "stype_in": "raw_symbol",
                 "encoding": "json",
@@ -170,17 +176,49 @@ class DatabentoExtractor:
                 )
             transport = self._live_transport
 
-        result = self._invoke_transport(transport, self.base_url, params, headers)
-        if isinstance(result, Mapping) and _looks_like_response(result):
-            status, body = _coerce_response(result)
-            return _records_from_body(status, body)
-        if isinstance(result, list) and all(isinstance(item, Mapping) for item in result):
-            return [dict(item) for item in result]
-        if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], int):
-            status, body = _coerce_response(result)
-            return _records_from_body(status, body)
-        status, body = _coerce_response(result)
+        result = self._invoke_with_retry(transport, params, headers)
+        status, body, direct = _interpret_transport_result(result)
+        if direct is not None:
+            return direct
+        if status == 422:
+            text = _body_text(body)
+            if _is_end_after_available(text) and "end" in params:
+                retry_params = {key: value for key, value in params.items() if key != "end"}
+                result = self._invoke_with_retry(transport, retry_params, headers)
+                status, body, direct = _interpret_transport_result(result)
+                if direct is not None:
+                    return direct
+                if status == 422 and _is_start_after_available(_body_text(body)):
+                    return []
+        assert status is not None
         return _records_from_body(status, body)
+
+    def _invoke_with_retry(
+        self,
+        transport: DatabentoTransport,
+        params: Mapping[str, str],
+        headers: Mapping[str, str],
+    ) -> Any:
+        attempts = MAX_RETRIES + 1
+        delay = RETRY_BASE_DELAY_SECONDS
+        for attempt in range(attempts):
+            try:
+                result = self._invoke_transport(transport, self.base_url, params, headers)
+            except error.URLError as exc:
+                if attempt + 1 >= attempts:
+                    raise RuntimeError(f"Databento request failed: {exc}") from exc
+                self._sleep(delay)
+                delay *= 2
+                continue
+            status = _result_status(result)
+            if status is not None and _is_transient_status(status):
+                if attempt + 1 >= attempts:
+                    return result
+                self._sleep(delay)
+                delay *= 2
+                continue
+            return result
+        raise AssertionError("unreachable")
 
     def _live_transport(
         self,
@@ -203,8 +241,6 @@ class DatabentoExtractor:
             except Exception:
                 body = b""
             return DatabentoResponse(int(exc.code), body)
-        except error.URLError as exc:
-            raise RuntimeError(f"Databento request failed: {exc}") from exc
 
     @staticmethod
     def _invoke_transport(
@@ -306,6 +342,66 @@ class DatabentoExtractor:
             vendor_id=symbol,
             payload=payload,
         )
+
+
+def _is_transient_status(status: int) -> bool:
+    return status == 429 or 500 <= status <= 599
+
+
+def _result_status(result: Any) -> int | None:
+    if isinstance(result, DatabentoResponse):
+        return int(result.status_code)
+    if isinstance(result, tuple) and len(result) == 2 and isinstance(result[0], int):
+        return int(result[0])
+    if isinstance(result, Mapping):
+        if not _looks_like_response(result):
+            return None
+        return int(result.get("status_code", result.get("status", 200)))
+    if isinstance(result, (str, bytes, bytearray, list)):
+        return None
+    status = getattr(result, "status_code", None)
+    if status is None:
+        status = getattr(result, "status", None)
+    if status is not None and not callable(status):
+        return int(status)
+    getcode = getattr(result, "getcode", None)
+    if callable(getcode):
+        code = getcode()
+        if code is not None:
+            return int(code)
+    return None
+
+
+def _interpret_transport_result(
+    result: Any,
+) -> tuple[int | None, Any, list[Mapping[str, Any]] | None]:
+    if isinstance(result, Mapping) and _looks_like_response(result):
+        status, body = _coerce_response(result)
+        return status, body, None
+    if isinstance(result, list) and all(isinstance(item, Mapping) for item in result):
+        return None, None, [dict(item) for item in result]
+    status, body = _coerce_response(result)
+    return status, body, None
+
+
+def _is_end_after_available(text: str) -> bool:
+    lowered = text.lower()
+    return (
+        "data_end_after_available_end" in lowered
+        or "available end" in lowered
+        or ("after_available_end" in lowered and "start" not in lowered)
+    )
+
+
+def _is_start_after_available(text: str) -> bool:
+    lowered = text.lower()
+    return (
+        "data_start_after_available_end" in lowered
+        or "start_after_available_end" in lowered
+        or "start after available" in lowered
+        or ("available end" in lowered and "start" in lowered)
+        or ("available_end" in lowered and "start" in lowered)
+    )
 
 
 def _looks_like_response(value: Mapping[str, Any]) -> bool:

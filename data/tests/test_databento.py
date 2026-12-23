@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
+from urllib.error import URLError
 
 import psycopg
 import pytest
@@ -211,6 +212,7 @@ def test_extractor_protocol_and_request_contract() -> None:
     assert call["params"] == {
         "dataset": "EQUS.SUMMARY",
         "symbols": "SPY,SOXX,AAPL,MSFT",
+        "map_symbols": "true",
         "schema": "ohlcv-1d",
         "stype_in": "raw_symbol",
         "encoding": "json",
@@ -219,8 +221,195 @@ def test_extractor_protocol_and_request_contract() -> None:
         "start": "2024-01-01",
         "end": "2024-01-06",
     }
+    assert call["params"]["map_symbols"] == "true"
     expected_auth = base64.b64encode(b"test-key:").decode("ascii")
     assert call["headers"]["Authorization"] == f"Basic {expected_auth}"
+
+
+def test_extractor_record_missing_symbol_raises_value_error() -> None:
+    body = _ndjson(
+        {
+            "ts_event": "2024-01-02T14:30:00Z",
+            "open": "1.0",
+            "high": "2.0",
+            "low": "0.5",
+            "close": "1.5",
+            "volume": 10,
+        }
+    )
+    extractor = DatabentoExtractor(api_key="unit", transport=_static_transport(body))
+    with pytest.raises(ValueError, match="missing symbol"):
+        extractor.fetch(_specs(), date(2024, 1, 2), date(2024, 1, 2), "v1")
+
+
+def test_extractor_retries_503_with_exponential_backoff() -> None:
+    responses: list[tuple[int, str | bytes]] = [
+        (503, "service unavailable"),
+        (200, _ndjson(
+            {
+                "ts_event": "2024-01-02T14:30:00Z",
+                "symbol": "SPY",
+                "open": "1.0",
+                "high": "2.0",
+                "low": "0.5",
+                "close": "1.5",
+                "volume": 10,
+            }
+        )),
+    ]
+    calls: list[dict[str, str]] = []
+    sleeps: list[float] = []
+
+    def transport(url: str, params: dict[str, str], headers: dict[str, str]):
+        calls.append(dict(params))
+        return responses[len(calls) - 1]
+
+    extractor = DatabentoExtractor(
+        api_key="unit", transport=transport, sleep=sleeps.append
+    )
+    rows = extractor.fetch(_specs(), date(2024, 1, 2), date(2024, 1, 2), "v1")
+    assert len(rows) == 1
+    assert len(calls) == 2
+    assert calls[1]["map_symbols"] == "true"
+    assert sleeps == [0.5]
+
+
+def test_extractor_retries_exhausted_raises() -> None:
+    calls: list[dict[str, str]] = []
+    sleeps: list[float] = []
+
+    def transport(url: str, params: dict[str, str], headers: dict[str, str]):
+        calls.append(dict(params))
+        return 503, "service unavailable"
+
+    extractor = DatabentoExtractor(
+        api_key="unit", transport=transport, sleep=sleeps.append
+    )
+    with pytest.raises(RuntimeError, match="503"):
+        extractor.fetch(_specs(), date(2024, 1, 2), date(2024, 1, 2), "v1")
+    assert len(calls) == 4
+    assert sleeps == [0.5, 1.0, 2.0]
+
+
+def test_extractor_retries_urlerror_with_backoff() -> None:
+    calls = 0
+    sleeps: list[float] = []
+    body = _ndjson(
+        {
+            "ts_event": "2024-01-02T14:30:00Z",
+            "symbol": "SPY",
+            "open": "1.0",
+            "high": "2.0",
+            "low": "0.5",
+            "close": "1.5",
+            "volume": 10,
+        }
+    )
+
+    def transport(url: str, params: dict[str, str], headers: dict[str, str]):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise URLError("temporary network failure")
+        return 200, body
+
+    extractor = DatabentoExtractor(
+        api_key="unit", transport=transport, sleep=sleeps.append
+    )
+    rows = extractor.fetch(_specs(), date(2024, 1, 2), date(2024, 1, 2), "v1")
+    assert len(rows) == 1
+    assert calls == 2
+    assert sleeps == [0.5]
+
+
+def test_extractor_422_end_past_available_retries_without_end() -> None:
+    calls: list[dict[str, str]] = []
+    body = _ndjson(
+        {
+            "ts_event": "2024-01-02T14:30:00Z",
+            "symbol": "SPY",
+            "open": "1.0",
+            "high": "2.0",
+            "low": "0.5",
+            "close": "1.5",
+            "volume": 10,
+        }
+    )
+
+    def transport(url: str, params: dict[str, str], headers: dict[str, str]):
+        calls.append(dict(params))
+        if "end" in params:
+            return 422, json.dumps(
+                {"detail": "data_end_after_available_end: end is after available end"}
+            )
+        return 200, body
+
+    extractor = DatabentoExtractor(
+        api_key="unit", transport=transport, sleep=lambda _: None
+    )
+    rows = extractor.fetch(_specs(), date(2024, 1, 2), date(2024, 1, 2), "v1")
+    assert len(rows) == 1
+    assert len(calls) == 2
+    assert "end" in calls[0]
+    assert "end" not in calls[1]
+    assert calls[1]["map_symbols"] == "true"
+
+
+def test_extractor_422_start_past_available_returns_empty() -> None:
+    calls: list[dict[str, str]] = []
+
+    def transport(url: str, params: dict[str, str], headers: dict[str, str]):
+        calls.append(dict(params))
+        if "end" in params:
+            return 422, json.dumps(
+                {"detail": "data_end_after_available_end: end is after available end"}
+            )
+        return 422, json.dumps(
+            {"detail": "data_start_after_available_end: start is after available end"}
+        )
+
+    extractor = DatabentoExtractor(
+        api_key="unit", transport=transport, sleep=lambda _: None
+    )
+    rows = extractor.fetch(_specs(), date(2024, 1, 2), date(2024, 1, 2), "v1")
+    assert rows == []
+    assert len(calls) == 2
+    assert "end" in calls[0]
+    assert "end" not in calls[1]
+
+
+def test_extractor_422_other_errors_raise() -> None:
+    calls: list[dict[str, str]] = []
+
+    def transport(url: str, params: dict[str, str], headers: dict[str, str]):
+        calls.append(dict(params))
+        return 422, json.dumps({"detail": "invalid symbol 'NOPE'"})
+
+    extractor = DatabentoExtractor(
+        api_key="unit", transport=transport, sleep=lambda _: None
+    )
+    with pytest.raises(RuntimeError, match="422"):
+        extractor.fetch(_specs(), date(2024, 1, 2), date(2024, 1, 2), "v1")
+    assert len(calls) == 1
+
+
+def test_extractor_422_retry_other_error_raises() -> None:
+    calls: list[dict[str, str]] = []
+
+    def transport(url: str, params: dict[str, str], headers: dict[str, str]):
+        calls.append(dict(params))
+        if "end" in params:
+            return 422, json.dumps(
+                {"detail": "data_end_after_available_end: end is after available end"}
+            )
+        return 422, json.dumps({"detail": "invalid symbol 'NOPE'"})
+
+    extractor = DatabentoExtractor(
+        api_key="unit", transport=transport, sleep=lambda _: None
+    )
+    with pytest.raises(RuntimeError, match="422"):
+        extractor.fetch(_specs(), date(2024, 1, 2), date(2024, 1, 2), "v1")
+    assert len(calls) == 2
 
 
 def test_extractor_parses_pretty_nanodollar_prices_and_timestamps() -> None:
