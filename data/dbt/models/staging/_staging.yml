@@ -1,0 +1,43 @@
+version: 2
+
+models:
+  - name: stg_fred_observations
+    description: Latest FRED observation per series and date, with NUMERIC cast.
+    columns:
+      - name: series_id
+        data_tests: [not_null]
+      - name: obs_date
+        data_tests: [not_null]
+      - name: value_numeric
+        data_tests: [not_null]
+  - name: stg_ecb_observations
+    description: Latest ECB observation per series key and date, with NUMERIC cast.
+    columns:
+      - name: series_key
+        data_tests: [not_null]
+      - name: obs_date
+        data_tests: [not_null]
+      - name: value_numeric
+        data_tests: [not_null]
+  - name: stg_databento_ohlcv
+    description: Latest Databento daily bar per symbol, dataset, and date.
+    columns:
+      - name: symbol
+        data_tests: [not_null]
+      - name: obs_date
+        data_tests: [not_null]
+      - name: close
+        data_tests: [not_null]
+  - name: stg_sources_map
+    description: Vendor series → canonical id map loaded from `sources.yaml`.
+    columns:
+      - name: vendor_id
+        data_tests: [not_null]
+      - name: canonical_id
+        data_tests: [not_null]
+      - name: kind
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['curve', 'fx', 'macro', 'price']

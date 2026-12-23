@@ -27,7 +27,7 @@ bin/          main.ml (risk-ai check|parity), perf.ml, surface.ml,
 test/         alcotest: test_all.ml, test_p3.ml, test_p4.ml, test_p5.ml
 python/       export_fixtures.py, gen_stress_panel.py (stdlib only)
 data/         uv package: Dagster definitions, Extractor protocol,
-              sources.yaml registry (`src/riskai_data/`)
+              sources.yaml registry (`src/riskai_data/`), dbt Core (`dbt/`)
 fixtures/     generated, gitignored
 docs/         stress-panel-contract.md, data-architecture.md
 ```
@@ -96,7 +96,7 @@ make clean     # dune clean, then rm -rf fixtures/mini-v1
 | `make api` | `dune exec bin/api.exe -- --port 8080` (memory store) |
 | `make perf` / `make perf-big` | scaled probes; see `PERF.md` |
 | `make data-sync` | `uv sync` in `data/` |
-| `make data-test` | `data/`: ruff, pytest, `dagster definitions validate` |
+| `make data-test` | `data/`: ruff, sqlfluff, `dbt parse`, pytest, `dagster definitions validate` |
 | `make dagster-dev` | Dagster UI for the `data/` location |
 
 Useful binaries after `make build`:

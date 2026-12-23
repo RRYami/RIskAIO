@@ -1,0 +1,108 @@
+version: 2
+
+models:
+  - name: market_prices
+    description: Gold daily closes backing `v_prices`. `close` is NUMERIC.
+    config:
+      alias: market_prices
+      contract:
+        enforced: true
+    columns:
+      - name: instrument_id
+        data_type: text
+        data_tests: [not_null]
+      - name: date
+        data_type: date
+        data_tests: [not_null]
+      - name: close
+        data_type: numeric
+        data_tests: [not_null]
+      - name: currency
+        data_type: text
+        data_tests: [not_null]
+
+  - name: market_fx
+    description: Gold daily FX backing `v_fx`. `rate_to_eur` is NUMERIC and non-null.
+    config:
+      alias: market_fx
+      contract:
+        enforced: true
+    columns:
+      - name: date
+        data_type: date
+        data_tests: [not_null]
+      - name: currency
+        data_type: text
+        data_tests: [not_null]
+      - name: rate_to_eur
+        data_type: numeric
+        data_tests: [not_null]
+
+  - name: market_curves
+    description: Gold Q14 zero curves backing `v_curves`.
+    config:
+      alias: market_curves
+      contract:
+        enforced: true
+    columns:
+      - name: date
+        data_type: date
+        data_tests: [not_null]
+      - name: curve_id
+        data_type: text
+        data_tests: [not_null]
+      - name: tenor
+        data_type: text
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['1M', '3M', '6M', '1Y', '2Y', '3Y', '5Y', '7Y', '10Y', '15Y', '20Y', '30Y']
+      - name: tenor_years
+        data_type: double precision
+        data_tests: [not_null]
+      - name: zero_rate
+        data_type: double precision
+        data_tests: [not_null]
+
+  - name: market_vols
+    description: Gold ATM vol snapshot backing `v_vols`.
+    config:
+      alias: market_vols
+      contract:
+        enforced: true
+    columns:
+      - name: instrument_id
+        data_type: text
+        data_tests: [not_null, unique]
+      - name: atm_vol_30d
+        data_type: double precision
+        data_tests: [not_null]
+
+  - name: market_spreads
+    description: Gold residual spread snapshot backing `v_spreads`.
+    config:
+      alias: market_spreads
+      contract:
+        enforced: true
+    columns:
+      - name: instrument_id
+        data_type: text
+        data_tests: [not_null, unique]
+      - name: spread
+        data_type: double precision
+        data_tests: [not_null]
+
+  - name: market_dividends
+    description: Gold dividend-yield snapshot backing `v_dividends`.
+    config:
+      alias: market_dividends
+      contract:
+        enforced: true
+    columns:
+      - name: instrument_id
+        data_type: text
+        data_tests: [not_null, unique]
+      - name: dividend_yield
+        data_type: double precision
+        data_tests: [not_null]

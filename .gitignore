@@ -13,3 +13,8 @@ data/.venv/
 .pytest_cache/
 .dagster/
 .tmp_dagster_home_*/
+data/dbt/target/
+data/dbt/dbt_packages/
+data/dbt/logs/
+data/dbt/.user.yml
+

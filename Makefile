@@ -68,8 +68,10 @@ db-down:
 data-sync: # install data/ package + dev tools via uv
 	cd data && uv sync --group dev
 
-data-test: data-sync # ruff + pytest + Dagster definition load
+data-test: data-sync # ruff + sqlfluff + dbt parse + pytest + Dagster definition load
 	cd data && uv run ruff check
+	cd data && uv run sqlfluff lint dbt/models dbt/tests
+	cd data && DBT_PROFILES_DIR=dbt uv run dbt parse --project-dir dbt --profiles-dir dbt
 	cd data && uv run pytest
 	cd data && uv run dagster definitions validate
 

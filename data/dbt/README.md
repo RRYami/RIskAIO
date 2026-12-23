@@ -1,0 +1,35 @@
+# RiskAI dbt project
+
+Bronze (`raw.*`) → Gold transforms and contract tests for the Postgres /
+TimescaleDB market-data store. Gold publishes into the existing
+`market_*` tables from `db/schema.sql`; the `v_*` views stay the OCaml
+read contract.
+
+## Layout
+
+| Path | Role |
+|---|---|
+| `models/staging/` | Latest-vintage Bronze casts and the `sources.yaml` map |
+| `models/intermediate/` | Canonical curve knots, FX quotes, and prices |
+| `models/marts/` | Gold `market_prices`, `market_fx`, `market_curves`, `market_vols`, `market_spreads`, `market_dividends` |
+| `macros/gold_contract.sql` | Truncate+insert into migrated contract tables (no DROP) |
+| `tests/` | Q14 grid, non-null FX, primary keys, NUMERIC types |
+| `seeds/` | `sources_map.csv` (from `data/sources.yaml`) and Q14 tenors |
+
+Vendor curve quotes are percent; Gold zeros are decimal. Vendor FX quotes
+are foreign units per 1 EUR; Gold stores `rate_to_eur` (EUR per 1 unit)
+with NUMERIC arithmetic. Missing Q14 tenors are filled by linear
+interpolation on zeros, flat outside the observed knots.
+
+## Commands
+
+From `data/` after `uv sync`:
+
+```bash
+export DBT_PROFILES_DIR=dbt
+uv run dbt parse --project-dir dbt
+uv run dbt build --project-dir dbt
+```
+
+Dagster materializes the same project through `dagster-dbt`. Apply
+`make db-migrate` first so the Gold tables and `v_*` views exist.

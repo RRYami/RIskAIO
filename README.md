@@ -62,7 +62,7 @@ Plan/         design specs (stress testing, factors, PCA IV shocks)
 
 ```bash
 make data-sync     # uv sync in data/
-make data-test     # ruff, pytest, Dagster definitions validate
+make data-test     # ruff, sqlfluff, dbt parse, pytest, Dagster validate
 make dagster-dev   # http://127.0.0.1:3000
 ```
 
