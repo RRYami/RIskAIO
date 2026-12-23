@@ -130,21 +130,40 @@ def test_dagster_dbt_build_publishes_gold_contract() -> None:
                 """
             )
             grids = cur.fetchall()
-            assert {row[0] for row in grids} >= {"GOV:US:USD", "GOV:DE:EUR"}
+            assert {row[0] for row in grids} >= {
+                "GOV:US:USD",
+                "GOV:EA_AAA:EUR",
+                "GOV:EA:EUR",
+            }
             assert "SWAP:EUR" not in {row[0] for row in grids}
+            assert "GOV:DE:EUR" not in {row[0] for row in grids}
             for curve_id, tenors in grids:
                 assert tuple(tenors) == Q14, curve_id
 
             cur.execute(
                 "SELECT tenor, zero_rate FROM market_curves "
-                "WHERE date = DATE '2026-12-22' AND curve_id = 'GOV:US:USD' "
-                "AND tenor IN ('10Y', '15Y', '20Y') ORDER BY tenor_years"
+                "WHERE date = DATE '2026-12-22' AND curve_id = 'GOV:EA:EUR' "
+                "AND tenor IN ('10Y', '15Y', '30Y') ORDER BY tenor_years"
             )
             knots = {tenor: rate for tenor, rate in cur.fetchall()}
-            expected_15y = knots["10Y"] + (knots["20Y"] - knots["10Y"]) * (15.0 - 10.0) / (
-                20.0 - 10.0
+            expected_15y = knots["10Y"] + (knots["30Y"] - knots["10Y"]) * (15.0 - 10.0) / (
+                30.0 - 10.0
             )
             assert knots["15Y"] == pytest.approx(expected_15y)
+
+            cur.execute(
+                "SELECT zero_rate FROM market_curves "
+                "WHERE date = DATE '2026-12-22' AND curve_id = 'GOV:US:USD' "
+                "AND tenor = '10Y'"
+            )
+            us_10y = cur.fetchone()[0]
+            cur.execute(
+                "SELECT value FROM raw.fred_observations "
+                "WHERE series_id = 'DGS10' AND obs_date = DATE '2026-12-22' "
+                "AND data_vintage = 'fixture-gold-v1'"
+            )
+            dgs10_par = float(cur.fetchone()[0]) / 100.0
+            assert us_10y != pytest.approx(dgs10_par)
 
             cur.execute("SELECT atm_vol_30d FROM market_vols WHERE instrument_id = 'SENTINEL'")
             assert cur.fetchone() == (0.33,)

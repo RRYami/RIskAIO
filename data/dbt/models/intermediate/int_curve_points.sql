@@ -1,20 +1,13 @@
--- Mapped curve knots from FRED and ECB. Vendor quotes are percent; Gold zeros are decimal.
-with fred as (
+-- Mapped curve knots. ECB SR_* quotes are spot/zero rates. FRED DGS* par
+-- yields are bootstrapped in int_us_treasury_zeros and never written as zeros.
+with us_zeros as (
     select
-        f.obs_date as date,
-        m.canonical_id as curve_id,
-        m.tenor,
-        t.tenor_years,
-        (f.value_numeric / {{ var('curve_percent_scale') }})::double precision as zero_rate,
-        f.ingested_at
-    from {{ ref('stg_fred_observations') }} as f
-    inner join {{ ref('stg_sources_map') }} as m
-        on
-            m.source = 'FRED'
-            and m.kind = 'curve'
-            and f.series_id = m.vendor_id
-    inner join {{ ref('q14_tenors') }} as t
-        on m.tenor = t.tenor
+        date,
+        curve_id,
+        tenor,
+        tenor_years,
+        zero_rate
+    from {{ ref('int_us_treasury_zeros') }}
 ),
 
 ecb as (
@@ -31,17 +24,13 @@ ecb as (
             m.source = 'ECB'
             and m.kind = 'curve'
             and e.series_key = m.vendor_id
+            and m.vendor_id like '%.SR_%'
+            and m.vendor_id not like '%.PY_%'
     inner join {{ ref('q14_tenors') }} as t
         on m.tenor = t.tenor
 ),
 
-unioned as (
-    select * from fred
-    union all
-    select * from ecb
-),
-
-ranked as (
+ecb_ranked as (
     select
         date,
         curve_id,
@@ -52,7 +41,7 @@ ranked as (
             partition by date, curve_id, tenor
             order by ingested_at desc
         ) as source_rank
-    from unioned
+    from ecb
 )
 
 select
@@ -61,5 +50,15 @@ select
     tenor,
     tenor_years,
     zero_rate
-from ranked
+from us_zeros
+
+union all
+
+select
+    date,
+    curve_id,
+    tenor,
+    tenor_years,
+    zero_rate
+from ecb_ranked
 where source_rank = 1

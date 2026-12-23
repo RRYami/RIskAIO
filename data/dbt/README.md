@@ -16,10 +16,13 @@ read contract.
 | `tests/` | Q14 grid, non-null FX, primary keys, NUMERIC types |
 | `seeds/` | `sources_map.csv` (from `data/sources.yaml`) and Q14 tenors |
 
-Vendor curve quotes are percent; Gold zeros are decimal. Vendor FX quotes
-are foreign units per 1 EUR; Gold stores `rate_to_eur` (EUR per 1 unit)
-with NUMERIC arithmetic. Missing Q14 tenors are filled by linear
-interpolation on zeros, flat outside the observed knots.
+ECB `YC.*.SR_*` quotes are spot/zero rates in percent; Gold stores decimal
+zeros under the true curve ids `GOV:EA_AAA:EUR` (`G_N_C`) and `GOV:EA:EUR`
+(`G_N_A`). FRED `DGS*` quotes are Treasury par yields: Gold bootstraps them
+into `GOV:US:USD` zeros and never writes the par values through as
+`zero_rate`. Vendor FX quotes are foreign units per 1 EUR; Gold stores
+`rate_to_eur` (EUR per 1 unit) with NUMERIC arithmetic. Missing Q14 tenors
+are filled by linear interpolation on zeros, flat outside the observed knots.
 
 ## Commands
 

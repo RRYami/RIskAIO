@@ -53,7 +53,9 @@ and runs `dbt build` (Gold models + contract tests).
 ## Registry
 
 `sources.yaml` maps vendor ids onto canonical ids (`GOV:US:USD` + tenor,
-`SWAP:EUR`, `FX:USD`, instrument tickers, macro `series_id`s).
+`GOV:EA:EUR`, `GOV:EA_AAA:EUR`, `FX:USD`, instrument tickers, macro
+`series_id`s). FRED `DGS*` par yields are bootstrapped to zeros before Gold
+publish.
 `load_sources_registry()` rejects unknown vendors, malformed canonical ids,
 non-Q14 curve tenors, and duplicate keys.
 

@@ -48,6 +48,13 @@ ECB_GOV_PCT = {
     "YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_5Y": Decimal("2.45"),
     "YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_10Y": Decimal("2.60"),
     "YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_30Y": Decimal("2.90"),
+    "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_3M": Decimal("2.40"),
+    "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_6M": Decimal("2.45"),
+    "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_1Y": Decimal("2.50"),
+    "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_2Y": Decimal("2.60"),
+    "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_5Y": Decimal("2.75"),
+    "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y": Decimal("2.90"),
+    "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_30Y": Decimal("3.20"),
 }
 # Foreign units per 1 EUR. Gold inverts to rate_to_eur.
 ECB_FX = {
