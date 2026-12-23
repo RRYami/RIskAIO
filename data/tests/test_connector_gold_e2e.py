@@ -291,7 +291,7 @@ def test_extractors_load_and_publish_gold_with_latest_vintage() -> None:
             cur.execute(
                 """
                 SELECT rate_to_eur FROM v_fx
-                WHERE date = %s AND currency = 'USD'
+                WHERE date::text = %s::text AND currency = 'USD'
                 """,
                 (TEST_DATE,),
             )
