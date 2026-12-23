@@ -1,0 +1,34 @@
+# Local Postgres + TimescaleDB for RiskAI Bronze/Gold storage.
+# Credentials default to the values in .env.example; copy that file to .env
+# to override. First boot applies db/*.sql via docker-entrypoint-initdb.d.
+# Re-apply later with `make db-migrate`.
+
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: riskai-timescaledb
+    restart: unless-stopped
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-riskai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-riskai}
+      POSTGRES_DB: ${POSTGRES_DB:-riskai}
+    volumes:
+      - riskai_pgdata:/var/lib/postgresql/data
+      - ./db:/opt/riskai/db:ro
+      - ./db/docker-init.sh:/docker-entrypoint-initdb.d/00-apply-migrations.sh:ro
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+volumes:
+  riskai_pgdata:
+    name: riskai_pgdata

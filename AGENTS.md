@@ -20,7 +20,8 @@ lib/engine/   risk_engine config, stats, options, market, pricing, run, backtest
 lib/db/       risk_db     Postgres v_* tuples → Marketdata.bundle (no DB driver)
 lib/api/      risk_api    jobs, memory/Postgres stores, service, HTTP routes
 db/           schema.sql (market contract), runs.sql (run archive),
-              stress.sql (factor/model registry)
+              stress.sql (factor/model registry), bronze.sql (raw.*),
+              timescale.sql (hypertables), migrate.sh
 bin/          main.ml (risk-ai check|parity), perf.ml, surface.ml,
               dev.ml (playground), api.ml (REST worker)
 test/         alcotest: test_all.ml, test_p3.ml, test_p4.ml, test_p5.ml

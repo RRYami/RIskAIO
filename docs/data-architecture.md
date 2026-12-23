@@ -174,9 +174,9 @@ data/                 uv Python package: Dagster definitions, extractors,
                       sources.yaml
 data/dbt/             dbt Core models and tests (Bronze → Gold)
 db/                   shared Postgres/TimescaleDB migrations
-                      (schema.sql, runs.sql, stress.sql, plus future
-                      Bronze/Gold DDL)
-docker-compose.yml    local TimescaleDB + Dagster stack
+                      (schema.sql, runs.sql, stress.sql, bronze.sql,
+                      timescale.sql)
+docker-compose.yml    local TimescaleDB stack
 lib/, bin/            OCaml engine and API worker
 ```
 
@@ -194,9 +194,24 @@ GitHub Actions is path-filtered so the two pipelines run independently:
 Docs-only changes under `docs/` skip local language toolchains;
 GitHub Actions CI still runs on the PR.
 
+## 7. Local database quickstart
+
+Copy optional credentials, start TimescaleDB, and apply migrations:
+
+```bash
+cp .env.example .env          # optional; compose defaults match this file
+docker compose up -d          # first boot applies db/*.sql
+make db-migrate               # re-apply; every statement is idempotent
+```
+
+Default URL: `postgresql://riskai:riskai@127.0.0.1:5432/riskai`.
+`make db-reset` drops the named volume and migrates a fresh instance.
+Migration order is `schema.sql`, `runs.sql`, `stress.sql`, `bronze.sql`,
+`timescale.sql` (`db/migrate.sh`). Details: [`db/README.md`](../db/README.md).
+
 ## Out of scope for this document
 
-- Implementing `data/`, dbt models, or Timescale DDL (follow-on PRs)
+- Implementing `data/` or dbt models (follow-on PRs)
 - Changing `v_*` column contracts or Q14 tenors
 - Tick / intraday storage
 - Replacing the JSON fixture bridge used by tests and `make parity`
