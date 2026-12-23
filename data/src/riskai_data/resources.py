@@ -11,6 +11,13 @@ from urllib.parse import quote_plus
 import psycopg
 from dagster import ConfigurableResource
 from psycopg import Connection
+from pydantic import Field
+
+from riskai_data.extractors.databento import (
+    DATABENTO_TIMESERIES_URL,
+    DatabentoExtractor,
+    DatabentoTransport,
+)
 
 
 def database_url_from_env() -> str:
@@ -45,3 +52,47 @@ class PostgresResource(ConfigurableResource):
 
 def postgres_resource() -> PostgresResource:
     return PostgresResource(database_url=database_url_from_env())
+
+
+class DatabentoResource(ConfigurableResource):
+    """Databento Historical client configuration.
+
+    `DATABENTO_API_KEY` is optional at definition/load time; a live fetch
+    without it raises a clear RuntimeError from the extractor.
+    """
+
+    api_key: str | None = Field(
+        default_factory=lambda: os.environ.get("DATABENTO_API_KEY") or None
+    )
+    base_url: str = DATABENTO_TIMESERIES_URL
+    timeout: float = 30.0
+
+    def resolved_api_key(self) -> str | None:
+        key = self.api_key or os.environ.get("DATABENTO_API_KEY")
+        if key is None:
+            return None
+        stripped = key.strip()
+        return stripped or None
+
+    def build_extractor(
+        self,
+        *,
+        transport: DatabentoTransport | None = None,
+    ) -> DatabentoExtractor:
+        return DatabentoExtractor(
+            api_key=self.resolved_api_key(),
+            transport=transport,
+            base_url=self.base_url,
+            timeout=self.timeout,
+        )
+
+    def extractor(
+        self,
+        *,
+        transport: DatabentoTransport | None = None,
+    ) -> DatabentoExtractor:
+        return self.build_extractor(transport=transport)
+
+
+def databento_resource() -> DatabentoResource:
+    return DatabentoResource()

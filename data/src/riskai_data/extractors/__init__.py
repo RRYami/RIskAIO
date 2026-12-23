@@ -1,6 +1,7 @@
-"""Thin vendor extractor interface and live FRED/ECB clients."""
+"""Vendor extractor contracts and live FRED/ECB/Databento clients."""
 
 from riskai_data.extractors.base import Extractor, IngestionRun, RawRecord
+from riskai_data.extractors.databento import DatabentoExtractor
 from riskai_data.extractors.ecb import (
     EcbAPIError,
     EcbExtractor,
@@ -15,6 +16,7 @@ from riskai_data.extractors.fred import (
 )
 
 __all__ = [
+    "DatabentoExtractor",
     "EcbAPIError",
     "EcbExtractor",
     "EcbExtractorError",

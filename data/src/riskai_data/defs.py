@@ -18,8 +18,12 @@ from riskai_data.connectors import (
     raw_ecb_observations,
     raw_fred_observations,
 )
+from riskai_data.databento_assets import (
+    databento_daily_ohlcv_job,
+    databento_ohlcv_bronze,
+)
 from riskai_data.dbt_project import DBT_PROFILES_DIR, DBT_PROJECT_DIR, ensure_dbt_environment
-from riskai_data.resources import postgres_resource
+from riskai_data.resources import DatabentoResource, postgres_resource
 
 ensure_dbt_environment()
 
@@ -29,6 +33,7 @@ defs = Definitions(
         postgres_contract_ping,
         raw_fred_observations,
         raw_ecb_observations,
+        databento_ohlcv_bronze,
         riskai_dbt_assets,
     ],
     jobs=[
@@ -36,6 +41,7 @@ defs = Definitions(
         fred_bronze_job,
         ecb_bronze_job,
         macro_bronze_job,
+        databento_daily_ohlcv_job,
     ],
     resources={
         "postgres": postgres_resource(),
@@ -45,5 +51,6 @@ defs = Definitions(
         ),
         "fred_extractor": fred_extractor_resource(),
         "ecb_extractor": ecb_extractor_resource(),
+        "databento": DatabentoResource(),
     },
 )
