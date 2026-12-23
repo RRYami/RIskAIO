@@ -692,7 +692,7 @@ def test_databento_e2e_bronze_to_gold_exact_numeric_and_idempotent() -> None:
                     FROM v_prices
                     WHERE instrument_id = 'SPY' AND date = %s
                     """,
-                    (obs_date,),
+                    (obs_date.isoformat(),),
                 )
                 view_row = cur.fetchone()
                 assert view_row == ("592.345678901234567",)
