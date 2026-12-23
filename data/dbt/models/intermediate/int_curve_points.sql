@@ -1,5 +1,6 @@
--- Mapped curve knots. ECB SR_* quotes are spot/zero rates. FRED DGS* par
--- yields are bootstrapped in int_us_treasury_zeros and never written as zeros.
+-- Mapped curve knots. ECB SR_* quotes are continuously compounded spot/zero
+-- rates. FRED DGS* par yields are bootstrapped in int_us_treasury_zeros to
+-- the same continuous convention and never written through as zeros.
 with us_zeros as (
     select
         date,

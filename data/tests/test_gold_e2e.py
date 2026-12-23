@@ -152,18 +152,22 @@ def test_dagster_dbt_build_publishes_gold_contract() -> None:
             assert knots["15Y"] == pytest.approx(expected_15y)
 
             cur.execute(
-                "SELECT zero_rate FROM market_curves "
+                "SELECT tenor, zero_rate FROM market_curves "
                 "WHERE date = DATE '2026-12-22' AND curve_id = 'GOV:US:USD' "
-                "AND tenor = '10Y'"
+                "AND tenor IN ('1M', '6M', '10Y', '30Y')"
             )
-            us_10y = cur.fetchone()[0]
+            us_zeros = {tenor: rate for tenor, rate in cur.fetchall()}
+            assert us_zeros["1M"] == pytest.approx(0.03705461, abs=1e-4)
+            assert us_zeros["6M"] == pytest.approx(0.03803601, abs=1e-4)
+            assert us_zeros["10Y"] == pytest.approx(0.04274844, abs=1e-4)
+            assert us_zeros["30Y"] == pytest.approx(0.04670527, abs=1e-4)
             cur.execute(
                 "SELECT value FROM raw.fred_observations "
                 "WHERE series_id = 'DGS10' AND obs_date = DATE '2026-12-22' "
                 "AND data_vintage = 'fixture-gold-v1'"
             )
             dgs10_par = float(cur.fetchone()[0]) / 100.0
-            assert us_10y != pytest.approx(dgs10_par)
+            assert us_zeros["10Y"] != pytest.approx(dgs10_par)
 
             cur.execute("SELECT atm_vol_30d FROM market_vols WHERE instrument_id = 'SENTINEL'")
             assert cur.fetchone() == (0.33,)

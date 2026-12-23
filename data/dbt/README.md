@@ -18,11 +18,14 @@ read contract.
 
 ECB `YC.*.SR_*` quotes are spot/zero rates in percent; Gold stores decimal
 zeros under the true curve ids `GOV:EA_AAA:EUR` (`G_N_C`) and `GOV:EA:EUR`
-(`G_N_A`). FRED `DGS*` quotes are Treasury par yields: Gold bootstraps them
-into `GOV:US:USD` zeros and never writes the par values through as
-`zero_rate`. Vendor FX quotes are foreign units per 1 EUR; Gold stores
-`rate_to_eur` (EUR per 1 unit) with NUMERIC arithmetic. Missing Q14 tenors
-are filled by linear interpolation on zeros, flat outside the observed knots.
+(`G_N_A`). FRED `DGS*` quotes are semi-annual bond-equivalent Treasury par
+yields. Gold converts short bills with `z = 2 ln(1 + y/2)`, bootstraps
+coupon maturities on a semi-annual grid, and stores continuously compounded
+zeros `z = -ln(DF)/t` so the engine can discount with `exp(-z t)`. Par
+values are never written through as `zero_rate`. Vendor FX quotes are
+foreign units per 1 EUR; Gold stores `rate_to_eur` (EUR per 1 unit) with
+NUMERIC arithmetic. Missing Q14 tenors are filled by linear interpolation
+on zeros, flat outside the observed knots.
 
 ## Commands
 

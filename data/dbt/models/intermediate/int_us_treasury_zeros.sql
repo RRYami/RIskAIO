@@ -1,5 +1,7 @@
--- Bootstrap GOV:US:USD zeros from FRED DGS* par yields. Par quotes are never
--- written through as zero_rate.
+-- Bootstrap GOV:US:USD continuously compounded zeros from FRED DGS* par yields.
+-- DGS quotes are semi-annual bond-equivalent yields. The engine discounts with
+-- exp(-z * t), matching ECB SR_* spot rates. Par values are never written
+-- through as zero_rate.
 with par_knots as (
     select
         f.obs_date as date,
@@ -24,36 +26,37 @@ short_zeros as (
         'GOV:US:USD'::text as curve_id,
         tenor,
         tenor_years,
-        par_rate as zero_rate
+        2.0 * ln(1.0 + par_rate / 2.0) as zero_rate
     from par_knots
-    where tenor_years < 1.0
+    where tenor_years <= 0.5
 ),
 
-years as (
-    select generate_series(1, 30) as year
+periods as (
+    select generate_series(1, 60) as period
 ),
 
-annual_par as (
+semi_par as (
     select
         d.date,
-        y.year,
+        p.period,
+        (p.period * 0.5)::double precision as tenor_years,
         (
             select
                 case
-                    when y.year <= min(p.tenor_years)
+                    when (p.period * 0.5) <= min(k.tenor_years)
                         then (
-                            select p2.par_rate
-                            from par_knots as p2
-                            where p2.date = d.date
-                            order by p2.tenor_years
+                            select k2.par_rate
+                            from par_knots as k2
+                            where k2.date = d.date
+                            order by k2.tenor_years
                             limit 1
                         )
-                    when y.year >= max(p.tenor_years)
+                    when (p.period * 0.5) >= max(k.tenor_years)
                         then (
-                            select p2.par_rate
-                            from par_knots as p2
-                            where p2.date = d.date
-                            order by p2.tenor_years desc
+                            select k2.par_rate
+                            from par_knots as k2
+                            where k2.date = d.date
+                            order by k2.tenor_years desc
                             limit 1
                         )
                     else (
@@ -63,7 +66,7 @@ annual_par as (
                                 else
                                     lo.par_rate
                                     + (hi.par_rate - lo.par_rate)
-                                    * (y.year - lo.tenor_years)
+                                    * ((p.period * 0.5) - lo.tenor_years)
                                     / (hi.tenor_years - lo.tenor_years)
                             end
                         from par_knots as lo
@@ -71,63 +74,86 @@ annual_par as (
                             on
                                 lo.date = hi.date
                                 and hi.tenor_years = (
-                                    select min(p3.tenor_years)
-                                    from par_knots as p3
+                                    select min(k3.tenor_years)
+                                    from par_knots as k3
                                     where
-                                        p3.date = d.date
-                                        and p3.tenor_years >= y.year
+                                        k3.date = d.date
+                                        and k3.tenor_years >= (p.period * 0.5)
                                 )
                         where
                             lo.date = d.date
                             and lo.tenor_years = (
-                                select max(p4.tenor_years)
-                                from par_knots as p4
+                                select max(k4.tenor_years)
+                                from par_knots as k4
                                 where
-                                    p4.date = d.date
-                                    and p4.tenor_years <= y.year
+                                    k4.date = d.date
+                                    and k4.tenor_years <= (p.period * 0.5)
                             )
                     )
                 end
-            from par_knots as p
-            where p.date = d.date
+            from par_knots as k
+            where k.date = d.date
         ) as par_rate
     from (select distinct date from par_knots) as d
-    cross join years as y
+    cross join periods as p
 ),
 
 boot as (
     with recursive step as (
         select
             date,
-            1 as year,
+            1 as period,
+            0.5::double precision as tenor_years,
             par_rate,
-            1.0 / (1.0 + par_rate) as df,
-            1.0 / (1.0 + par_rate) as df_sum,
-            (1.0 / (1.0 + par_rate)) ^ (-1.0) - 1.0 as zero_rate
-        from annual_par
-        where year = 1
+            1.0 / (1.0 + par_rate / 2.0) as df,
+            1.0 / (1.0 + par_rate / 2.0) as df_sum,
+            case
+                when 1.0 / (1.0 + par_rate / 2.0) <= 0
+                    then (
+                        (1.0 / (1.0 + par_rate / 2.0))::text
+                        || ' non-positive discount factor at 0.5Y'
+                    )::double precision
+                else -ln(1.0 / (1.0 + par_rate / 2.0)) / 0.5
+            end as zero_rate
+        from semi_par
+        where period = 1
 
         union all
 
         select
             a.date,
-            a.year,
+            a.period,
+            a.tenor_years,
             a.par_rate,
-            (1.0 - a.par_rate * s.df_sum) / (1.0 + a.par_rate) as df,
-            s.df_sum + (1.0 - a.par_rate * s.df_sum) / (1.0 + a.par_rate) as df_sum,
-            ((1.0 - a.par_rate * s.df_sum) / (1.0 + a.par_rate))
-            ^ (-1.0 / a.year)
-            - 1.0 as zero_rate
+            (1.0 - (a.par_rate / 2.0) * s.df_sum) / (1.0 + a.par_rate / 2.0) as df,
+            s.df_sum
+            + (1.0 - (a.par_rate / 2.0) * s.df_sum)
+            / (1.0 + a.par_rate / 2.0) as df_sum,
+            case
+                when (1.0 - (a.par_rate / 2.0) * s.df_sum) / (1.0 + a.par_rate / 2.0) <= 0
+                    then (
+                        ((1.0 - (a.par_rate / 2.0) * s.df_sum) / (1.0 + a.par_rate / 2.0))::text
+                        || ' non-positive discount factor at '
+                        || a.tenor_years::text
+                        || 'Y'
+                    )::double precision
+                else
+                    -ln(
+                        (1.0 - (a.par_rate / 2.0) * s.df_sum) / (1.0 + a.par_rate / 2.0)
+                    ) / a.tenor_years
+            end as zero_rate
         from step as s
-        inner join annual_par as a
+        inner join semi_par as a
             on
                 s.date = a.date
-                and a.year = s.year + 1
+                and a.period = s.period + 1
     )
 
     select
         date,
-        year,
+        period,
+        tenor_years,
+        df,
         zero_rate
     from step
 ),
@@ -141,7 +167,8 @@ long_zeros as (
         b.zero_rate
     from boot as b
     inner join {{ ref('q14_tenors') }} as t
-        on b.year = t.tenor_years
+        on b.tenor_years = t.tenor_years
+    where t.tenor_years >= 1.0
 )
 
 select * from short_zeros
