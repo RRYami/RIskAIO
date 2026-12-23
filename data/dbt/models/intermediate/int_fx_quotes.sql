@@ -5,6 +5,7 @@ with fred as (
         f.obs_date as date,
         m.currency,
         f.value_numeric as vendor_quote,
+        f.data_vintage,
         f.ingested_at
     from {{ ref('stg_fred_observations') }} as f
     inner join {{ ref('stg_sources_map') }} as m
@@ -19,6 +20,7 @@ ecb as (
         e.obs_date as date,
         m.currency,
         e.value_numeric as vendor_quote,
+        e.data_vintage,
         e.ingested_at
     from {{ ref('stg_ecb_observations') }} as e
     inner join {{ ref('stg_sources_map') }} as m
@@ -41,7 +43,7 @@ ranked as (
         vendor_quote,
         row_number() over (
             partition by date, currency
-            order by ingested_at desc
+            order by data_vintage desc, ingested_at desc
         ) as source_rank
     from unioned
     where
