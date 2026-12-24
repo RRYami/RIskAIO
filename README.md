@@ -48,7 +48,9 @@ docs/         stress-panel-contract.md, stress-testing.md,
 bin/          risk-ai (check | parity), perf, surface (calibrate|recanon|run),
               dev (book | price | option | bench-run | stress-fit |
               stress-validate — playground, non-production),
-              api (REST worker — production path)
+              api (REST worker — production path),
+              db_smoke (live v_* views end-to-end smoke)
+scripts/      e2e_smoke.sh (migrate → Dagster fixture ingest + dbt → OCaml DB smoke)
 test/         alcotest suites: unit goldens, scipy cross-check, validator
               injections, CRR-vs-BAW-vs-BS2002 shootout, end-to-end bootstrap
 python/       export_fixtures.py — synthetic fixture generator (stdlib);
@@ -64,7 +66,15 @@ Plan/         design specs (stress testing, factors, PCA IV shocks)
 make data-sync     # uv sync in data/
 make data-test     # ruff, sqlfluff, dbt parse, pytest, Dagster validate
 make dagster-dev   # http://127.0.0.1:3000
+make e2e-smoke     # live DB: migrate → Dagster fixture ingest + dbt → OCaml v_* smoke
 ```
+
+`make e2e-smoke` (or `bash scripts/e2e_smoke.sh`) needs TimescaleDB running
+(`make db-up`) plus the `data/` and OCaml dependencies. It applies
+`db/migrate.sh`, runs `bronze_gold_fixture_job` (Bronze fixture load +
+`dbt build`), then runs `bin/db_smoke.exe` against `DATABASE_URL` to check the
+curve identities, exact money precision, and engine revaluation on the live
+`v_*` views. Set `DUNE_CMD` to override the dune invocation.
 
 See [`data/README.md`](data/README.md) and [`docs/data-architecture.md`](docs/data-architecture.md).
 

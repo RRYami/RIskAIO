@@ -57,6 +57,28 @@ The Postgres resource reads `DATABASE_URL` when set, otherwise
 `bronze_gold_fixture_job` is test/dev-only: it loads fixture Bronze rows
 and runs `dbt build` (Gold models + contract tests).
 
+## End-to-end smoke (Dagster → dbt → OCaml engine)
+
+With TimescaleDB running (`make db-up` from the repo root), run the complete
+live pipeline and verify the `v_*` read contract through the OCaml engine:
+
+```bash
+# from the repo root
+make e2e-smoke
+# equivalent, with an optional DUNE_CMD override
+DUNE_CMD="opam exec -- dune" bash scripts/e2e_smoke.sh
+```
+
+`scripts/e2e_smoke.sh` defaults `DATABASE_URL` to
+`postgresql://riskai:riskai@127.0.0.1:5432/riskai`, applies `db/migrate.sh`
+(no manual SQL patching), runs `uv run dagster job execute -m
+riskai_data.definitions -j bronze_gold_fixture_job` to load fixture Bronze
+rows and build Gold with dbt, then builds and runs `bin/db_smoke.exe` against
+the live views. The OCaml smoke verifies the Q14 curve grid, true curve
+identities (`GOV:US:USD`, `GOV:EA:EUR`, `GOV:EA_AAA:EUR`, never `SWAP:EUR` or
+`GOV:DE:EUR`), exact `Money.t` precision on `v_prices`/`v_fx`, and full
+valuation plus historical/stress revaluation of a multi-asset book.
+
 ## Registry
 
 `sources.yaml` maps vendor ids onto canonical ids (`GOV:US:USD` + tenor,
