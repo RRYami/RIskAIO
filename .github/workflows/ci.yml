@@ -35,6 +35,7 @@ jobs:
               - 'lib/**'
               - 'bin/**'
               - 'test/**'
+              - 'scripts/**'
               - 'db/**'
               - 'python/**'
               - 'Makefile'
@@ -45,6 +46,7 @@ jobs:
               - '.github/workflows/ci.yml'
             data:
               - 'data/**'
+              - 'scripts/**'
               - 'docker-compose.yml'
               - '.env.example'
               - 'db/**'
@@ -160,9 +162,77 @@ jobs:
       - name: Validate Dagster definitions
         run: uv run dagster definitions validate
 
+  e2e-verification:
+    name: E2E verification (Dagster → dbt → OCaml engine)
+    needs: changes
+    if: github.event_name == 'push' || needs.changes.outputs.ocaml == 'true' || needs.changes.outputs.data == 'true'
+    runs-on: ubuntu-latest
+    services:
+      timescaledb:
+        image: timescale/timescaledb:latest-pg16
+        env:
+          POSTGRES_USER: riskai
+          POSTGRES_PASSWORD: riskai
+          POSTGRES_DB: riskai
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U riskai -d riskai"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      POSTGRES_USER: riskai
+      POSTGRES_PASSWORD: riskai
+      POSTGRES_DB: riskai
+      POSTGRES_HOST: 127.0.0.1
+      POSTGRES_PORT: 5432
+      DATABASE_URL: postgresql://riskai:riskai@127.0.0.1:5432/riskai
+      DBT_PROFILES_DIR: dbt
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            m4 \
+            pkg-config \
+            libgmp-dev \
+            libblas-dev \
+            liblapack-dev \
+            libpq-dev \
+            postgresql-client
+
+      - name: Set up OCaml 5.3.0
+        uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: "5.3.0"
+          cache: true
+
+      - name: Install opam dependencies
+        run: opam install . --deps-only --with-test --yes
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: data/uv.lock
+
+      - name: Sync Python dependencies
+        run: |
+          cd data
+          uv sync --frozen --group dev
+
+      - name: Run end-to-end smoke
+        run: DUNE_CMD="opam exec -- dune" bash scripts/e2e_smoke.sh
+
   ci-ok:
     name: CI
-    needs: [changes, build-and-test, data-tests]
+    needs: [changes, build-and-test, data-tests, e2e-verification]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -174,6 +244,7 @@ jobs:
           DATA_CHANGED: ${{ needs.changes.outputs.data }}
           OCAML_RESULT: ${{ needs.build-and-test.result }}
           DATA_RESULT: ${{ needs.data-tests.result }}
+          E2E_RESULT: ${{ needs.e2e-verification.result }}
         run: |
           set -euo pipefail
           if [ "$CHANGES_RESULT" != "success" ]; then
@@ -183,11 +254,15 @@ jobs:
 
           ocaml_required=false
           data_required=false
+          e2e_required=false
           if [ "$EVENT_NAME" = "push" ] || [ "$OCAML_CHANGED" = "true" ]; then
             ocaml_required=true
           fi
           if [ "$EVENT_NAME" = "push" ] || [ "$DATA_CHANGED" = "true" ]; then
             data_required=true
+          fi
+          if [ "$EVENT_NAME" = "push" ] || [ "$OCAML_CHANGED" = "true" ] || [ "$DATA_CHANGED" = "true" ]; then
+            e2e_required=true
           fi
 
           fail=0
@@ -211,7 +286,17 @@ jobs:
             fail=1
           fi
 
+          if [ "$e2e_required" = true ]; then
+            if [ "$E2E_RESULT" != "success" ]; then
+              echo "E2E verification was required and finished: $E2E_RESULT"
+              fail=1
+            fi
+          elif [ "$E2E_RESULT" != "skipped" ] && [ "$E2E_RESULT" != "success" ]; then
+            echo "E2E verification finished unexpectedly: $E2E_RESULT"
+            fail=1
+          fi
+
           if [ "$fail" -ne 0 ]; then
             exit 1
           fi
-          echo "CI gate passed (ocaml_required=$ocaml_required data_required=$data_required)"
+          echo "CI gate passed (ocaml_required=$ocaml_required data_required=$data_required e2e_required=$e2e_required)"
