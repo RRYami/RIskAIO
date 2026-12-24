@@ -77,7 +77,9 @@ rows and build Gold with dbt, then builds and runs `bin/db_smoke.exe` against
 the live views. The OCaml smoke verifies the Q14 curve grid, true curve
 identities (`GOV:US:USD`, `GOV:EA:EUR`, `GOV:EA_AAA:EUR`, never `SWAP:EUR` or
 `GOV:DE:EUR`), exact `Money.t` precision on `v_prices`/`v_fx`, and full
-valuation plus historical/stress revaluation of a multi-asset book.
+valuation plus historical/stress revaluation of a multi-asset book. Note:
+`make e2e-smoke` expects a clean/fixture database (e.g. `make db-reset`), so
+live vendor rows dated after 2026-12-22 do not shift the default `as_of`.
 
 ## Registry
 

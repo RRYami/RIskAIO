@@ -74,7 +74,9 @@ make e2e-smoke     # live DB: migrate → Dagster fixture ingest + dbt → OCaml
 `db/migrate.sh`, runs `bronze_gold_fixture_job` (Bronze fixture load +
 `dbt build`), then runs `bin/db_smoke.exe` against `DATABASE_URL` to check the
 curve identities, exact money precision, and engine revaluation on the live
-`v_*` views. Set `DUNE_CMD` to override the dune invocation.
+`v_*` views. Set `DUNE_CMD` to override the dune invocation. Note:
+`make e2e-smoke` expects a clean/fixture database (e.g. `make db-reset`), so
+live vendor rows dated after 2026-12-22 do not shift the default `as_of`.
 
 See [`data/README.md`](data/README.md) and [`docs/data-architecture.md`](docs/data-architecture.md).
 

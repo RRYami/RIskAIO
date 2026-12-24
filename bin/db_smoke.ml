@@ -146,6 +146,7 @@ let run () =
     failf "SPY close on %s: expected exact %s, got %s"
       (Calendar.to_string as_of) (Q.to_string expected_spy)
       (Money.to_string spy_close);
+  let usd_rate_to_eur = ref (Money.decimal_of_string "0") in
   (match
      List.find_opt
        (fun (r : Marketdata.fx_row) ->
@@ -153,13 +154,20 @@ let run () =
        bundle.Marketdata.fx
    with
   | Some r ->
+      usd_rate_to_eur := r.rate_to_eur;
       let q = Money.exact_of r.rate_to_eur in
       if Q.compare q (Q.of_int 1) = 0 then
         failf "USD rate_to_eur on %s is stale 1" (Calendar.to_string as_of);
-      let expected = 1.0 /. 1.0876543210 in
-      if abs_float (Money.float_of r.rate_to_eur -. expected) > 1e-9 then
-        failf "USD rate_to_eur on %s: expected ~%.10f, got %s"
-          (Calendar.to_string as_of) expected
+      if
+        Q.compare
+          (Q.abs (Q.sub (Q.mul q (Q.of_string "1.0876543210")) Q.one))
+          (Q.of_string "1e-18")
+        > 0
+      then
+        failf
+          "USD rate_to_eur on %s: expected exact inverse of 1.0876543210, got \
+           %s"
+          (Calendar.to_string as_of)
           (Money.to_string r.rate_to_eur)
   | None ->
       failf "USD FX missing on %s (needed for the smoke book)"
@@ -331,9 +339,12 @@ let run () =
     (List.length bundle.Marketdata.dividends);
   Printf.printf "curves on %s: %s\n%!" (Calendar.to_string as_of)
     (String.concat "," curve_ids_on_as_of);
-  Printf.printf "money precision: SPY close=%s exact=%s\n%!"
+  Printf.printf
+    "money precision: SPY close=%s exact=%s USD rate_to_eur=%s exact=%s\n%!"
     (Money.to_string spy_close)
-    (Q.to_string (Money.exact_of spy_close));
+    (Q.to_string (Money.exact_of spy_close))
+    (Money.to_string !usd_rate_to_eur)
+    (Q.to_string (Money.exact_of !usd_rate_to_eur));
   Printf.printf "positions=%d factors=%d history_scenarios=%d nav=%.2f EUR\n%!"
     n_pos k n_scen !nav;
   Printf.printf "historical_pnl: min=%.2f max=%.2f EUR (scenarios=%d)\n%!"

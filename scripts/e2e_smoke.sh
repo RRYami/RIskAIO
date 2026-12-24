@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # End-to-end smoke: migrate TimescaleDB, publish Gold via Dagster fixture job
 # (loads Bronze fixtures, runs dbt build), then verify the live v_* views with
-# the OCaml engine smoke executable.
+# the OCaml engine smoke executable. Parses dbt first (dbt parse) to produce
+# the manifest Dagster needs on a fresh checkout.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,6 +25,9 @@ export DBT_PROFILES_DIR="${DBT_PROFILES_DIR:-dbt}"
 
 echo "==> Applying database migrations"
 bash db/migrate.sh
+
+echo "==> Parsing dbt project (manifest for Dagster)"
+( cd "$ROOT/data" && DBT_PROFILES_DIR=dbt uv run dbt parse --project-dir dbt --profiles-dir dbt )
 
 echo "==> Running Dagster fixture ingest + dbt build"
 (
