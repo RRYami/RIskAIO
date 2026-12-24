@@ -1,0 +1,373 @@
+(** Live Postgres end-to-end smoke check: read the [v_*] contract views through
+    {!Risk_api.Market_pg}, verify curve identities and exact money precision,
+    then build and revalue a deterministic multi-asset book (equities + US and
+    euro-area government bonds) with the pure OCaml engine.
+
+    Usage: risk-ai-db-smoke [--db-url URL] [--as-of YYYY-MM-DD] *)
+
+open Risk_core
+open Risk_engine
+
+let failf fmt = Printf.ksprintf (fun s -> raise (Failure s)) fmt
+
+let check_positive_money label (m : Money.t) =
+  if not (Float.is_finite (Money.float_of m)) then
+    failf "%s: non-finite money value %s" label (Money.to_string m);
+  if Q.compare (Money.exact_of m) Q.zero <= 0 then
+    failf "%s: non-positive money value %s" label (Money.to_string m)
+
+let holding iid qty : Holdings.holding_row =
+  {
+    Holdings.instrument_id = iid;
+    quantity = Money.decimal_of_string qty;
+    market_value_local = Money.decimal_of_string "0";
+    currency = "";
+    price = None;
+    raw_identifier = "";
+    raw_identifier_type = "";
+  }
+
+let instrument iid ty ccy terms : Refdata.instrument_record =
+  {
+    Refdata.instrument_id = iid;
+    inst_type = ty;
+    currency = ccy;
+    terms;
+    overlay = false;
+    base_instrument_id = None;
+  }
+
+let gov_terms ~maturity ~issue_date ~coupon_rate ~coupon_frequency ~country
+    ~issuer ~issuer_rating ~bond_rating =
+  [
+    ("maturity", `String maturity);
+    ("issue_date", `String issue_date);
+    ("coupon_rate", `Float coupon_rate);
+    ("coupon_frequency", `Int coupon_frequency);
+    ("par_value", `Float 1000.0);
+    ("country", `String country);
+    ("issuer", `String issuer);
+    ("issuer_rating", `String issuer_rating);
+    ("bond_rating", `String bond_rating);
+  ]
+
+let run () =
+  let db_url = ref "" and as_of_arg = ref "" in
+  Arg.parse
+    [
+      ( "--db-url",
+        Arg.Set_string db_url,
+        "URL Postgres connection (defaults to DATABASE_URL)" );
+      ( "--as-of",
+        Arg.Set_string as_of_arg,
+        "YYYY-MM-DD valuation date (defaults to latest price date)" );
+    ]
+    (fun arg -> failf "unexpected argument: %s" arg)
+    "risk-ai-db-smoke [--db-url URL] [--as-of YYYY-MM-DD]";
+  let url =
+    if String.trim !db_url <> "" then String.trim !db_url
+    else
+      match Sys.getenv_opt "DATABASE_URL" with
+      | Some s when String.trim s <> "" -> String.trim s
+      | _ -> failf "missing --db-url and DATABASE_URL is not set"
+  in
+  let bundle =
+    Lwt_main.run
+      (let open Lwt.Infix in
+       Risk_api.Pg.connect url >>= fun conn ->
+       Risk_api.Market_pg.load_bundle conn)
+  in
+  if bundle.Marketdata.prices = [] then failf "v_prices is empty";
+  if bundle.Marketdata.fx = [] then failf "v_fx is empty";
+  if bundle.Marketdata.curves = [] then failf "v_curves is empty";
+  (try Risk_db.Db.check_curve_grid bundle.Marketdata.curves
+   with Invalid_argument msg -> failf "curve grid check failed: %s" msg);
+  List.iter
+    (fun (r : Marketdata.price_row) ->
+      check_positive_money
+        (Printf.sprintf "v_prices %s %s" r.instrument_id
+           (Calendar.to_string r.date))
+        r.close)
+    bundle.Marketdata.prices;
+  List.iter
+    (fun (r : Marketdata.fx_row) ->
+      check_positive_money
+        (Printf.sprintf "v_fx %s %s" r.currency (Calendar.to_string r.date))
+        r.rate_to_eur)
+    bundle.Marketdata.fx;
+  let as_of =
+    let arg = String.trim !as_of_arg in
+    if arg <> "" then
+      try Calendar.of_string arg
+      with _ -> failf "invalid --as-of date: %s" arg
+    else
+      match bundle.Marketdata.prices with
+      | [] -> failf "no price dates in bundle"
+      | (r : Marketdata.price_row) :: rest ->
+          List.fold_left
+            (fun best (x : Marketdata.price_row) ->
+              if Calendar.compare x.date best > 0 then x.date else best)
+            r.date rest
+  in
+  let curve_ids_on_as_of =
+    bundle.Marketdata.curves
+    |> List.filter (fun (r : Marketdata.curve_row) ->
+           Calendar.equal r.date as_of)
+    |> List.map (fun (r : Marketdata.curve_row) -> r.curve_id)
+    |> List.sort_uniq String.compare
+  in
+  let has_curve id = List.mem id curve_ids_on_as_of in
+  List.iter
+    (fun id ->
+      if not (has_curve id) then
+        failf "required curve %s missing on %s (present: %s)" id
+          (Calendar.to_string as_of)
+          (String.concat "," curve_ids_on_as_of))
+    [ "GOV:US:USD"; "GOV:EA:EUR"; "GOV:EA_AAA:EUR" ];
+  List.iter
+    (fun id ->
+      if has_curve id then
+        failf "forbidden curve %s present on %s" id (Calendar.to_string as_of))
+    [ "SWAP:EUR"; "GOV:DE:EUR" ];
+  let spy_close =
+    match
+      List.find_opt
+        (fun (r : Marketdata.price_row) ->
+          r.instrument_id = "SPY" && Calendar.equal r.date as_of)
+        bundle.Marketdata.prices
+    with
+    | Some r -> r.close
+    | None ->
+        failf "SPY price missing on %s (needed for the smoke book)"
+          (Calendar.to_string as_of)
+  in
+  let expected_spy = Q.of_string "512.340000" in
+  if Q.compare (Money.exact_of spy_close) expected_spy <> 0 then
+    failf "SPY close on %s: expected exact %s, got %s"
+      (Calendar.to_string as_of) (Q.to_string expected_spy)
+      (Money.to_string spy_close);
+  let usd_rate_to_eur = ref (Money.decimal_of_string "0") in
+  (match
+     List.find_opt
+       (fun (r : Marketdata.fx_row) ->
+         r.currency = "USD" && Calendar.equal r.date as_of)
+       bundle.Marketdata.fx
+   with
+  | Some r ->
+      usd_rate_to_eur := r.rate_to_eur;
+      let q = Money.exact_of r.rate_to_eur in
+      if Q.compare q (Q.of_int 1) = 0 then
+        failf "USD rate_to_eur on %s is stale 1" (Calendar.to_string as_of);
+      if
+        Q.compare
+          (Q.abs (Q.sub (Q.mul q (Q.of_string "1.0876543210")) Q.one))
+          (Q.of_string "1e-18")
+        > 0
+      then
+        failf
+          "USD rate_to_eur on %s: expected exact inverse of 1.0876543210, got \
+           %s"
+          (Calendar.to_string as_of)
+          (Money.to_string r.rate_to_eur)
+  | None ->
+      failf "USD FX missing on %s (needed for the smoke book)"
+        (Calendar.to_string as_of));
+  let instruments =
+    [
+      ("SPY", instrument "SPY" Refdata.Etf "USD" []);
+      ("AAPL", instrument "AAPL" Refdata.Equity "USD" []);
+      ( "UST_10Y_SMOKE",
+        instrument "UST_10Y_SMOKE" Refdata.Gov_bond "USD"
+          (gov_terms ~maturity:"2036-12-22" ~issue_date:"2026-12-22"
+             ~coupon_rate:0.04 ~coupon_frequency:2 ~country:"US"
+             ~issuer:"US_TREASURY" ~issuer_rating:"AA+" ~bond_rating:"AA+") );
+      ( "EA_GOV_10Y_SMOKE",
+        instrument "EA_GOV_10Y_SMOKE" Refdata.Gov_bond "EUR"
+          (gov_terms ~maturity:"2036-12-22" ~issue_date:"2026-12-22"
+             ~coupon_rate:0.03 ~coupon_frequency:1 ~country:"EA"
+             ~issuer:"EURO_AREA" ~issuer_rating:"AA" ~bond_rating:"AA") );
+      ( "EA_AAA_GOV_5Y_SMOKE",
+        instrument "EA_AAA_GOV_5Y_SMOKE" Refdata.Gov_bond "EUR"
+          (gov_terms ~maturity:"2031-12-22" ~issue_date:"2026-12-22"
+             ~coupon_rate:0.025 ~coupon_frequency:1 ~country:"EA_AAA"
+             ~issuer:"EURO_AREA_AAA" ~issuer_rating:"AAA" ~bond_rating:"AAA") );
+    ]
+  in
+  let holdings =
+    [
+      holding "SPY" "10";
+      holding "AAPL" "20";
+      holding "UST_10Y_SMOKE" "5";
+      holding "EA_GOV_10Y_SMOKE" "5";
+      holding "EA_AAA_GOV_5Y_SMOKE" "5";
+    ]
+  in
+  let state = Market.market_state bundle as_of in
+  let book = Pricing.build_book holdings instruments state "EUR" None in
+  let expected_bond_curves = [ "GOV:EA:EUR"; "GOV:EA_AAA:EUR"; "GOV:US:USD" ] in
+  let bond_curves =
+    List.map (fun (b : Pricing.bond_spec) -> b.Pricing.curve) book.Pricing.bonds
+    |> List.sort String.compare
+  in
+  if bond_curves <> expected_bond_curves then
+    failf "bond curves resolved to [%s], expected [%s]"
+      (String.concat "," bond_curves)
+      (String.concat "," expected_bond_curves);
+  let factors =
+    Market.build_factors bundle ~equity_ids:(Pricing.equity_ids book)
+      ~fx_ccys:(Pricing.currencies book) ~curve_ccys:(Pricing.curve_ids book)
+      ~history_days:None
+  in
+  let pricer = Pricing.make_pricer book state factors in
+  let base_values = Pricing.base_values pricer in
+  let n_pos = Array.length base_values in
+  if n_pos <> List.length book.Pricing.positions then
+    failf "base value width %d != positions %d" n_pos
+      (List.length book.Pricing.positions);
+  let nav = ref 0. in
+  Array.iteri
+    (fun i v ->
+      if not (Float.is_finite v) then
+        failf "base value[%d] is not finite (%.17g)" i v;
+      if not (v > 0.) then failf "base value[%d] is not positive (%.17g)" i v;
+      nav := !nav +. v)
+    base_values;
+  if not (!nav > 0. && Float.is_finite !nav) then
+    failf "total NAV is not finite positive (%.17g)" !nav;
+  let history = factors.Market.history in
+  let n_scen = Array.length history in
+  if n_scen < 1 then failf "no historical scenarios built from the bundle";
+  let k = Market.size factors in
+  Array.iteri
+    (fun i row ->
+      if Array.length row <> k then
+        failf "history scenario %d has width %d, expected %d" i
+          (Array.length row) k)
+    history;
+  let hist_out = Array.make_matrix n_scen n_pos 0. in
+  Pricing.values_into pricer history ~lo:0 ~hi:n_scen ~out:hist_out ();
+  let hist_pnl_min = ref Float.infinity in
+  let hist_pnl_max = ref Float.neg_infinity in
+  for r = 0 to n_scen - 1 do
+    let scen_total = ref 0. in
+    for p = 0 to n_pos - 1 do
+      let v = hist_out.(r).(p) in
+      if not (Float.is_finite v) then
+        failf "history scenario %d value[%d] is not finite (%.17g)" r p v;
+      let pnl = v -. base_values.(p) in
+      if not (Float.is_finite pnl) then
+        failf "history scenario %d pnl[%d] is not finite (%.17g)" r p pnl;
+      scen_total := !scen_total +. v
+    done;
+    let pnl = !scen_total -. !nav in
+    if not (Float.is_finite pnl) then
+      failf "history scenario %d total pnl is not finite (%.17g)" r pnl;
+    hist_pnl_min := Float.min !hist_pnl_min pnl;
+    hist_pnl_max := Float.max !hist_pnl_max pnl
+  done;
+  let eq_shock = Array.make k 0. in
+  List.iter
+    (fun id ->
+      let j = Market.eq factors id in
+      eq_shock.(j) <- Float.log 0.8)
+    (Pricing.equity_ids book);
+  let rate_shock = Array.make k 0. in
+  List.iter
+    (fun cid ->
+      let cols = Market.ir factors cid in
+      Array.iter (fun j -> rate_shock.(j) <- rate_shock.(j) +. 0.01) cols)
+    (Pricing.curve_ids book);
+  let combined = Array.init k (fun j -> eq_shock.(j) +. rate_shock.(j)) in
+  let shock_rows = [| eq_shock; rate_shock; combined |] in
+  let stress_out = Array.make_matrix 3 n_pos 0. in
+  Pricing.values_into pricer shock_rows ~lo:0 ~hi:3 ~out:stress_out ();
+  let stress_pnl row =
+    let scen_total = ref 0. in
+    for p = 0 to n_pos - 1 do
+      let v = stress_out.(row).(p) in
+      if not (Float.is_finite v) then
+        failf "stress scenario %d value[%d] is not finite (%.17g)" row p v;
+      let pnl = v -. base_values.(p) in
+      if not (Float.is_finite pnl) then
+        failf "stress scenario %d pnl[%d] is not finite (%.17g)" row p pnl;
+      scen_total := !scen_total +. v
+    done;
+    let pnl = !scen_total -. !nav in
+    if not (Float.is_finite pnl) then
+      failf "stress scenario %d total pnl is not finite (%.17g)" row pnl;
+    pnl
+  in
+  let equity_pnl = stress_pnl 0 in
+  let rate_pnl = stress_pnl 1 in
+  let combined_pnl = stress_pnl 2 in
+  if not (equity_pnl < 0.) then
+    failf "equity -20%% stress P&L should be negative, got %.17g" equity_pnl;
+  if not (rate_pnl < 0.) then
+    failf "rates +100bp stress P&L should be negative, got %.17g" rate_pnl;
+  if not (combined_pnl < 0.) then
+    failf "combined stress P&L should be negative, got %.17g" combined_pnl;
+  List.iter
+    (fun (pos, iid, _) ->
+      let pnl = stress_out.(0).(pos) -. base_values.(pos) in
+      if not (pnl < 0.) then
+        failf "equity stress P&L for long %s should be negative, got %.17g" iid
+          pnl)
+    book.Pricing.linear;
+  List.iter
+    (fun (b : Pricing.bond_spec) ->
+      let pnl = stress_out.(1).(b.Pricing.pos) -. base_values.(b.Pricing.pos) in
+      if not (pnl < 0.) then
+        failf
+          "rate stress P&L for bond position %d should be negative, got %.17g"
+          b.Pricing.pos pnl)
+    book.Pricing.bonds;
+  for p = 0 to n_pos - 1 do
+    let pnl = stress_out.(2).(p) -. base_values.(p) in
+    if not (pnl < 0.) then
+      failf
+        "combined stress P&L for long position %d should be negative, got %.17g"
+        p pnl
+  done;
+  Printf.printf "db-smoke: as_of=%s\n%!" (Calendar.to_string as_of);
+  Printf.printf
+    "rows: prices=%d fx=%d curves=%d vols=%d spreads=%d dividends=%d\n%!"
+    (List.length bundle.Marketdata.prices)
+    (List.length bundle.Marketdata.fx)
+    (List.length bundle.Marketdata.curves)
+    (List.length bundle.Marketdata.vols)
+    (List.length bundle.Marketdata.spreads)
+    (List.length bundle.Marketdata.dividends);
+  Printf.printf "curves on %s: %s\n%!" (Calendar.to_string as_of)
+    (String.concat "," curve_ids_on_as_of);
+  Printf.printf
+    "money precision: SPY close=%s exact=%s USD rate_to_eur=%s exact=%s\n%!"
+    (Money.to_string spy_close)
+    (Q.to_string (Money.exact_of spy_close))
+    (Money.to_string !usd_rate_to_eur)
+    (Q.to_string (Money.exact_of !usd_rate_to_eur));
+  Printf.printf "positions=%d factors=%d history_scenarios=%d nav=%.2f EUR\n%!"
+    n_pos k n_scen !nav;
+  Printf.printf "historical_pnl: min=%.2f max=%.2f EUR (scenarios=%d)\n%!"
+    !hist_pnl_min !hist_pnl_max n_scen;
+  Printf.printf
+    "stress_pnl: equity_-20pct=%.2f rate_+100bp=%.2f combined=%.2f EUR\n%!"
+    equity_pnl rate_pnl combined_pnl
+
+let () =
+  try run () with
+  | Pricing.Book_error problems ->
+      Printf.eprintf "db-smoke: book error: %s\n%!"
+        (String.concat "; " problems);
+      exit 1
+  | Market.Market_data_error msg ->
+      Printf.eprintf "db-smoke: market data error: %s\n%!" msg;
+      exit 1
+  | Failure msg ->
+      Printf.eprintf "db-smoke: %s\n%!" msg;
+      exit 1
+  | Invalid_argument msg ->
+      Printf.eprintf "db-smoke: invalid argument: %s\n%!" msg;
+      exit 1
+  | exn ->
+      Printf.eprintf "db-smoke: %s\n%!" (Printexc.to_string exn);
+      exit 1

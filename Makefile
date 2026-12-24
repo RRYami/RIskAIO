@@ -2,7 +2,7 @@ SWITCH ?= 5.3.0
 DUNE := opam exec --switch=$(SWITCH) -- dune
 
 .PHONY: switch deps build test test-unit fixtures parity api fmt clean stress-panel \
-	db-up db-migrate db-reset db-down data-sync data-test dagster-dev
+	db-up db-migrate db-reset db-down data-sync data-test dagster-dev e2e-smoke
 
 switch: # one-time: create the OCaml 5.3.0 opam switch
 	opam switch create $(SWITCH) ocaml-base-compiler.5.3.0
@@ -77,3 +77,6 @@ data-test: data-sync # ruff + sqlfluff + dbt parse + pytest + Dagster definition
 
 dagster-dev: data-sync # Dagster UI (http://127.0.0.1:3000)
 	cd data && uv run dagster dev
+
+e2e-smoke: # live DB end-to-end: migrate, Dagster fixture ingest + dbt build, OCaml reads v_* views
+	DUNE_CMD="$(DUNE)" bash scripts/e2e_smoke.sh
