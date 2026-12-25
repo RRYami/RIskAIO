@@ -123,8 +123,14 @@ European Black 1.37 µs/eval, American BS-2002 ~108 µs/eval single-domain
 
 ## Bonds: issuer curves + YTM family
 
-* Curves live in one table keyed by `curve_id`: `SWAP:<ccy>` (derivatives),
-  `GOV:<country>:<ccy>`, `ISSUER:<issuer>:<ccy>`, `RATING:<rating>:<ccy>`.
+* Curves live in one table keyed by `curve_id`: `SWAP:<ccy>` (legacy
+  risk-free/derivatives), `GOV:<country>:<ccy>`, `ISSUER:<issuer>:<ccy>`,
+  `RATING:<rating>:<ccy>`. Resolution follows curve policy CP1: gov bonds try
+  `GOV:<country>:<ccy>` then `GOV:EA:EUR`/`GOV:US:USD`; derivatives try
+  `SWAP:<ccy>` → bare `<ccy>` → `GOV:EA_AAA:EUR`/`GOV:EA:EUR` (EUR) or
+  `GOV:US:USD` (USD). Gold bundles use true ids (`GOV:EA:EUR`, `GOV:EA_AAA:EUR`,
+  `GOV:US:USD`, `GOV:GB:GBP`); never alias ECB `G_N_A` as `SWAP:EUR` or
+  `GOV:DE:EUR`, and never write par yields as zero rates.
   Gov → `GOV`, corp → `ISSUER` else `RATING:<bond_rating>:<ccy>`; missing grid
   fails the build. `face = quantity × par_value` (`notional` accepted as alias).
   Required bond terms: `maturity,coupon_rate,coupon_frequency,country,issuer,`

@@ -1,7 +1,7 @@
 SWITCH ?= 5.3.0
 DUNE := opam exec --switch=$(SWITCH) -- dune
 
-.PHONY: switch deps build test test-unit fixtures parity api fmt clean stress-panel \
+.PHONY: switch deps build test test-unit fixtures fixtures-gold parity api fmt clean stress-panel \
 	db-up db-migrate db-reset db-down data-sync data-test dagster-dev e2e-smoke
 
 switch: # one-time: create the OCaml 5.3.0 opam switch
@@ -18,6 +18,9 @@ test-unit test:
 
 fixtures: # regenerate the deterministic mini universe (stdlib-only python)
 	python3 python/export_fixtures.py --out fixtures/mini-v1 --seed 42
+
+fixtures-gold: # regenerate the deterministic Gold curve-profile universe (stdlib-only python)
+	python3 python/export_fixtures.py --out fixtures/gold-v1 --seed 42 --curve-profile gold
 
 stress-panel: # synthetic macro panel (contract v1) for stress testing P1+
 	python3 python/gen_stress_panel.py --out fixtures/stress-synthetic-v1 --seed 42 --days 750

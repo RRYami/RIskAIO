@@ -27,11 +27,14 @@ CREATE TABLE IF NOT EXISTS market_fx (
 
 -- One row per (date, curve_id, tenor). The engine expects the full Q14
 -- grid per date×curve_id; Risk_db.check_curve_grid enforces it.
--- Curve ids (single table, same logic for gov/corp):
---   SWAP:<CCY>                 risk-free / derivatives discounting
---   GOV:<COUNTRY>:<CCY>        sovereign, e.g. GOV:DE:EUR, GOV:US:USD
+-- Curve ids (single table, same logic for gov/corp; resolution policy CP1):
+--   GOV:<COUNTRY>:<CCY>        true government curve, e.g. GOV:DE:EUR, GOV:US:USD
+--                              Gold EA proxies: GOV:EA:EUR, GOV:EA_AAA:EUR
 --   ISSUER:<issuer>:<CCY>      single-name, ':' sanitised to '-'
 --   RATING:<rating>:<CCY>      e.g. RATING:BBB:USD
+--   SWAP:<CCY>                 legacy risk-free / derivatives discounting only
+-- Never alias ECB G_N_A as SWAP:EUR or GOV:DE:EUR, and never write par yields
+-- into zero_rate (zero_rate stores zero rates only).
 CREATE TABLE IF NOT EXISTS market_curves (
   date        DATE NOT NULL,
   curve_id    TEXT NOT NULL,
