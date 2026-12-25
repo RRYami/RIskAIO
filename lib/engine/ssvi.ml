@@ -17,7 +17,11 @@
     Safety margins [eps_rho]/[eps_eta] keep strict inequalities away from the
     boundary; [theta_floor]/[incr_floor] keep the ladder positive in finite
     precision. Theta between knots is piecewise-linear (monotone by
-    construction — never a spline that could dip). *)
+    construction — never a spline that could dip). Below the first knot
+    [T1 = expiries.(0)] theta extrapolates linearly to zero:
+    [theta(t) = theta.(0) * t / T1] for [0 < t < T1], so ATM total variance
+    is linear in [t] and ATM implied vol stays flat at its first-knot level
+    (it does not blow up as [t -> 0]). *)
 
 exception Ssvi_error of string
 
@@ -80,11 +84,24 @@ let w_of ~k ~theta ~rho ~phi =
   0.5 *. theta
   *. (1. +. (rho *. pk) +. sqrt ((pk +. rho) ** 2. +. (1. -. (rho *. rho))))
 
-(** ATM total variance at expiry [t] by monotone piecewise-linear interp. *)
+(** ATM total variance at expiry [t].
+
+    Between knots [theta] is monotone piecewise-linear. Above the last knot it
+    stays flat at [theta.(m-1)], so IV decays like [1/sqrt(t)] there. Below the
+    first knot [T1 = expiries.(0)] the policy is linear-to-zero:
+    [theta(t) = theta.(0) * t / T1] for [0 < t < T1]. This is continuous at
+    [T1], non-decreasing on [(0, T1]], and keeps ATM implied vol flat at
+    [sqrt(theta.(0) / T1)]. If [T1 <= 0] (never produced by calibration) the
+    old flat [theta.(0)] is kept. The smile below [T1] uses [phi(theta(t))]
+    with the surface's single [rho]. For [t <= 0] the result is [theta.(0)];
+    [iv] rejects non-positive expiries with [Ssvi_error] before calling this
+    function. *)
 let theta_at s t =
   let m = Array.length s.expiries in
   if m = 0 then invalid_arg "ssvi: empty surface";
-  if t <= s.expiries.(0) then s.theta.(0)
+  let t1 = s.expiries.(0) in
+  if t <= 0. then s.theta.(0)
+  else if t < t1 then if t1 > 0. then s.theta.(0) *. t /. t1 else s.theta.(0)
   else if t >= s.expiries.(m - 1) then s.theta.(m - 1)
   else
     let j = ref 0 in

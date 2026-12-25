@@ -35,7 +35,14 @@ Instrument `terms` follow the `marketdata/universe.py` reference-v1 schema
 alias)/`issue_date` bonds, `call_put`/`style`/`strike`/`underlying_instrument_id` options,
 `buy_currency`/`sell_currency`/`*_notional`/`settlement_date` FX forwards.
 
-Curves are a unified table keyed by `curve_id` (`SWAP:<ccy>`, `GOV:<country>:<ccy>`,
-`ISSUER:<issuer>:<ccy>`, `RATING:<rating>:<ccy>`). Gov bonds price on
-`GOV:<country>:<ccy>`; corp bonds on `ISSUER:<issuer>:<ccy>` if present else
-`RATING:<bond_rating>:<ccy>`. Face is `quantity × par_value` (bond count).
+Curves are a unified table keyed by `curve_id` (`GOV:<country>:<ccy>`,
+`ISSUER:<issuer>:<ccy>`, `RATING:<rating>:<ccy>`, plus legacy `SWAP:<ccy>`).
+Resolution follows curve policy CP1: gov bonds try `GOV:<country>:<ccy>` then
+`GOV:EA:EUR`/`GOV:US:USD`; derivatives try `SWAP:<ccy>` → bare `<ccy>` →
+`GOV:EA_AAA:EUR`/`GOV:EA:EUR` (EUR) or `GOV:US:USD` (USD). Corp bonds price on
+`ISSUER:<issuer>:<ccy>` if present else `RATING:<bond_rating>:<ccy>`. Face is
+`quantity × par_value` (bond count). `--curve-profile legacy` (default)
+emits legacy `SWAP:*`/`GOV:DE:EUR` curves; `--curve-profile gold` emits true
+Gold ids (`GOV:EA:EUR`, `GOV:EA_AAA:EUR`, `GOV:US:USD`, `GOV:GB:GBP`) and
+never aliases ECB `G_N_A` as `SWAP:EUR`/`GOV:DE:EUR` or writes par yields to
+`zero_rate`.

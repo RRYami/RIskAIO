@@ -162,7 +162,9 @@ let canonical_grids (f : fit) ~expiries ~k =
     (Array.to_list expiries)
 
 (** Whole-history canonical refit; each day warm-starts from the previous
-    canonical fit. Returns outcomes in date order. *)
+    *converged* canonical fit. A non-converged day is still recorded with
+    [converged=false] but does not seed the next day. Returns outcomes in
+    date order. *)
 let recanon fits ~expiries ~k =
   let last = ref None in
   List.map
@@ -170,7 +172,7 @@ let recanon fits ~expiries ~k =
       let grids = canonical_grids f ~expiries ~k in
       let out = fit_day ?u0:!last grids ~date:f.date in
       (match out with
-      | Ok g -> last := Some g.u
+      | Ok g -> if g.converged then last := Some g.u
       | Failed _ -> ());
       out)
     fits

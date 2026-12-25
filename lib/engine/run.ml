@@ -450,18 +450,22 @@ let one_day_shocks (factors : Market.factor_set) (config : Config.run_config)
                   states )))
 
 (** Per-scenario sigma matrix (n_scen × book.options order) from latent states,
-    plus the count of options past the last expiry knot (flat theta
-    extrapolation — the documented boundary policy, §6.4). Non-surfaced
-    underlyings and expired options keep [o.sigma]. *)
+    plus the count of option evaluations past the last expiry knot (flat theta
+    extrapolation — the documented boundary policy, §6.4) and the count of
+    option evaluations below the first expiry knot [T1] (short-end linear
+    total-variance extrapolation, RIS-15). Returns
+    [(sigmas, clamped, short_extrap)]. Non-surfaced underlyings and expired
+    options keep [o.sigma]. *)
 let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
     (states : (string * float array array) list) (env : vol_env) shocks ~h
     ~scale =
   match pricer.Pricing.book.Pricing.options with
-  | [] -> (None, 0)
+  | [] -> (None, 0, 0)
   | opts ->
       let n = Array.length shocks in
       let n_opt = List.length opts in
       let clamped = ref 0 in
+      let short_extrap = ref 0 in
       let mat =
         Array.init n (fun r ->
             Array.init n_opt (fun oi ->
@@ -476,6 +480,8 @@ let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
                     if t_rem <= 0. then o.Pricing.sigma
                     else
                       let lat = List.assoc o.Pricing.underlying env.lat in
+                      if t_rem < lat.Pca_latent.expiries.(0) then
+                        incr short_extrap;
                       let t_use =
                         if
                           t_rem
@@ -500,7 +506,7 @@ let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
                         Market.eq pricer.Pricing.factors o.Pricing.underlying
                       in
                       let s = s0 *. exp (shocks.(r).(eq_j) *. scale) in
-                      let cid = Pricing.swap_curve_id o.Pricing.currency in
+                      let cid = o.Pricing.discount_curve in
                       let grid =
                         Pricing.find_curve_grid pricer.Pricing.state cid
                       in
@@ -527,7 +533,7 @@ let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
                       try Ssvi.iv surf ~k ~t:t_use
                       with Ssvi.Ssvi_error _ -> o.Pricing.sigma)))
       in
-      (Some mat, !clamped)
+      (Some mat, !clamped, !short_extrap)
 
 (** Domain count for chunk parallelism. [RISK_AI_DOMAINS] overrides (0/1 =
     sequential); default is the machine's recommendation. *)
@@ -1136,6 +1142,7 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
     one_day_shocks factors config ~vol:venv ~as_of:(Some as_of_s) ()
   in
   let n_clamped = ref 0 in
+  let n_short_extrap = ref 0 in
   (* batches accumulated with cons + one concat at the end:
      (@) per batch is quadratic in the row count. *)
   let batches =
@@ -1164,10 +1171,11 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
         | Some env ->
             if states = [] then None
             else
-              let m, nc =
+              let m, nc, ns =
                 vol_sigmas pricer factors states env one_day ~h ~scale
               in
               n_clamped := !n_clamped + nc;
+              n_short_extrap := !n_short_extrap + ns;
               m
       in
       let total =
@@ -1262,6 +1270,7 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
     ("vol_model", `String (Config.vol_model_to_string config.vol_model))
     :: ("vol_pcs", `Int config.vol_pcs)
     :: ("vol_clamped_options", `Int !n_clamped)
+    :: ("vol_short_extrap_options", `Int !n_short_extrap)
     ::
     (match venv with
     | None -> []
@@ -1304,6 +1313,12 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
           match factors.return_dates with
           | [||] -> `Null
           | a -> `String (Calendar.to_string a.(Array.length a - 1)) );
+        ("curve_policy_version", `String Curve_policy.policy_version);
+        ( "curve_resolution",
+          `Assoc
+            (List.map
+               (fun (k, v) -> (k, `String v))
+               (Pricing.curve_resolutions book)) );
       ]
   in
   {

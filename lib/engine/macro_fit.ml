@@ -73,8 +73,14 @@ type raw_target = {
   tbl : (int, float) Hashtbl.t;
 }
 
-let build_targets (bundle : Marketdata.bundle) (book : Pricing.book)
+let build_targets ?(curve_policy = Curve_policy.default_config)
+    (bundle : Marketdata.bundle) (book : Pricing.book)
     (fp : Factors.factor_panel) =
+  let curve_table =
+    bundle.curves
+    |> List.map (fun (r : Marketdata.curve_row) -> (r.curve_id, ()))
+    |> List.sort_uniq (fun (a, _) (b, _) -> String.compare a b)
+  in
   let price_series iid =
     sorted_series_of bundle.prices
       (fun (r : Marketdata.price_row) -> r.instrument_id)
@@ -129,7 +135,18 @@ let build_targets (bundle : Marketdata.bundle) (book : Pricing.book)
       | Some i -> String.sub cid (i + 1) (String.length cid - i - 1)
       | None -> err "macro_fit: cannot parse ccy from curve %s" cid
     in
-    let swap_id = "SWAP:" ^ ccy in
+    let swap_id =
+      let candidates =
+        Curve_policy.candidates ~config:curve_policy
+          Curve_policy.Corp_credit_benchmark ~ccy ~country:"" ~rating:""
+      in
+      match Curve_policy.resolve curve_table candidates with
+      | Some id -> id
+      | None ->
+          err "macro_fit: %s"
+            (Curve_policy.format_missing ~role_label:"credit benchmark" ~ccy
+               ~candidates)
+    in
     let sum_n_tbl = Hashtbl.create 1024 in
     List.iter
       (fun tenor ->
