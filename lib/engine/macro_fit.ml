@@ -4,12 +4,17 @@
     Targets (all aligned onto the factor panel's common dates):
     - Instrument: daily log returns of closes ([EQ:] shocks are log).
     - Fx: daily log returns of [rate_to_eur] (non-EUR currencies in book).
-    - Curve_tenor: daily diffs of zero rates for SWAP/GOV curves.
-    - Credit_curve: daily diffs of the tenor-mean spread of each
-      ISSUER/RATING curve over its [SWAP:<ccy>] curve (D8: these price via
-      [spread_shift], never as IR vectors).
-    Portfolio targets are not auto-built in v1 (they need per-day repricing,
-    like the backtest); callers may append them manually. *)
+    - Curve_tenor: daily diffs of zero rates for SWAP/GOV curves. Credit curves
+      also emit the benchmark curve's tenor targets (resolved via
+      {!Curve_policy.Corp_credit_benchmark}: configured ICE BofA curve when
+      present, else the risk-free proxy), once per distinct benchmark and never
+      duplicating an existing target id.
+    - Credit_curve: daily diffs of the tenor-mean spread of each ISSUER/RATING
+      curve over its credit benchmark curve (D8: the residual spread prices via
+      [spread_shift]; the benchmark tenor targets feed the rates leg onto the
+      credit curve's IR factors). Portfolio targets are not auto-built in v1
+      (they need per-day repricing, like the backtest); callers may append them
+      manually. *)
 
 exception Macro_fit_error of string
 
@@ -38,6 +43,36 @@ let to_run_macro (r : fit_result) : Run.macro_stress =
   }
 
 let ordinal d = Calendar.to_ordinal d
+
+let is_credit_curve cid =
+  (String.length cid >= 7 && String.sub cid 0 7 = "ISSUER:")
+  || (String.length cid >= 7 && String.sub cid 0 7 = "RATING:")
+
+let credit_benchmark_id ~curve_policy curve_table cid =
+  match
+    Curve_policy.resolve_credit_benchmark ~config:curve_policy curve_table cid
+  with
+  | Ok id -> id
+  | Error (`Bad_curve c) -> err "macro_fit: cannot parse ccy from curve %s" c
+  | Error (`Missing_benchmark (ccy, candidates)) ->
+      err "macro_fit: %s"
+        (Curve_policy.format_missing ~role_label:"credit benchmark" ~ccy
+           ~candidates)
+
+(** [(credit_curve_id, benchmark_curve_id)] for every ISSUER/RATING curve in the
+    book, using the bundle's curve ids and the D4 benchmark resolution. Loud
+    when no benchmark curve exists. *)
+let credit_rate_links ?(curve_policy = Curve_policy.default_config)
+    (bundle : Marketdata.bundle) (book : Pricing.book) =
+  let curve_table =
+    Curve_policy.curve_table_of_ids
+      (List.map (fun (r : Marketdata.curve_row) -> r.curve_id) bundle.curves)
+  in
+  Pricing.curve_ids book
+  |> List.filter is_credit_curve
+  |> List.sort_uniq String.compare
+  |> List.map (fun cid ->
+         (cid, credit_benchmark_id ~curve_policy curve_table cid))
 
 let sorted_series_of rows key_of val_of id =
   rows
@@ -77,9 +112,8 @@ let build_targets ?(curve_policy = Curve_policy.default_config)
     (bundle : Marketdata.bundle) (book : Pricing.book)
     (fp : Factors.factor_panel) =
   let curve_table =
-    bundle.curves
-    |> List.map (fun (r : Marketdata.curve_row) -> (r.curve_id, ()))
-    |> List.sort_uniq (fun (a, _) (b, _) -> String.compare a b)
+    Curve_policy.curve_table_of_ids
+      (List.map (fun (r : Marketdata.curve_row) -> r.curve_id) bundle.curves)
   in
   let price_series iid =
     sorted_series_of bundle.prices
@@ -130,23 +164,7 @@ let build_targets ?(curve_policy = Curve_policy.default_config)
       (Pricing.currencies book)
   in
   let credit_target cid =
-    let ccy =
-      match String.rindex_opt cid ':' with
-      | Some i -> String.sub cid (i + 1) (String.length cid - i - 1)
-      | None -> err "macro_fit: cannot parse ccy from curve %s" cid
-    in
-    let swap_id =
-      let candidates =
-        Curve_policy.candidates ~config:curve_policy
-          Curve_policy.Corp_credit_benchmark ~ccy ~country:"" ~rating:""
-      in
-      match Curve_policy.resolve curve_table candidates with
-      | Some id -> id
-      | None ->
-          err "macro_fit: %s"
-            (Curve_policy.format_missing ~role_label:"credit benchmark" ~ccy
-               ~candidates)
-    in
+    let swap_id = credit_benchmark_id ~curve_policy curve_table cid in
     let sum_n_tbl = Hashtbl.create 1024 in
     List.iter
       (fun tenor ->
@@ -190,27 +208,45 @@ let build_targets ?(curve_policy = Curve_policy.default_config)
     go None levels;
     { kind = Stress_model.Credit_curve; id = cid; tbl }
   in
+  let curve_tenor_target cid tenor =
+    match curve_series cid tenor with
+    | [] -> err "macro_fit: no curve history for %s:%s" cid tenor
+    | s ->
+        {
+          kind = Stress_model.Curve_tenor;
+          id = cid ^ ":" ^ tenor;
+          tbl = change_map ~log:false s;
+        }
+  in
+  let book_curve_ids = Pricing.curve_ids book in
   let curve_targets =
     List.concat_map
       (fun cid ->
-        let is_credit =
-          (String.length cid >= 7 && String.sub cid 0 7 = "ISSUER:")
-          || (String.length cid >= 7 && String.sub cid 0 7 = "RATING:")
-        in
-        if is_credit then [ credit_target cid ]
-        else
-          List.map
+        if is_credit_curve cid then [ credit_target cid ]
+        else List.map (curve_tenor_target cid) tenors)
+      book_curve_ids
+  in
+  let seen = Hashtbl.create 256 in
+  List.iter (fun (t : raw_target) -> Hashtbl.replace seen t.id ()) curve_targets;
+  let benchmark_ids =
+    book_curve_ids
+    |> List.filter is_credit_curve
+    |> List.map (fun cid -> credit_benchmark_id ~curve_policy curve_table cid)
+    |> List.sort_uniq String.compare
+  in
+  let curve_targets =
+    curve_targets
+    @ List.concat_map
+        (fun bid ->
+          List.filter_map
             (fun tenor ->
-              match curve_series cid tenor with
-              | [] -> err "macro_fit: no curve history for %s:%s" cid tenor
-              | s ->
-                  {
-                    kind = Stress_model.Curve_tenor;
-                    id = cid ^ ":" ^ tenor;
-                    tbl = change_map ~log:false s;
-                  })
+              let id = bid ^ ":" ^ tenor in
+              if Hashtbl.mem seen id then None
+              else (
+                Hashtbl.replace seen id ();
+                Some (curve_tenor_target bid tenor)))
             tenors)
-      (Pricing.curve_ids book)
+        benchmark_ids
   in
   let raw_targets = instrument_targets @ fx_targets @ curve_targets in
   if raw_targets = [] then err "macro_fit: book produced no stress targets";
