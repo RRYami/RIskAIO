@@ -1335,6 +1335,8 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
           | [||] -> `Null
           | a -> `String (Calendar.to_string a.(Array.length a - 1)) );
         ("curve_policy_version", `String Curve_policy.policy_version);
+        ( "curve_negative_forwards",
+          Market.curve_negative_forwards_json state );
         ( "curve_resolution",
           `Assoc
             (List.map
