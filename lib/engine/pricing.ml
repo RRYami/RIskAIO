@@ -57,6 +57,7 @@ type option_spec = {
   contracts : float;  (** quantity × multiplier *)
   currency : string;
   dividend_yield : float;
+  discount_curve : string;  (** resolved risk-free proxy (CP1) *)
 }
 
 type future_spec = {
@@ -66,6 +67,7 @@ type future_spec = {
   days_to_expiry : int;
   dividend_yield : float;
   currency : string;
+  discount_curve : string;  (** resolved risk-free proxy (CP1) *)
 }
 
 type bond_spec = {
@@ -87,6 +89,8 @@ type fx_forward_spec = {
   sell_ccy : string;
   sell_notional : float;
   t : float;
+  buy_curve : string;  (** resolved risk-free proxy for buy_ccy (CP1) *)
+  sell_curve : string;  (** resolved risk-free proxy for sell_ccy (CP1) *)
 }
 
 type book = {
@@ -114,19 +118,50 @@ let currencies b =
         (fun (f : fx_forward_spec) -> [ f.buy_ccy; f.sell_ccy ])
         b.fx_forwards)
 
-(** Curve ids shocked as IR factors: derivatives on SWAP:<ccy>, bonds on
-    their resolved GOV/ISSUER/RATING curve, FX forwards on SWAP legs. *)
+(** Legacy helper kept for backwards compatibility: SWAP:<ccy> ids are resolved
+    dynamically through {!Curve_policy} at book build (CP1). *)
 let swap_curve_id ccy = "SWAP:" ^ ccy
 
 let curve_ids b =
   List.sort_uniq String.compare
-    (List.map (fun (o : option_spec) -> swap_curve_id o.currency) b.options
+    (List.map (fun (o : option_spec) -> o.discount_curve) b.options
     @ List.map (fun (bd : bond_spec) -> bd.curve) b.bonds
-    @ List.map (fun (f : future_spec) -> swap_curve_id f.currency) b.futures
+    @ List.map (fun (f : future_spec) -> f.discount_curve) b.futures
     @ List.concat_map
-        (fun (f : fx_forward_spec) ->
-          [ swap_curve_id f.buy_ccy; swap_curve_id f.sell_ccy ])
+        (fun (f : fx_forward_spec) -> [ f.buy_curve; f.sell_curve ])
         b.fx_forwards)
+
+(** Deterministic [label -> resolved curve_id] diagnostics pairs. Bonds, options
+    and futures use their instrument id; FX forwards expose [id:buy] and
+    [id:sell]. Sorted by label. *)
+let curve_resolutions b =
+  let iid_of_pos pos =
+    match
+      List.find_opt (fun (p : position_info) -> p.index = pos) b.positions
+    with
+    | Some p -> p.instrument_id
+    | None -> string_of_int pos
+  in
+  let pairs =
+    List.concat_map
+      (fun (bd : bond_spec) -> [ (iid_of_pos bd.pos, bd.curve) ])
+      b.bonds
+    @ List.concat_map
+        (fun (o : option_spec) -> [ (iid_of_pos o.pos, o.discount_curve) ])
+        b.options
+    @ List.concat_map
+        (fun (f : future_spec) -> [ (iid_of_pos f.pos, f.discount_curve) ])
+        b.futures
+    @ List.concat_map
+        (fun (fwd : fx_forward_spec) ->
+          let iid = iid_of_pos fwd.pos in
+          [ (iid ^ ":buy", fwd.buy_curve); (iid ^ ":sell", fwd.sell_curve) ])
+        b.fx_forwards
+  in
+  List.sort_uniq
+    (fun (a, va) (b, vb) ->
+      match String.compare a b with 0 -> String.compare va vb | c -> c)
+    pairs
 
 (* --- terms access --- *)
 
@@ -179,6 +214,17 @@ let issuer_curve_id ~issuer ~ccy =
 
 let rating_curve_id ~rating ~ccy =
   Printf.sprintf "RATING:%s:%s" (sanitize rating) (String.trim ccy)
+
+let resolve_curve state ~role_label ~role ~ccy ~country ~rating ~key =
+  let candidates = Curve_policy.candidates role ~ccy ~country ~rating in
+  match Curve_policy.resolve state.Market.curves candidates with
+  | Some cid -> cid
+  | None ->
+      raise
+        (Spec_error
+           (Printf.sprintf "%s for instrument %s"
+              (Curve_policy.format_missing ~role_label ~ccy ~candidates)
+              key))
 
 (** Curve grid with legacy fallback: new ids are SWAP:<ccy>; old bundles key
     curves by bare <ccy>. Bonds (GOV/ISSUER/RATING) have no fallback. *)
@@ -308,6 +354,11 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
     let expiry = Calendar.of_string (term_string t "expiry") in
     if Calendar.compare expiry state.as_of <= 0 then
       raise (Spec_error ("expired on " ^ Calendar.to_string expiry));
+    let discount_curve =
+      resolve_curve state ~role_label:"risk-free"
+        ~role:Curve_policy.Risk_free_proxy ~ccy:inst.currency ~country:""
+        ~rating:"" ~key
+    in
     let spec =
       {
         pos;
@@ -317,6 +368,7 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
         dividend_yield =
           state_find "underlying dividend yield" state.dividends u;
         currency = inst.currency;
+        discount_curve;
       }
     in
     { book with futures = book.futures @ [ spec ] })
@@ -331,6 +383,11 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
     ignore (state_find "underlying vol" state.vols u);
     ignore (state_find "underlying dividend yield" state.dividends u);
     let expiry = Calendar.of_string (term_string t "expiry") in
+    let discount_curve =
+      resolve_curve state ~role_label:"risk-free"
+        ~role:Curve_policy.Risk_free_proxy ~ccy:inst.currency ~country:""
+        ~rating:"" ~key
+    in
     let spec =
       {
         pos;
@@ -344,6 +401,7 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
         currency = inst.currency;
         dividend_yield =
           state_find "underlying dividend yield" state.dividends u;
+        discount_curve;
       }
     in
     { book with options = book.options @ [ spec ] })
@@ -356,13 +414,9 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
     let curve =
       match inst.inst_type with
       | Refdata.Gov_bond ->
-          let cid = gov_curve_id ~country ~ccy:inst.currency in
-          (match List.assoc_opt cid state.Market.curves with
-          | Some _ -> cid
-          | None ->
-              raise
-                (Spec_error
-                   (Printf.sprintf "no gov curve %s for %s" cid key)))
+          resolve_curve state ~role_label:"government bond"
+            ~role:Curve_policy.Gov_bond_curve ~ccy:inst.currency ~country
+            ~rating:bond_rating ~key
       | Refdata.Corp_bond ->
           let iid = issuer_curve_id ~issuer ~ccy:inst.currency in
           if List.assoc_opt iid state.Market.curves <> None then iid
@@ -404,18 +458,32 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
     let settle = Calendar.of_string (term_string t "settlement_date") in
     if Calendar.compare settle state.as_of <= 0 then
       raise (Spec_error ("settled on " ^ Calendar.to_string settle));
+    let buy_ccy = term_string t "buy_currency" in
+    let sell_ccy = term_string t "sell_currency" in
+    let buy_curve =
+      resolve_curve state ~role_label:"risk-free"
+        ~role:Curve_policy.Risk_free_proxy ~ccy:buy_ccy ~country:"" ~rating:""
+        ~key:(key ^ " buy leg")
+    in
+    let sell_curve =
+      resolve_curve state ~role_label:"risk-free"
+        ~role:Curve_policy.Risk_free_proxy ~ccy:sell_ccy ~country:"" ~rating:""
+        ~key:(key ^ " sell leg")
+    in
     let spec =
       {
         pos;
         contracts = qty;
-        buy_ccy = term_string t "buy_currency";
+        buy_ccy;
         buy_notional = term_float t "buy_notional";
-        sell_ccy = term_string t "sell_currency";
+        sell_ccy;
         sell_notional = term_float t "sell_notional";
         t =
           float_of_int
             (Calendar.to_ordinal settle - Calendar.to_ordinal state.as_of)
           /. year_days;
+        buy_curve;
+        sell_curve;
       }
     in
     { book with fx_forwards = book.fx_forwards @ [ spec ] })
@@ -602,7 +670,7 @@ let make_pricer book state factors =
   let fut_f0 =
     List.map
       (fun (f : future_spec) ->
-        let cid = swap_curve_id f.currency in
+        let cid = f.discount_curve in
         let cols =
           try Market.ir factors cid
           with Market.Market_data_error _ -> Market.ir factors f.currency
@@ -752,7 +820,7 @@ let values_into pricer shocks ~lo ~hi ?(horizon_days = 0) ?(vol_shift = [])
         /. trading_days
       in
       let w = (Market.interp_weights [| Float.max t 1e-9 |]).(0) in
-      let crow = curve_of (swap_curve_id f.currency) in
+      let crow = curve_of f.discount_curve in
       for r = 0 to n - 1 do
         let s = s0 *. exp (shocks.(lo + r).(eq_j) *. scale) in
         let rr = ref 0. in
@@ -773,7 +841,7 @@ let values_into pricer shocks ~lo ~hi ?(horizon_days = 0) ?(vol_shift = [])
         /. trading_days
       in
       let w = (Market.interp_weights [| Float.max t 1e-9 |]).(0) in
-      let crow = curve_of (swap_curve_id o.currency) in
+      let crow = curve_of o.discount_curve in
       let s =
         Array.init n (fun r -> s0 *. exp (shocks.(lo + r).(eq_j) *. scale))
       in
@@ -852,8 +920,8 @@ let values_into pricer shocks ~lo ~hi ?(horizon_days = 0) ?(vol_shift = [])
     (fun (fwd : fx_forward_spec) ->
       let t = Float.max (fwd.t -. dt) 0. in
       let w = (Market.interp_weights [| Float.max t 1e-9 |]).(0) in
-      let buy_curve = curve_of (swap_curve_id fwd.buy_ccy)
-      and sell_curve = curve_of (swap_curve_id fwd.sell_ccy) in
+      let buy_curve = curve_of fwd.buy_curve
+      and sell_curve = curve_of fwd.sell_curve in
       let buy_fx = fx_of fwd.buy_ccy and sell_fx = fx_of fwd.sell_ccy in
       for r = 0 to n - 1 do
         let rb = ref 0. and rs = ref 0. in
@@ -1052,16 +1120,16 @@ let exposures pricer =
     (fun (fwd : fx_forward_spec) ->
       let w = (Market.interp_weights [| fwd.t |]).(0) in
       List.iter
-        (fun (ccy, notional, sign) ->
-          let grid = find_curve_grid pricer.state (swap_curve_id ccy) in
+        (fun (ccy, curve_id, notional, sign) ->
+          let grid = find_curve_grid pricer.state curve_id in
           let df = exp (-.(rowdot [| grid |] w).(0) *. fwd.t) in
           add ccy
             (sign *. fwd.contracts *. notional *. df
             *. List.assoc ccy pricer.state.Market.fx
             /. base))
         [
-          (fwd.buy_ccy, fwd.buy_notional, 1.);
-          (fwd.sell_ccy, fwd.sell_notional, -1.);
+          (fwd.buy_ccy, fwd.buy_curve, fwd.buy_notional, 1.);
+          (fwd.sell_ccy, fwd.sell_curve, fwd.sell_notional, -1.);
         ])
     pricer.book.fx_forwards;
   {

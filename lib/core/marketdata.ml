@@ -37,7 +37,10 @@ type fx_row = { date : Calendar.date; currency : string; rate_to_eur : Money.t }
 
 type curve_row = {
   date : Calendar.date;
-  curve_id : string;  (** e.g. SWAP:EUR, GOV:DE:EUR, ISSUER:<issuer>:<ccy>, RATING:<rating>:<ccy> *)
+  curve_id : string;
+      (** e.g. GOV:DE:EUR, GOV:EA:EUR, GOV:EA_AAA:EUR, GOV:US:USD,
+          ISSUER:<issuer>:<ccy>, RATING:<rating>:<ccy>, legacy SWAP:EUR
+          (resolved by curve policy CP1; true identities only) *)
   tenor : string;
   tenor_years : float;
   zero_rate : float;

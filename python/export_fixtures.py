@@ -229,17 +229,29 @@ def build(args: argparse.Namespace) -> dict[str, object]:
     # Unified curve table: SWAP (risk-free) + GOV + ISSUER + RATING.
     # curve_id encodes issuer/rating/country + currency suffix for
     # Currency-scoped rate shocks (suffix after last ':').
-    CURVE_DEFS = [
-        ("SWAP:EUR", "EUR", 0.0),
-        ("SWAP:USD", "USD", 0.0),
-        ("SWAP:GBP", "GBP", 0.0),
-        ("GOV:DE:EUR", "EUR", 0.0002),
-        ("GOV:US:USD", "USD", 0.0003),
-        ("GOV:GB:GBP", "GBP", 0.0002),
-        ("ISSUER:US energy co 0:USD", "USD", 0.015),
-        ("RATING:BBB:USD", "USD", 0.012),
-        ("RATING:AAA:EUR", "EUR", 0.0002),
-    ]
+    if args.curve_profile == "gold":
+        # Gold profile: true curve identities (CP1), no legacy SWAP aliases.
+        CURVE_DEFS = [
+            ("GOV:EA:EUR", "EUR", 0.0002),
+            ("GOV:EA_AAA:EUR", "EUR", 0.0),
+            ("GOV:US:USD", "USD", 0.0003),
+            ("GOV:GB:GBP", "GBP", 0.0002),
+            ("ISSUER:US energy co 0:USD", "USD", 0.015),
+            ("RATING:BBB:USD", "USD", 0.012),
+            ("RATING:AAA:EUR", "EUR", 0.0002),
+        ]
+    else:
+        CURVE_DEFS = [
+            ("SWAP:EUR", "EUR", 0.0),
+            ("SWAP:USD", "USD", 0.0),
+            ("SWAP:GBP", "GBP", 0.0),
+            ("GOV:DE:EUR", "EUR", 0.0002),
+            ("GOV:US:USD", "USD", 0.0003),
+            ("GOV:GB:GBP", "GBP", 0.0002),
+            ("ISSUER:US energy co 0:USD", "USD", 0.015),
+            ("RATING:BBB:USD", "USD", 0.012),
+            ("RATING:AAA:EUR", "EUR", 0.0002),
+        ]
     for curve_id, ccy, add_on in CURVE_DEFS:
         for d in bizdays:
             base = BASE_RATES[ccy] + add_on + rng.gauss(0.0, 0.0005)
@@ -315,6 +327,8 @@ def main() -> int:
     ap.add_argument("--equities", type=int, default=2, help="equities per currency")
     ap.add_argument("--days", type=int, default=300, help="business days of history")
     ap.add_argument("--as-of", default="2026-09-22")
+    ap.add_argument("--curve-profile", choices=["legacy", "gold"], default="legacy",
+                    help="curve-naming profile: legacy SWAP aliases or Gold GOV proxies")
     args = ap.parse_args()
 
     if args.days < 251:
