@@ -60,8 +60,13 @@ Money stays exact at the SQL boundary: `NUMERIC` columns are selected as
 spreads, and dividend yields stay `DOUBLE PRECISION`, matching the
 engine's float64 core.
 
-Curve ids (single table): `SWAP:<CCY>`, `GOV:<COUNTRY>:<CCY>`,
-`ISSUER:<issuer>:<CCY>`, `RATING:<rating>:<CCY>`. Q14 tenors:
+Curve ids (single table): `GOV:<COUNTRY>:<CCY>` (including Gold EA proxies
+`GOV:EA:EUR`, `GOV:EA_AAA:EUR`), `ISSUER:<issuer>:<CCY>`,
+`RATING:<rating>:<CCY>`, and legacy `SWAP:<CCY>`. Curve resolution policy CP1:
+gov bonds fall back to `GOV:EA:EUR`/`GOV:US:USD`; derivatives try
+`SWAP:<ccy>` → bare `<ccy>` → `GOV:EA_AAA:EUR`/`GOV:EA:EUR` (EUR) or
+`GOV:US:USD` (USD). Never alias `G_N_A` as `SWAP:EUR`/`GOV:DE:EUR`, and never
+write par yields as zero rates. Q14 tenors:
 `1M 3M 6M 1Y 2Y 3Y 5Y 7Y 10Y 15Y 20Y 30Y`.
 
 ### Write ownership
