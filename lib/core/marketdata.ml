@@ -46,6 +46,102 @@ type curve_row = {
   zero_rate : float;
 }
 
+(** Raised by {!check_curve_grid} when a dated curve group violates the Q14
+    contract. Callers map it to their own error type ([Invalid_argument] in
+    [Risk_db.Db], [Market.Market_data_error] in the engine). *)
+exception Curve_grid_error of string
+
+(** Every [date × curve_id] group in the history must carry the full Q14 tenor
+    grid, in Q14 order, with matching [tenor_years] (absolute tolerance 1e-9),
+    finite tenor years and finite zero rates. Row order is the input-list order
+    within each group (groups may be interleaved across dates/curves). Raises
+    {!Curve_grid_error} naming the first offending curve id and date. *)
+let check_curve_grid (curves : curve_row list) =
+  if curves = [] then raise (Curve_grid_error "curve grid is empty");
+  let expected_labels = List.map fst tenors in
+  let expected = tenors in
+  let groups = Hashtbl.create 16 in
+  List.iter
+    (fun (r : curve_row) ->
+      let k = (Calendar.to_string r.date, r.curve_id) in
+      let rows =
+        match Hashtbl.find_opt groups k with Some l -> l | None -> []
+      in
+      Hashtbl.replace groups k (r :: rows))
+    curves;
+  let keys =
+    Hashtbl.fold (fun k _ acc -> k :: acc) groups []
+    |> List.sort (fun (d1, c1) (d2, c2) ->
+           let c = String.compare c1 c2 in
+           if c <> 0 then c else String.compare d1 d2)
+  in
+  List.iter
+    (fun ((ds, cid) as k) ->
+      let rows = List.rev (Hashtbl.find groups k) in
+      (* Non-finite values can poison pricing/factor history; NaN/inf are
+         never a valid rate or position on the tenor grid. Negative zero
+         rates are legitimate and intentionally accepted. *)
+      List.iter
+        (fun (r : curve_row) ->
+          if not (Float.is_finite r.tenor_years) then
+            raise
+              (Curve_grid_error
+                 (Printf.sprintf
+                    "curve grid for %s on %s: non-finite tenor_years for \
+                     tenor %s"
+                    cid ds r.tenor));
+          if not (Float.is_finite r.zero_rate) then
+            raise
+              (Curve_grid_error
+                 (Printf.sprintf
+                    "curve grid for %s on %s: non-finite zero_rate for tenor \
+                     %s"
+                    cid ds r.tenor)))
+        rows;
+      let seen = Hashtbl.create 16 in
+      List.iter
+        (fun (r : curve_row) ->
+          if Hashtbl.mem seen r.tenor then
+            raise
+              (Curve_grid_error
+                 (Printf.sprintf
+                    "curve grid for %s on %s: duplicate tenor %s" cid ds
+                    r.tenor));
+          Hashtbl.replace seen r.tenor ())
+        rows;
+      let names = List.map (fun (r : curve_row) -> r.tenor) rows in
+      if names <> expected_labels then (
+        let sorted_names = List.sort String.compare names in
+        let sorted_expected = List.sort String.compare expected_labels in
+        let msg =
+          if sorted_names = sorted_expected then
+            Printf.sprintf
+              "curve grid for %s on %s has tenors [%s] out of order, expected \
+               Q14 order [%s]"
+              cid ds
+              (String.concat "," names)
+              (String.concat "," expected_labels)
+          else
+            Printf.sprintf
+              "curve grid for %s on %s has tenor labels [%s], expected Q14 \
+               [%s]"
+              cid ds
+              (String.concat "," names)
+              (String.concat "," expected_labels)
+        in
+        raise (Curve_grid_error msg));
+      List.iter2
+        (fun (r : curve_row) (label, ty) ->
+          if abs_float (r.tenor_years -. ty) > 1e-9 then
+            raise
+              (Curve_grid_error
+                 (Printf.sprintf
+                    "curve grid for %s on %s: tenor %s has tenor_years %.17g, \
+                     expected %.17g (Q14)"
+                    cid ds label r.tenor_years ty)))
+        rows expected)
+    keys
+
 type vol_row = { instrument_id : string; atm_vol_30d : float }
 type spread_row = { instrument_id : string; spread : float }
 type dividend_row = { instrument_id : string; dividend_yield : float }
