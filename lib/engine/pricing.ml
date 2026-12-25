@@ -383,6 +383,33 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
     ignore (state_find "underlying vol" state.vols u);
     ignore (state_find "underlying dividend yield" state.dividends u);
     let expiry = Calendar.of_string (term_string t "expiry") in
+    (* Backtests rebuild books at past dates, so an option expiring inside the
+       backtest window fails loudly here instead of being priced at intrinsic;
+       a roll/drop policy is out of scope. *)
+    if Calendar.compare expiry state.as_of <= 0 then
+      raise (Spec_error ("expired on " ^ Calendar.to_string expiry));
+    let call_put = term_string t "call_put" in
+    let call =
+      match String.uppercase_ascii (String.trim call_put) with
+      | "CALL" | "C" -> true
+      | "PUT" | "P" -> false
+      | _ ->
+          raise
+            (Spec_error
+               (Printf.sprintf "bad term call_put: %s (expected CALL or PUT)"
+                  call_put))
+    in
+    let style_raw = term_string t "style" in
+    let style_norm = String.uppercase_ascii (String.trim style_raw) in
+    let style =
+      match style_norm with
+      | "EUROPEAN" | "AMERICAN" -> style_norm
+      | _ ->
+          raise
+            (Spec_error
+               (Printf.sprintf
+                  "bad term style: %s (expected EUROPEAN or AMERICAN)" style_raw))
+    in
     let discount_curve =
       resolve_curve state ~role_label:"risk-free"
         ~role:Curve_policy.Risk_free_proxy ~ccy:inst.currency ~country:""
@@ -395,8 +422,8 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
         strike = term_float t "strike";
         days_to_expiry = Calendar.business_days_between state.as_of expiry;
         sigma = state_find "underlying vol" state.vols u;
-        call = term_string t "call_put" = "CALL";
-        style = term_string t "style";
+        call;
+        style;
         contracts = qty *. term_float t "multiplier";
         currency = inst.currency;
         dividend_yield =
@@ -646,10 +673,15 @@ let make_pricer book state factors =
     (fun (f : fx_forward_spec) -> pos_ccy.(f.pos) <- Marketdata.base_currency)
     book.fx_forwards;
   (* Include the base currency explicitly: values_into always looks it up
-     (conversion divisor), even when no position is denominated in it. *)
+     (conversion divisor), even when no position is denominated in it. Also
+     include FX-forward legs, which are valued in base currency but need their
+     buy/sell spot levels. *)
   let fx_ccys =
     List.sort_uniq String.compare
-      (book.base_currency :: Array.to_list pos_ccy)
+      ((book.base_currency :: Array.to_list pos_ccy)
+      @ List.concat_map
+          (fun (f : fx_forward_spec) -> [ f.buy_ccy; f.sell_ccy ])
+          book.fx_forwards)
   in
   let pricer =
     {
