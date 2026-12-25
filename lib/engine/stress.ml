@@ -14,11 +14,20 @@
     of the factor panel (linear aggregation, consistent with the beta model),
     then translated identically.
 
-    Translation (D4/D8 conventions, no double-counting): instrument targets
-    become [EQ:] log shocks, FX targets [FX:] shocks, SWAP/GOV curve-tenor
-    targets [IR:] zero-rate shifts, credit-curve targets the pricing
-    [spread_shift] (never IR vectors), portfolio targets only the linear beta
-    P&L cross-check. Vol: [VOL_EQ_VIX] points in [dx] map to a uniform
+    Translation (D4/D8 conventions, two legs for corporate credit, no
+    double-counting): instrument targets become [EQ:] log shocks, FX targets
+    [FX:] shocks, SWAP/GOV curve-tenor targets [IR:] zero-rate shifts,
+    credit-curve targets the pricing [spread_shift], portfolio targets only the
+    linear beta P&L cross-check. For a corporate credit curve C whose benchmark
+    is B ([credit_rates] links), the macro target set carries the benchmark's
+    tenor fits: [IR:C:<tenor>] receives Δz_benchmark while the [Credit_curve]
+    residual Δ(z_credit − z_benchmark) stays in [spread_shift] — the rates leg
+    is Δz_benchmark, the spread leg the residual, so the repriced curve moves by
+    Δz_credit with no double counting. A benchmark tenor fit is only also
+    emitted as [IR:B:<tenor>] when B is in the book's curves ([book_curves]);
+    otherwise it exists only to feed corporates and would be an unknown engine
+    factor. Stray curve-tenor targets on credit curves stay summed into
+    [spread_shift]. Vol: [VOL_EQ_VIX] points in [dx] map to a uniform
     per-underlying sigma shift (points/100) at the call site. *)
 
 exception Stress_error of string
@@ -141,7 +150,8 @@ let curve_of_tenor_target target_id =
   | Some i -> String.sub target_id 0 i
   | None -> target_id
 
-let translate (model : Stress_model.model) dx =
+let translate ?(credit_rates = []) ?(book_curves = [])
+    (model : Stress_model.model) dx =
   let ids = model.orth.ids in
   if Array.length dx <> Array.length ids then err "stress: dx width mismatch";
   let vol_points =
@@ -154,6 +164,22 @@ let translate (model : Stress_model.model) dx =
   let add_spread curve v =
     let cur = Hashtbl.find_opt spread_map curve |> Option.value ~default:0. in
     Hashtbl.replace spread_map curve (cur +. v)
+  in
+  let credit_links =
+    let seen = Hashtbl.create 16 in
+    List.filter
+      (fun ((c : string), (b : string)) ->
+        let key = c ^ "\000" ^ b in
+        if Hashtbl.mem seen key then false
+        else (
+          Hashtbl.replace seen key ();
+          true))
+      credit_rates
+  in
+  let credits_for bench =
+    List.filter_map
+      (fun (c, b) -> if String.equal b bench then Some c else None)
+      credit_links
   in
   List.iter
     (fun (fit : Stress_model.fit) ->
@@ -170,7 +196,22 @@ let translate (model : Stress_model.model) dx =
                 Stray tenor targets on one credit curve are summed into the
                 same key; callers should pre-aggregate into one curve target. *)
             add_spread curve_id v
-          else engine := ("IR:" ^ fit.target_id, v) :: !engine
+          else
+            let credits = credits_for curve_id in
+            if credits = [] then engine := ("IR:" ^ fit.target_id, v) :: !engine
+            else
+              let tenor =
+                match String.rindex_opt fit.target_id ':' with
+                | Some i ->
+                    String.sub fit.target_id (i + 1)
+                      (String.length fit.target_id - i - 1)
+                | None -> err "stress: malformed tenor target %s" fit.target_id
+              in
+              List.iter
+                (fun c -> engine := ("IR:" ^ c ^ ":" ^ tenor, v) :: !engine)
+                credits;
+              if List.mem curve_id book_curves then
+                engine := ("IR:" ^ fit.target_id, v) :: !engine
       | Stress_model.Credit_curve -> add_spread fit.target_id v
       | Stress_model.Portfolio -> ())
     model.fits;
@@ -197,7 +238,8 @@ let to_engine_vector (tr : translated) factor_names =
     tr.engine_shocks;
   vec
 
-let generated_to_translated model gen = translate model gen.dx
+let generated_to_translated ?credit_rates ?book_curves model gen =
+  translate ?credit_rates ?book_curves model gen.dx
 
 (* --- JSON (scenario definitions carry in config/API payloads, P6) --- *)
 

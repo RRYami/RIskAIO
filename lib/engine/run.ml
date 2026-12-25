@@ -934,7 +934,7 @@ let stress_model_diag (macro : macro_stress) =
         ] );
   ]
 
-let macro_stress_rows pricer (book : Pricing.book) v0 nav
+let macro_stress_rows ?bundle pricer (book : Pricing.book) v0 nav
     (factors : Market.factor_set) (macro : macro_stress)
     (scenarios : Stress.scenario list) =
   let base = book.base_currency in
@@ -943,6 +943,39 @@ let macro_stress_rows pricer (book : Pricing.book) v0 nav
     List.map (fun (o : Pricing.option_spec) -> o.underlying) book.options
     |> List.sort_uniq String.compare
   in
+  (* build_targets defaults to Curve_policy.default_config; macro_stress has
+     no policy config either, so resolve the credit benchmarks the same way. *)
+  let credit_rates =
+    let curve_table =
+      let ids =
+        match bundle with
+        | Some (b : Marketdata.bundle) ->
+            List.map (fun (r : Marketdata.curve_row) -> r.curve_id) b.curves
+        | None -> List.map fst pricer.Pricing.state.Market.curves
+      in
+      Curve_policy.curve_table_of_ids ids
+    in
+    Pricing.curve_ids book
+    |> List.filter Stress.is_credit_curve
+    |> List.sort_uniq String.compare
+    |> List.map (fun cid ->
+           match
+             Curve_policy.resolve_credit_benchmark
+               ~config:Curve_policy.default_config curve_table cid
+           with
+           | Ok bid -> (cid, bid)
+           | Error (`Bad_curve c) ->
+               raise
+                 (Stress.Stress_error
+                    (Printf.sprintf "stress: cannot parse ccy from curve %s" c))
+           | Error (`Missing_benchmark (ccy, candidates)) ->
+               raise
+                 (Stress.Stress_error
+                    ("stress: "
+                    ^ Curve_policy.format_missing ~role_label:"credit benchmark"
+                        ~ccy ~candidates)))
+  in
+  let book_curves = Pricing.curve_ids book in
   let rows = ref [] in
   let emit key measure value ccy meta =
     rows :=
@@ -960,7 +993,7 @@ let macro_stress_rows pricer (book : Pricing.book) v0 nav
   List.iter
     (fun (sc : Stress.scenario) ->
       let gen = Stress.generate macro.model.orth macro.factor_panel sc in
-      let tr = Stress.translate macro.model gen.dx in
+      let tr = Stress.translate ~credit_rates ~book_curves macro.model gen.dx in
       let vec = Stress.to_engine_vector tr factors.names in
       let vol_shift =
         List.map (fun u -> (u, tr.vol_points /. 100.)) underlyings
@@ -1264,7 +1297,8 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
   | None -> ()
   | Some macro ->
       batches :=
-        macro_stress_rows pricer book v0 nav factors macro config.stress_macro
+        macro_stress_rows pricer book v0 nav factors macro ~bundle:inputs.bundle
+          config.stress_macro
         :: !batches);
   let vdiag =
     ("vol_model", `String (Config.vol_model_to_string config.vol_model))

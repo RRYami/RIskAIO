@@ -79,9 +79,19 @@ runbook for hierarchy changes, flags, and known limitations.
   `beta_pnl` rows appear only when a caller appends a Portfolio target.
 - **Uniform vol shift:** `VOL_EQ_VIX` points apply equally to every option
   underlying (points/100). Per-underlying vol betas are future work.
-- **Credit via curve-level `spread_shift` only** (D8): no per-bond residual
-  shocks, no CDS/single-name event channel, no commodity curve instruments
-  (commodity futures stress through their priced underlying).
+- **Credit uses two legs, curve-level only** (D8): corporate bonds discount
+  on their own `ISSUER:`/`RATING:` curve, so macro stress splits the move into
+  (1) a rates leg — the benchmark curve's tenor changes (resolved via
+  `Curve_policy.Corp_credit_benchmark`: configured ICE BofA `BAMLC...` curve
+  when present, else the risk-free proxy) mapped onto `IR:<credit_curve>:<tenor>`
+  — and (2) a residual spread leg — `Δ(z_credit − z_benchmark)` sent to
+  `spread_shift` on the credit curve. Together they move the curve by
+  `Δz_credit` with no double counting. Benchmark tenor targets not in the
+  book's curves feed only the credit curve's IR factors and are not emitted
+  as `IR:<benchmark>:*`; a benchmark that is a book curve keeps its own IR
+  shocks. There are no per-bond residual shocks, no CDS/single-name event
+  channel, and no commodity curve instruments (commodity futures stress
+  through their priced underlying).
 - **PG persistence is best-effort and untested against a live server** in
   this environment; tables are created by `db/stress.sql` (canonical) or the
   embedded subset in `lib/api/pg.ml`. The JSONB payload remains the source

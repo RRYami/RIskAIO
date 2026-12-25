@@ -78,3 +78,22 @@ let resolve table candidates =
 let format_missing ~role_label ~ccy ~candidates =
   Printf.sprintf "no %s curve for %s (tried %s)" role_label ccy
     (String.concat ", " candidates)
+
+let curve_table_of_ids ids =
+  List.map (fun id -> (id, ())) ids
+  |> List.sort_uniq (fun (a, _) (b, _) -> String.compare a b)
+
+(** Resolve the D4 credit benchmark for credit curve id [cid] from the curve
+    membership set [curve_table], returning the error payload for the caller's
+    exception. *)
+let resolve_credit_benchmark ?(config = default_config) curve_table cid =
+  match String.rindex_opt cid ':' with
+  | None -> Error (`Bad_curve cid)
+  | Some i -> (
+      let ccy = String.sub cid (i + 1) (String.length cid - i - 1) in
+      let candidates =
+        candidates ~config Corp_credit_benchmark ~ccy ~country:"" ~rating:""
+      in
+      match resolve curve_table candidates with
+      | Some id -> Ok id
+      | None -> Error (`Missing_benchmark (ccy, candidates)))
