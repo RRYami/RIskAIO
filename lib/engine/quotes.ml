@@ -86,14 +86,31 @@ let is_otm q ~t =
 (** Brent root finder shared by the European and American inverters.
     Same contract as bisection (bracketed monotone root) but superlinear:
     inverse-quadratic interpolation / secant steps with a bisection fallback,
-    so ~10-15 model evals instead of 200. f(lo) <= 0 <= f(hi) is required;
-    exact-zero endpoints return immediately. *)
+    so ~10-15 model evals instead of 200. Accepts either bracket orientation:
+    increasing (f(lo) <= 0 <= f(hi)) or decreasing (f(lo) >= 0 >= f(hi)); a
+    decreasing bracket is solved on [g = -f] internally, so the iteration
+    always sees g(lo) <= 0 <= g(hi). [lo] and [hi] must be finite with
+    [lo < hi] (checked before anything else), and both endpoint values must
+    be finite; exact-zero endpoints return [lo] / [hi] immediately.
+    Invalid brackets raise [Invalid_argument]. *)
 let brent f lo hi ~tol ~maxiter =
+  if not (Float.is_finite lo) then invalid_arg "brent: non-finite lo";
+  if not (Float.is_finite hi) then invalid_arg "brent: non-finite hi";
+  if not (lo < hi) then invalid_arg "brent: lo must be < hi";
   let fa = ref (f lo) and fb = ref (f hi) in
+  if not (Float.is_finite !fa) then invalid_arg "brent: non-finite f(lo)";
+  if not (Float.is_finite !fb) then invalid_arg "brent: non-finite f(hi)";
   if !fa = 0. then lo
   else if !fb = 0. then hi
   else (
     if !fa *. !fb > 0. then invalid_arg "brent: root not bracketed";
+    let f =
+      if !fa > 0. then (
+        fa := -. !fa;
+        fb := -. !fb;
+        fun x -> -.f x)
+      else f
+    in
     let a = ref lo and b = ref hi in
     if abs_float !fa < abs_float !fb then (
       let t = !a in
