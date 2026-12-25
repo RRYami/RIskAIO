@@ -36,6 +36,28 @@ panel-v1/<vintage>/
   cf. `python/export_fixtures.py` verify); the OCaml loader validates
   `contract_version = 1` and the structural rules above.
 
+## Curve principal-component sign conventions
+
+`Curve_pc` factors are the leading principal components of daily yield diffs.
+Their signs are pinned so they do not depend on the order of `series_ids`:
+
+- **Level** (`pc_index = 0`): the largest-magnitude loading is positive.
+- **Slope** (`pc_index = 1`): steepening is positive — the loading at the
+  longest tenor minus the loading at the shortest tenor is greater than zero.
+- **Curvature** (`pc_index = 2`): the belly is positive — positive curvature
+  raises the belly relative to the wings; the belly is the middle tenor in
+  maturity order, index `(k-1)/2`.
+- **Higher components** (`pc_index >= 3`): the largest-magnitude loading is
+  positive.
+
+Tenors are the tokens after the last `:` of each series id (for example
+`YLD:USD:3M` → `3M`), parsed as `<number><D|W|M|Y>` into years (`D`: /365,
+`W`: ×7/365, `M`: /12, `Y`: as is), and ordered by maturity regardless of the
+order of `series_ids`. If any tenor token is unparseable, two tenors have the
+same maturity, or the deciding slope/curvature loading is approximately zero
+(`|x| < 1e-12`), the sign falls back to the signed largest-magnitude loading
+rule (largest loading in absolute value is positive).
+
 ## MVP series requested from the database service
 
 Index levels (US, Europe, Japan + world constituents) · FX spot (USD, GBP, JPY vs EUR) ·
