@@ -506,7 +506,7 @@ let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
                         Market.eq pricer.Pricing.factors o.Pricing.underlying
                       in
                       let s = s0 *. exp (shocks.(r).(eq_j) *. scale) in
-                      let cid = Pricing.swap_curve_id o.Pricing.currency in
+                      let cid = o.Pricing.discount_curve in
                       let grid =
                         Pricing.find_curve_grid pricer.Pricing.state cid
                       in
@@ -1313,6 +1313,12 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
           match factors.return_dates with
           | [||] -> `Null
           | a -> `String (Calendar.to_string a.(Array.length a - 1)) );
+        ("curve_policy_version", `String Curve_policy.policy_version);
+        ( "curve_resolution",
+          `Assoc
+            (List.map
+               (fun (k, v) -> (k, `String v))
+               (Pricing.curve_resolutions book)) );
       ]
   in
   {

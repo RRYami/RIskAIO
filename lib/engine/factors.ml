@@ -8,7 +8,23 @@
     and vol levels), columns ordered by a frozen hierarchy version (plan D1):
     specs whose id is absent from the hierarchy are rejected, and hierarchy
     entries with no spec are skipped (deferred factors), so the matrix width
-    follows the data actually supplied. *)
+    follows the data actually supplied.
+
+    [Curve_pc] sign conventions (chosen by the sign of the eigenvector's
+    loadings, independent of [series_ids] order):
+    - level ([pc_index = 0]): largest-magnitude loading positive;
+    - slope ([pc_index = 1]): steepening positive, i.e. loading at the longest
+      tenor minus loading at the shortest tenor > 0;
+    - curvature ([pc_index = 2]): belly positive, i.e. the middle tenor in
+      maturity order has a positive loading (positive curvature raises the belly
+      relative to the wings);
+    - higher components ([pc_index >= 3]): largest-magnitude loading positive.
+
+    Tenors are the tokens after the last [':'] of each series id, parsed as
+    [<number><D|W|M|Y>] into years and ordered by maturity regardless of the
+    supplied [series_ids] order. If any tenor is unparseable, two tenors share a
+    maturity, or the deciding slope/curvature loading is ~0, the sign falls back
+    to the signed largest-magnitude rule. *)
 
 exception Factor_error of string
 
@@ -106,6 +122,88 @@ let apply_lag_z dates vec spec =
   let dates' = Array.sub dates spec.lag (Array.length v') in
   (dates', v')
 
+(** Parse the tenor token after the last [':'] of a series id (e.g.
+    ["YLD:USD:3M"] -> ["3M"]) into years. Returns [None] if the id has no colon,
+    the token is not [<number><D|W|M|Y>], or the number is not a positive finite
+    value. *)
+let parse_tenor_years sid =
+  match String.rindex_opt sid ':' with
+  | None -> None
+  | Some idx -> (
+      let tok = String.sub sid (idx + 1) (String.length sid - idx - 1) in
+      if String.length tok < 2 then None
+      else
+        let n = String.length tok in
+        let num = String.sub tok 0 (n - 1) in
+        let mult =
+          match tok.[n - 1] with
+          | 'D' -> Some (1. /. 365.)
+          | 'W' -> Some (7. /. 365.)
+          | 'M' -> Some (1. /. 12.)
+          | 'Y' -> Some 1.
+          | _ -> None
+        in
+        match mult with
+        | None -> None
+        | Some mult -> (
+            try
+              let x = float_of_string num in
+              if Float.is_finite x && x > 0. then Some (x *. mult) else None
+            with Failure _ -> None))
+
+(** Indices of [series_ids] ordered by parsed tenor maturity, or [None] when any
+    tenor is unparseable or two tenors have the same maturity. *)
+let tenor_order_of series_ids =
+  let arr = Array.of_list series_ids in
+  let n = Array.length arr in
+  let maturities = Array.make n 0. in
+  let ok = ref true in
+  Array.iteri
+    (fun j sid ->
+      match parse_tenor_years sid with
+      | Some m -> maturities.(j) <- m
+      | None -> ok := false)
+    arr;
+  if not !ok then None
+  else
+    let order =
+      Array.init n Fun.id |> Array.to_list
+      |> List.sort (fun a b -> Float.compare maturities.(a) maturities.(b))
+    in
+    let rec has_duplicate = function
+      | a :: (b :: _ as rest) ->
+          if Float.equal maturities.(a) maturities.(b) then true
+          else has_duplicate rest
+      | _ -> false
+    in
+    if has_duplicate order then None else Some (Array.of_list order)
+
+(** Signed largest-magnitude loading rule (same as [Run.pca_curves]). *)
+let signed_largest_sign loading =
+  let amax = ref 0. in
+  Array.iter (fun v -> if abs_float v > abs_float !amax then amax := v) loading;
+  if !amax >= 0. then 1. else -1.
+
+(** Choose the eigenvector sign for [pc_index] given a loading vector indexed
+    like [series_ids]. [tenor_order] is [Some] only when tenors are parseable
+    and distinct. *)
+let pc_sign ~pc_index ~tenor_order loading =
+  let fallback () = signed_largest_sign loading in
+  match (pc_index, tenor_order) with
+  | 1, Some order ->
+      let short = loading.(order.(0)) in
+      let long = loading.(order.(Array.length order - 1)) in
+      let diff = long -. short in
+      if abs_float diff < 1e-12 then fallback ()
+      else if diff > 0. then 1.
+      else -1.
+  | 2, Some order ->
+      let belly = loading.(order.((Array.length order - 1) / 2)) in
+      if abs_float belly < 1e-12 then fallback ()
+      else if belly > 0. then 1.
+      else -1.
+  | _ -> fallback ()
+
 (** Build one factor: [(dates, values)] over its own constituents' calendar.
     Return/diff transforms drop the first aligned date (row i of the result is
     dated by the end of the move, [dates.(i+1)]). *)
@@ -158,19 +256,16 @@ let build_one (panel : Stress_panel.panel) (spec : factor_spec) =
         |> List.sort (fun a b -> Float.compare vals.(b) vals.(a))
       in
       let t = List.nth order pc_index in
-      (* Sign-normalise: largest absolute loading positive (run.ml recipe). *)
-      let amax = ref 0. in
-      for i = 0 to k - 1 do
-        let v = abs_float vecs.(i).(t) in
-        if v > !amax then amax := v
-      done;
-      let sgn = if !amax >= 0. then 1. else -1. in
+      let loadings = Array.init k (fun j -> vecs.(j).(t)) in
+      let tenor_order = tenor_order_of series_ids in
+      let sgn = pc_sign ~pc_index ~tenor_order loadings in
+      let oriented = Array.map (fun v -> sgn *. v) loadings in
       let col =
         Array.map
           (fun row ->
             let s = ref 0. in
             for j = 0 to k - 1 do
-              s := !s +. (row.(j) *. (sgn *. vecs.(j).(t)))
+              s := !s +. (row.(j) *. oriented.(j))
             done;
             !s)
           diffs
