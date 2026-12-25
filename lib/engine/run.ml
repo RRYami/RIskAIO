@@ -222,7 +222,7 @@ let vol_env_of_inputs inputs (config : Config.run_config) =
     pairs each history row with the latent diff of its own return date (exact
     dependence, plan §9A). Montecarlo+Gaussian draws jointly with the
     (curve-reduced) market factors over date-aligned rows (plan §9B). *)
-let vol_states_hist env ~as_of return_dates n =
+let vol_states_hist env ~as_of ?(scale = 1.0) return_dates n =
   let fallback = ref 0 in
   let states =
     List.map
@@ -235,7 +235,10 @@ let vol_states_hist env ~as_of return_dates n =
                 Pca_latent.diff_of_date lat
                   (Calendar.to_string return_dates.(i))
               with
-              | Some d -> Pca_latent.state_of_diff lat pc ~as_of d
+              | Some d ->
+                  let rec_ = Pca_latent.project pc d in
+                  Array.init (Array.length base) (fun a ->
+                      base.(a) +. (scale *. rec_.(a)))
               | None ->
                   incr fallback;
                   Array.copy base)
@@ -246,7 +249,8 @@ let vol_states_hist env ~as_of return_dates n =
   (states, !fallback)
 
 let one_day_shocks (factors : Market.factor_set) (config : Config.run_config)
-    ?(vol : vol_env option = None) ?(as_of : string option = None) () =
+    ?(vol : vol_env option = None) ?(as_of : string option = None)
+    ?(vol_scale = 1.0) () =
   let need_as_of () =
     match as_of with
     | Some s -> s
@@ -274,7 +278,7 @@ let one_day_shocks (factors : Market.factor_set) (config : Config.run_config)
                   (Engine_config_error "vol: Gaussian needs method=montecarlo")
             | Config.Bootstrap ->
                 let st, fb =
-                  vol_states_hist _env ~as_of:(need_as_of ())
+                  vol_states_hist _env ~as_of:(need_as_of ()) ~scale:vol_scale
                     factors.return_dates
                     (Array.length factors.history)
                 in
@@ -414,7 +418,7 @@ let one_day_shocks (factors : Market.factor_set) (config : Config.run_config)
                                     +. pc.Pca_latent.loadings.(a).(j)
                                        *. draws.(r).(off + j)
                                 done;
-                                base.(a) +. !s))
+                                base.(a) +. (vol_scale *. !s)))
                       in
                       (u, arr))
                     per_u
@@ -460,12 +464,13 @@ let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
     (states : (string * float array array) list) (env : vol_env) shocks ~h
     ~scale =
   match pricer.Pricing.book.Pricing.options with
-  | [] -> (None, 0, 0)
+  | [] -> (None, 0, 0, 0)
   | opts ->
       let n = Array.length shocks in
       let n_opt = List.length opts in
       let clamped = ref 0 in
       let short_extrap = ref 0 in
+      let decode_fallback = ref 0 in
       let mat =
         Array.init n (fun r ->
             Array.init n_opt (fun oi ->
@@ -531,9 +536,11 @@ let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
                       in
                       let k = Float.log (o.Pricing.strike /. fwd) in
                       try Ssvi.iv surf ~k ~t:t_use
-                      with Ssvi.Ssvi_error _ -> o.Pricing.sigma)))
+                      with Ssvi.Ssvi_error _ ->
+                        incr decode_fallback;
+                        o.Pricing.sigma)))
       in
-      (Some mat, !clamped, !short_extrap)
+      (Some mat, !clamped, !short_extrap, !decode_fallback)
 
 (** Domain count for chunk parallelism. [RISK_AI_DOMAINS] overrides (0/1 =
     sequential); default is the machine's recommendation. *)
@@ -1143,6 +1150,7 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
   in
   let n_clamped = ref 0 in
   let n_short_extrap = ref 0 in
+  let n_decode_fallback = ref 0 in
   (* batches accumulated with cons + one concat at the end:
      (@) per batch is quadratic in the row count. *)
   let batches =
@@ -1165,17 +1173,29 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
   List.iter
     (fun h ->
       let scale = sqrt (float_of_int h) in
+      (* RIS-16 (D5-A): scale the 1-day vol latent *increment* by √h, matching
+         the market-factor horizon scaling; h = 1 reuses the base states. *)
+      let vol_states =
+        if states = [] || h = 1 then states
+        else
+          let _, _, _, st =
+            one_day_shocks factors config ~vol:venv ~as_of:(Some as_of_s)
+              ~vol_scale:scale ()
+          in
+          st
+      in
       let vsigma =
         match venv with
         | None -> None
         | Some env ->
-            if states = [] then None
+            if vol_states = [] then None
             else
-              let m, nc, ns =
-                vol_sigmas pricer factors states env one_day ~h ~scale
+              let m, nc, ns, nf =
+                vol_sigmas pricer factors vol_states env one_day ~h ~scale
               in
               n_clamped := !n_clamped + nc;
               n_short_extrap := !n_short_extrap + ns;
+              n_decode_fallback := !n_decode_fallback + nf;
               m
       in
       let total =
@@ -1271,6 +1291,7 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
     :: ("vol_pcs", `Int config.vol_pcs)
     :: ("vol_clamped_options", `Int !n_clamped)
     :: ("vol_short_extrap_options", `Int !n_short_extrap)
+    :: ("vol_decode_fallback_evals", `Int !n_decode_fallback)
     ::
     (match venv with
     | None -> []
