@@ -802,18 +802,23 @@ let stress_rows pricer (book : Pricing.book) v0 nav
     (fun (sc : Config.stress_scenario) ->
       let vec, vol_shift = hypothetical sc factors instruments book in
       let vals =
-        Pricing.values pricer [| vec |] ~horizon_days:0 ~vol_shift ()
+        Pricing.values pricer [| vec |] ~horizon_days:sc.horizon_days
+          ~vol_shift ()
       in
       let pnl = Array.fold_left ( +. ) 0. vals.(0) -. v0_sum in
       emit sc.id pnl
-        [ ("kind", `String "hypothetical"); ("label", `String sc.label) ])
+        [
+          ("kind", `String "hypothetical");
+          ("label", `String sc.label);
+          ("horizon_days", `Int sc.horizon_days);
+        ])
     config.stress;
   let dates = factors.return_dates in
   List.iter
     (fun (w : Config.historical_window) ->
       let mask =
         Array.init (Array.length dates) (fun i ->
-            Calendar.compare w.start dates.(i) < 0
+            Calendar.compare w.start dates.(i) <= 0
             && Calendar.compare dates.(i) w.end_ <= 0)
       in
       if not (Array.exists Fun.id mask) then
@@ -826,13 +831,16 @@ let stress_rows pricer (book : Pricing.book) v0 nav
           if take then
             Array.iteri (fun j v -> vec.(j) <- vec.(j) +. v) factors.history.(i))
         mask;
-      let vals = Pricing.values pricer [| vec |] ~horizon_days:0 () in
+      let vals =
+        Pricing.values pricer [| vec |] ~horizon_days:w.horizon_days ()
+      in
       let pnl = Array.fold_left ( +. ) 0. vals.(0) -. v0_sum in
       emit w.id pnl
         [
           ("kind", `String "historical");
           ("start", `String (Calendar.to_string w.start));
           ("end", `String (Calendar.to_string w.end_));
+          ("horizon_days", `Int w.horizon_days);
         ])
     config.historical_windows;
   let d = config.worst_window_days in
@@ -849,19 +857,29 @@ let stress_rows pricer (book : Pricing.book) v0 nav
         (n - d + 1)
         (fun i -> Array.init k (fun j -> csum.(i + d).(j) -. csum.(i).(j)))
     in
-    let pnl_w = total_pnl pricer v0 windows 0 config.chunk_size None 1.0 () in
+    let pnl_w =
+      total_pnl pricer v0 windows config.worst_window_horizon_days
+        config.chunk_size None 1.0 ()
+    in
     let worst = ref 0 in
     for i = 1 to Array.length pnl_w - 1 do
       if pnl_w.(i) < pnl_w.(!worst) then worst := i
     done;
+    let worst = !worst in
+    let start_date, start_basis =
+      if worst > 0 then (dates.(worst - 1), "previous_observation")
+      else (dates.(0), "first_return_end_date")
+    in
     emit
       ("WORST_" ^ string_of_int d ^ "D")
-      pnl_w.(!worst)
+      pnl_w.(worst)
       [
         ("kind", `String "historical_worst");
         ("days", `Int d);
-        ("start", `String (Calendar.to_string dates.(!worst)));
-        ("end", `String (Calendar.to_string dates.(!worst + d - 1)));
+        ("horizon_days", `Int config.worst_window_horizon_days);
+        ("start", `String (Calendar.to_string start_date));
+        ("end", `String (Calendar.to_string dates.(worst + d - 1)));
+        ("start_basis", `String start_basis);
       ]);
   List.rev !rows
 
@@ -959,15 +977,18 @@ let macro_stress_rows pricer (book : Pricing.book) v0 nav
   in
   List.iter
     (fun (sc : Stress.scenario) ->
-      let gen = Stress.generate macro.model.orth macro.factor_panel sc in
+      let gen =
+        Stress.generate ~specs:macro.specs macro.model.orth macro.factor_panel
+          sc
+      in
       let tr = Stress.translate macro.model gen.dx in
       let vec = Stress.to_engine_vector tr factors.names in
       let vol_shift =
         List.map (fun u -> (u, tr.vol_points /. 100.)) underlyings
       in
       let vals =
-        Pricing.values pricer [| vec |] ~horizon_days:0 ~vol_shift
-          ~spread_shift:tr.spread_shift ()
+        Pricing.values pricer [| vec |] ~horizon_days:sc.horizon_days
+          ~vol_shift ~spread_shift:tr.spread_shift ()
       in
       let pnl = Array.fold_left ( +. ) 0. vals.(0) -. v0_sum in
       let meta =
