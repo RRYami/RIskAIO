@@ -10,6 +10,11 @@ open Risk_engine
 
 let failf fmt = Printf.ksprintf (fun s -> raise (Failure s)) fmt
 
+let contains hay needle =
+  let lh = String.length hay and ln = String.length needle in
+  let rec go i = i + ln <= lh && (String.sub hay i ln = needle || go (i + 1)) in
+  ln = 0 || go 0
+
 let check_positive_money label (m : Money.t) =
   if not (Float.is_finite (Money.float_of m)) then
     failf "%s: non-finite money value %s" label (Money.to_string m);
@@ -50,6 +55,208 @@ let gov_terms ~maturity ~issue_date ~coupon_rate ~coupon_frequency ~country
     ("issuer_rating", `String issuer_rating);
     ("bond_rating", `String bond_rating);
   ]
+
+let derivative_checks (bundle : Marketdata.bundle) as_of =
+  let has_vol iid =
+    List.exists
+      (fun (v : Marketdata.vol_row) -> v.instrument_id = iid)
+      bundle.Marketdata.vols
+  in
+  let has_div iid =
+    List.exists
+      (fun (d : Marketdata.dividend_row) -> d.instrument_id = iid)
+      bundle.Marketdata.dividends
+  in
+  let live_spy_vol = has_vol "SPY" in
+  let live_spy_div = has_div "SPY" in
+  let fallback_vol = 0.20 and fallback_div = 0.015 in
+  let deriv_bundle : Marketdata.bundle =
+    {
+      bundle with
+      vols =
+        (if live_spy_vol then bundle.Marketdata.vols
+         else
+           { Marketdata.instrument_id = "SPY"; atm_vol_30d = fallback_vol }
+           :: bundle.Marketdata.vols);
+      dividends =
+        (if live_spy_div then bundle.Marketdata.dividends
+         else
+           { Marketdata.instrument_id = "SPY"; dividend_yield = fallback_div }
+           :: bundle.Marketdata.dividends);
+    }
+  in
+  let dstate = Market.market_state deriv_bundle as_of in
+  let spy_spot =
+    match
+      List.find_opt
+        (fun (r : Marketdata.price_row) ->
+          r.instrument_id = "SPY" && Calendar.equal r.date as_of)
+        bundle.Marketdata.prices
+    with
+    | Some r -> Money.float_of r.close
+    | None ->
+        failf "SPY price missing on %s for derivative smoke"
+          (Calendar.to_string as_of)
+  in
+  let opt_terms ~call_put ~style ~expiry =
+    [
+      ("underlying_instrument_id", `String "SPY");
+      ("strike", `Float spy_spot);
+      ("expiry", `String expiry);
+      ("call_put", `String call_put);
+      ("style", `String style);
+      ("multiplier", `Float 100.0);
+    ]
+  in
+  let spy_instrument = instrument "SPY" Refdata.Etf "USD" [] in
+  let opt_inst =
+    instrument "RIS12_OPT_EUR" Refdata.Listed_option "EUR"
+      (opt_terms ~call_put:"CALL" ~style:"AMERICAN" ~expiry:"2027-06-18")
+  in
+  let fut_inst =
+    instrument "RIS12_FUT_EUR" Refdata.Future "EUR"
+      [
+        ("underlying_instrument_id", `String "SPY");
+        ("multiplier", `Float 10.0);
+        ("expiry", `String "2027-03-17");
+      ]
+  in
+  let fxf_inst =
+    instrument "RIS12_FXF_EURUSD" Refdata.Fx_forward "EUR"
+      [
+        ("buy_currency", `String "EUR");
+        ("sell_currency", `String "USD");
+        ("buy_notional", `String "1000000.00");
+        ("sell_notional", `String "1087654.321");
+        ("settlement_date", `String "2027-03-17");
+      ]
+  in
+  let deriv_instruments =
+    [
+      ("SPY", spy_instrument);
+      ("RIS12_OPT_EUR", opt_inst);
+      ("RIS12_FUT_EUR", fut_inst);
+      ("RIS12_FXF_EURUSD", fxf_inst);
+    ]
+  in
+  let deriv_holdings =
+    [
+      holding "RIS12_OPT_EUR" "1";
+      holding "RIS12_FUT_EUR" "1";
+      holding "RIS12_FXF_EURUSD" "1";
+    ]
+  in
+  let dbook =
+    Pricing.build_book deriv_holdings deriv_instruments dstate "EUR" None
+  in
+  let res_pairs = Pricing.curve_resolutions dbook in
+  let expect_pair label expected =
+    match List.assoc_opt label res_pairs with
+    | Some got when got = expected -> ()
+    | Some got ->
+        failf "derivative %s resolved to %s, expected %s" label got expected
+    | None -> failf "missing curve resolution for derivative %s" label
+  in
+  expect_pair "RIS12_OPT_EUR" "GOV:EA_AAA:EUR";
+  expect_pair "RIS12_FUT_EUR" "GOV:EA_AAA:EUR";
+  expect_pair "RIS12_FXF_EURUSD:buy" "GOV:EA_AAA:EUR";
+  expect_pair "RIS12_FXF_EURUSD:sell" "GOV:US:USD";
+  let check_curve label got expected =
+    if got <> expected then failf "%s is %s, expected %s" label got expected
+  in
+  (match dbook.Pricing.options with
+  | [ (o : Pricing.option_spec) ] ->
+      check_curve "derivative option discount_curve" o.Pricing.discount_curve
+        "GOV:EA_AAA:EUR"
+  | _ -> failf "expected one derivative option");
+  (match dbook.Pricing.futures with
+  | [ (f : Pricing.future_spec) ] ->
+      check_curve "derivative future discount_curve" f.Pricing.discount_curve
+        "GOV:EA_AAA:EUR"
+  | _ -> failf "expected one derivative future");
+  (match dbook.Pricing.fx_forwards with
+  | [ (f : Pricing.fx_forward_spec) ] ->
+      check_curve "derivative FX buy_curve" f.Pricing.buy_curve "GOV:EA_AAA:EUR";
+      check_curve "derivative FX sell_curve" f.Pricing.sell_curve "GOV:US:USD"
+  | _ -> failf "expected one derivative FX forward");
+  Printf.printf "curve_resolution: %s\n%!"
+    (String.concat ", " (List.map (fun (k, v) -> k ^ "=" ^ v) res_pairs));
+  let spy_vol_used = List.assoc "SPY" dstate.Market.vols in
+  let spy_div_used = List.assoc "SPY" dstate.Market.dividends in
+  Printf.printf "derivative inputs: SPY vol=%.4f (%s), dividend=%.4f (%s)\n%!"
+    spy_vol_used
+    (if live_spy_vol then "live v_vols" else "in-memory fallback")
+    spy_div_used
+    (if live_spy_div then "live v_dividends" else "in-memory fallback");
+  let dfactors =
+    Market.build_factors deriv_bundle ~equity_ids:(Pricing.equity_ids dbook)
+      ~fx_ccys:(Pricing.currencies dbook) ~curve_ccys:(Pricing.curve_ids dbook)
+      ~history_days:None
+  in
+  let dpricer = Pricing.make_pricer dbook dstate dfactors in
+  let dvals = Pricing.base_values dpricer in
+  Array.iteri
+    (fun i v ->
+      if not (Float.is_finite v) then
+        failf "derivative base value[%d] is not finite (%.17g)" i v)
+    dvals;
+  let label_of_pos i =
+    match
+      List.find_opt
+        (fun (p : Pricing.position_info) -> p.Pricing.index = i)
+        dbook.Pricing.positions
+    with
+    | Some p -> p.Pricing.instrument_id
+    | None -> Printf.sprintf "pos%d" i
+  in
+  Printf.printf "derivative base values: %s\n%!"
+    (Array.to_list
+       (Array.mapi
+          (fun i v -> Printf.sprintf "%s=%.6f" (label_of_pos i) v)
+          dvals)
+    |> String.concat ", ");
+  let check_negative label ~call_put ~style ~expiry expected =
+    let neg_inst =
+      instrument "RIS12_NEG_OPT" Refdata.Listed_option "EUR"
+        (opt_terms ~call_put ~style ~expiry)
+    in
+    let ins = [ ("SPY", spy_instrument); ("RIS12_NEG_OPT", neg_inst) ] in
+    let msg =
+      try
+        ignore
+          (Pricing.build_book
+             [ holding "RIS12_NEG_OPT" "1" ]
+             ins dstate "EUR" None);
+        failf "%s: expected Pricing.Book_error, but build_book succeeded" label
+      with Pricing.Book_error problems -> String.concat " | " problems
+    in
+    if not (contains msg "holding row") then
+      failf "%s: Book_error does not mention the holding row: %s" label msg;
+    List.iter
+      (fun needle ->
+        if not (contains msg needle) then
+          failf "%s: Book_error does not contain %S: %s" label needle msg)
+      expected;
+    msg
+  in
+  let expired_msg =
+    check_negative "expired option" ~call_put:"CALL" ~style:"AMERICAN"
+      ~expiry:(Calendar.to_string as_of)
+      [ "expired on"; Calendar.to_string as_of ]
+  in
+  let callput_msg =
+    check_negative "call_put=X" ~call_put:"X" ~style:"AMERICAN"
+      ~expiry:"2027-06-18" [ "bad term call_put" ]
+  in
+  let style_msg =
+    check_negative "style=Euro" ~call_put:"CALL" ~style:"Euro"
+      ~expiry:"2027-06-18" [ "bad term style" ]
+  in
+  Printf.printf
+    "negative checks: expired option -> Book_error (%s); call_put=X -> \
+     Book_error (%s); style=Euro -> Book_error (%s)\n\
+     %!"
+    expired_msg callput_msg style_msg
 
 let run () =
   let db_url = ref "" and as_of_arg = ref "" in
@@ -351,7 +558,8 @@ let run () =
     !hist_pnl_min !hist_pnl_max n_scen;
   Printf.printf
     "stress_pnl: equity_-20pct=%.2f rate_+100bp=%.2f combined=%.2f EUR\n%!"
-    equity_pnl rate_pnl combined_pnl
+    equity_pnl rate_pnl combined_pnl;
+  derivative_checks bundle as_of
 
 let () =
   try run () with

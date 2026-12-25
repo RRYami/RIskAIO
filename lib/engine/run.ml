@@ -222,7 +222,7 @@ let vol_env_of_inputs inputs (config : Config.run_config) =
     pairs each history row with the latent diff of its own return date (exact
     dependence, plan §9A). Montecarlo+Gaussian draws jointly with the
     (curve-reduced) market factors over date-aligned rows (plan §9B). *)
-let vol_states_hist env ~as_of return_dates n =
+let vol_states_hist env ~as_of ?(scale = 1.0) return_dates n =
   let fallback = ref 0 in
   let states =
     List.map
@@ -235,7 +235,10 @@ let vol_states_hist env ~as_of return_dates n =
                 Pca_latent.diff_of_date lat
                   (Calendar.to_string return_dates.(i))
               with
-              | Some d -> Pca_latent.state_of_diff lat pc ~as_of d
+              | Some d ->
+                  let rec_ = Pca_latent.project pc d in
+                  Array.init (Array.length base) (fun a ->
+                      base.(a) +. (scale *. rec_.(a)))
               | None ->
                   incr fallback;
                   Array.copy base)
@@ -246,7 +249,8 @@ let vol_states_hist env ~as_of return_dates n =
   (states, !fallback)
 
 let one_day_shocks (factors : Market.factor_set) (config : Config.run_config)
-    ?(vol : vol_env option = None) ?(as_of : string option = None) () =
+    ?(vol : vol_env option = None) ?(as_of : string option = None)
+    ?(vol_scale = 1.0) () =
   let need_as_of () =
     match as_of with
     | Some s -> s
@@ -274,7 +278,7 @@ let one_day_shocks (factors : Market.factor_set) (config : Config.run_config)
                   (Engine_config_error "vol: Gaussian needs method=montecarlo")
             | Config.Bootstrap ->
                 let st, fb =
-                  vol_states_hist _env ~as_of:(need_as_of ())
+                  vol_states_hist _env ~as_of:(need_as_of ()) ~scale:vol_scale
                     factors.return_dates
                     (Array.length factors.history)
                 in
@@ -414,7 +418,7 @@ let one_day_shocks (factors : Market.factor_set) (config : Config.run_config)
                                     +. pc.Pca_latent.loadings.(a).(j)
                                        *. draws.(r).(off + j)
                                 done;
-                                base.(a) +. !s))
+                                base.(a) +. (vol_scale *. !s)))
                       in
                       (u, arr))
                     per_u
@@ -460,12 +464,13 @@ let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
     (states : (string * float array array) list) (env : vol_env) shocks ~h
     ~scale =
   match pricer.Pricing.book.Pricing.options with
-  | [] -> (None, 0, 0)
+  | [] -> (None, 0, 0, 0)
   | opts ->
       let n = Array.length shocks in
       let n_opt = List.length opts in
       let clamped = ref 0 in
       let short_extrap = ref 0 in
+      let decode_fallback = ref 0 in
       let mat =
         Array.init n (fun r ->
             Array.init n_opt (fun oi ->
@@ -531,9 +536,11 @@ let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
                       in
                       let k = Float.log (o.Pricing.strike /. fwd) in
                       try Ssvi.iv surf ~k ~t:t_use
-                      with Ssvi.Ssvi_error _ -> o.Pricing.sigma)))
+                      with Ssvi.Ssvi_error _ ->
+                        incr decode_fallback;
+                        o.Pricing.sigma)))
       in
-      (Some mat, !clamped, !short_extrap)
+      (Some mat, !clamped, !short_extrap, !decode_fallback)
 
 (** Domain count for chunk parallelism. [RISK_AI_DOMAINS] overrides (0/1 =
     sequential); default is the machine's recommendation. *)
@@ -802,18 +809,23 @@ let stress_rows pricer (book : Pricing.book) v0 nav
     (fun (sc : Config.stress_scenario) ->
       let vec, vol_shift = hypothetical sc factors instruments book in
       let vals =
-        Pricing.values pricer [| vec |] ~horizon_days:0 ~vol_shift ()
+        Pricing.values pricer [| vec |] ~horizon_days:sc.horizon_days
+          ~vol_shift ()
       in
       let pnl = Array.fold_left ( +. ) 0. vals.(0) -. v0_sum in
       emit sc.id pnl
-        [ ("kind", `String "hypothetical"); ("label", `String sc.label) ])
+        [
+          ("kind", `String "hypothetical");
+          ("label", `String sc.label);
+          ("horizon_days", `Int sc.horizon_days);
+        ])
     config.stress;
   let dates = factors.return_dates in
   List.iter
     (fun (w : Config.historical_window) ->
       let mask =
         Array.init (Array.length dates) (fun i ->
-            Calendar.compare w.start dates.(i) < 0
+            Calendar.compare w.start dates.(i) <= 0
             && Calendar.compare dates.(i) w.end_ <= 0)
       in
       if not (Array.exists Fun.id mask) then
@@ -826,13 +838,16 @@ let stress_rows pricer (book : Pricing.book) v0 nav
           if take then
             Array.iteri (fun j v -> vec.(j) <- vec.(j) +. v) factors.history.(i))
         mask;
-      let vals = Pricing.values pricer [| vec |] ~horizon_days:0 () in
+      let vals =
+        Pricing.values pricer [| vec |] ~horizon_days:w.horizon_days ()
+      in
       let pnl = Array.fold_left ( +. ) 0. vals.(0) -. v0_sum in
       emit w.id pnl
         [
           ("kind", `String "historical");
           ("start", `String (Calendar.to_string w.start));
           ("end", `String (Calendar.to_string w.end_));
+          ("horizon_days", `Int w.horizon_days);
         ])
     config.historical_windows;
   let d = config.worst_window_days in
@@ -849,19 +864,29 @@ let stress_rows pricer (book : Pricing.book) v0 nav
         (n - d + 1)
         (fun i -> Array.init k (fun j -> csum.(i + d).(j) -. csum.(i).(j)))
     in
-    let pnl_w = total_pnl pricer v0 windows 0 config.chunk_size None 1.0 () in
+    let pnl_w =
+      total_pnl pricer v0 windows config.worst_window_horizon_days
+        config.chunk_size None 1.0 ()
+    in
     let worst = ref 0 in
     for i = 1 to Array.length pnl_w - 1 do
       if pnl_w.(i) < pnl_w.(!worst) then worst := i
     done;
+    let worst = !worst in
+    let start_date, start_basis =
+      if worst > 0 then (dates.(worst - 1), "previous_observation")
+      else (dates.(0), "first_return_end_date")
+    in
     emit
       ("WORST_" ^ string_of_int d ^ "D")
-      pnl_w.(!worst)
+      pnl_w.(worst)
       [
         ("kind", `String "historical_worst");
         ("days", `Int d);
-        ("start", `String (Calendar.to_string dates.(!worst)));
-        ("end", `String (Calendar.to_string dates.(!worst + d - 1)));
+        ("horizon_days", `Int config.worst_window_horizon_days);
+        ("start", `String (Calendar.to_string start_date));
+        ("end", `String (Calendar.to_string dates.(worst + d - 1)));
+        ("start_basis", `String start_basis);
       ]);
   List.rev !rows
 
@@ -992,15 +1017,18 @@ let macro_stress_rows ?bundle pricer (book : Pricing.book) v0 nav
   in
   List.iter
     (fun (sc : Stress.scenario) ->
-      let gen = Stress.generate macro.model.orth macro.factor_panel sc in
+      let gen =
+        Stress.generate ~specs:macro.specs macro.model.orth macro.factor_panel
+          sc
+      in
       let tr = Stress.translate ~credit_rates ~book_curves macro.model gen.dx in
       let vec = Stress.to_engine_vector tr factors.names in
       let vol_shift =
         List.map (fun u -> (u, tr.vol_points /. 100.)) underlyings
       in
       let vals =
-        Pricing.values pricer [| vec |] ~horizon_days:0 ~vol_shift
-          ~spread_shift:tr.spread_shift ()
+        Pricing.values pricer [| vec |] ~horizon_days:sc.horizon_days
+          ~vol_shift ~spread_shift:tr.spread_shift ()
       in
       let pnl = Array.fold_left ( +. ) 0. vals.(0) -. v0_sum in
       let meta =
@@ -1176,6 +1204,7 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
   in
   let n_clamped = ref 0 in
   let n_short_extrap = ref 0 in
+  let n_decode_fallback = ref 0 in
   (* batches accumulated with cons + one concat at the end:
      (@) per batch is quadratic in the row count. *)
   let batches =
@@ -1198,17 +1227,29 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
   List.iter
     (fun h ->
       let scale = sqrt (float_of_int h) in
+      (* RIS-16 (D5-A): scale the 1-day vol latent *increment* by √h, matching
+         the market-factor horizon scaling; h = 1 reuses the base states. *)
+      let vol_states =
+        if states = [] || h = 1 then states
+        else
+          let _, _, _, st =
+            one_day_shocks factors config ~vol:venv ~as_of:(Some as_of_s)
+              ~vol_scale:scale ()
+          in
+          st
+      in
       let vsigma =
         match venv with
         | None -> None
         | Some env ->
-            if states = [] then None
+            if vol_states = [] then None
             else
-              let m, nc, ns =
-                vol_sigmas pricer factors states env one_day ~h ~scale
+              let m, nc, ns, nf =
+                vol_sigmas pricer factors vol_states env one_day ~h ~scale
               in
               n_clamped := !n_clamped + nc;
               n_short_extrap := !n_short_extrap + ns;
+              n_decode_fallback := !n_decode_fallback + nf;
               m
       in
       let total =
@@ -1305,6 +1346,7 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
     :: ("vol_pcs", `Int config.vol_pcs)
     :: ("vol_clamped_options", `Int !n_clamped)
     :: ("vol_short_extrap_options", `Int !n_short_extrap)
+    :: ("vol_decode_fallback_evals", `Int !n_decode_fallback)
     ::
     (match venv with
     | None -> []
@@ -1348,6 +1390,8 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
           | [||] -> `Null
           | a -> `String (Calendar.to_string a.(Array.length a - 1)) );
         ("curve_policy_version", `String Curve_policy.policy_version);
+        ( "curve_negative_forwards",
+          Market.curve_negative_forwards_json state );
         ( "curve_resolution",
           `Assoc
             (List.map

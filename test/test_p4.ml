@@ -290,6 +290,7 @@ let test_bad_window () =
                 id = "NOWHERE";
                 start = Calendar.of_string "1999-01-04";
                 end_ = Calendar.of_string "1999-02-01";
+                horizon_days = 1;
               };
             ];
         }

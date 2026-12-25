@@ -2940,7 +2940,7 @@ let test_st_macro_rows () =
   let zero = Array.make (Market.size factors) 0. in
   let expected =
     Array.fold_left ( +. ) 0.
-      (Pricing.values pricer [| zero |]
+      (Pricing.values pricer [| zero |] ~horizon_days:1
          ~spread_shift:[ ("ISSUER:US energy co 0:USD", 0.015) ]
          ()).(0)
     -. nav

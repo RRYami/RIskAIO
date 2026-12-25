@@ -48,6 +48,96 @@ type macro_shock = {
   unit : string;
 }
 
+type shock_unit = Native | Basis_points | Percent | Vol_points
+type factor_family = Return_factor | Diff_factor | Vol_factor
+
+(** Extensible shock-unit registry: accepted unit aliases -> canonical unit. *)
+let unit_registry =
+  [
+    ( [ "decimal"; "log_return"; "simple_return"; "diff"; "factor_units" ],
+      Native );
+    ([ "bp_diff"; "bp" ], Basis_points);
+    ([ "pct"; "pct_change" ], Percent);
+    ([ "vol_pts"; "points" ], Vol_points);
+  ]
+
+let accepted_units =
+  List.concat_map (fun (aliases, _) -> aliases) unit_registry
+
+let shock_unit_of_string unit =
+  match
+    List.find_opt
+      (fun (aliases, _) -> List.exists (String.equal unit) aliases)
+      unit_registry
+  with
+  | Some (_, u) -> u
+  | None ->
+      err "stress: unknown shock unit %S (accepted units: %s)" unit
+        (String.concat ", " accepted_units)
+
+let string_of_factor_family = function
+  | Return_factor -> "return"
+  | Diff_factor -> "diff"
+  | Vol_factor -> "vol"
+
+let factor_family_of_spec (spec : Factors.factor_spec) =
+  if String.equal spec.family "vol" then Vol_factor
+  else if
+    spec.ret_type = Factors.Diff
+    || String.equal spec.family "rates"
+    || String.equal spec.family "credit"
+  then Diff_factor
+  else Return_factor
+
+let has_prefix prefix s =
+  let lp = String.length prefix in
+  String.length s >= lp && String.sub s 0 lp = prefix
+
+let factor_family_of_id id =
+  if has_prefix "VOL_" id then Some Vol_factor
+  else if has_prefix "RATE_" id || has_prefix "CRED_" id then Some Diff_factor
+  else if
+    has_prefix "EQ_" id || has_prefix "FX_" id || has_prefix "CMD_" id
+  then Some Return_factor
+  else None
+
+(** Convert a shock's unit to decimal factor units. Native units pass through
+    unchanged; non-native units require a matching factor family. *)
+let normalise_units ?(specs = []) shocks =
+  List.map
+    (fun (s : macro_shock) ->
+      let unit = shock_unit_of_string s.unit in
+      let out value = { s with value; unit = "decimal" } in
+      match unit with
+      | Native -> out s.value
+      | _ ->
+          let family =
+            match
+              List.find_opt
+                (fun (spec : Factors.factor_spec) ->
+                  String.equal spec.id s.factor_id)
+                specs
+            with
+            | Some spec -> factor_family_of_spec spec
+            | None -> (
+                match factor_family_of_id s.factor_id with
+                | Some family -> family
+                | None ->
+                    err
+                      "stress: factor family unknown for %s (unit %S, expected \
+                       RATE_/CRED_/VOL_/EQ_/FX_/CMD_ prefix or an explicit spec)"
+                      s.factor_id s.unit)
+          in
+          (match (unit, family) with
+          | Basis_points, Diff_factor -> out (s.value /. 10_000.)
+          | Vol_points, Vol_factor -> out s.value
+          | Percent, Return_factor -> out (s.value /. 100.)
+          | _ ->
+              err
+                "stress: shock unit %S is invalid for factor %s (family %s)"
+                s.unit s.factor_id (string_of_factor_family family)))
+    shocks
+
 type scenario = {
   id : string;
   label : string;
@@ -114,8 +204,8 @@ let historical (fp : Factors.factor_panel) ~start ~end_ =
   done;
   dx
 
-let generate (orth : Orthogonalize.t) (fp : Factors.factor_panel)
-    (sc : scenario) =
+let generate ?(specs = []) (orth : Orthogonalize.t)
+    (fp : Factors.factor_panel) (sc : scenario) =
   if sc.horizon_days < 1 then err "stress: horizon_days must be >= 1";
   if
     Array.length fp.ids <> Array.length orth.ids
@@ -123,7 +213,7 @@ let generate (orth : Orthogonalize.t) (fp : Factors.factor_panel)
   then
     err "stress: factor panel / model hierarchy mismatch (ids or order differ)";
   match sc.kind with
-  | Hypothetical -> complete orth sc.shocks
+  | Hypothetical -> complete orth (normalise_units ~specs sc.shocks)
   | Historical -> (
       match sc.window with
       | None -> err "stress: scenario %s is historical but has no window" sc.id

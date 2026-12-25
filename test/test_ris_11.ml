@@ -485,6 +485,7 @@ let test_hypothetical_rates () =
             target = Some "EUR";
           };
         ];
+      horizon_days = 1;
     }
   in
   let vec, vol_shift = Run.hypothetical sc factors [] book in

@@ -45,28 +45,12 @@ let views =
   [ "v_prices"; "v_fx"; "v_curves"; "v_vols"; "v_spreads"; "v_dividends" ]
 
 (** Every date×curve in the history must carry the full Q14 tenor grid, in
-    order; otherwise factor building would silently misalign. Raises
-    [Invalid_argument] naming the first offending group. *)
+    order, with matching [tenor_years] and finite values; otherwise factor
+    building would silently misalign. Delegates to the shared core check and
+    keeps the DB-facing [Invalid_argument] contract. *)
 let check_curve_grid (curves : Marketdata.curve_row list) =
-  let expected = List.map fst Marketdata.tenors in
-  let groups = Hashtbl.create 16 in
-  List.iter
-    (fun (r : Marketdata.curve_row) ->
-      let k = (Calendar.to_string r.date, r.curve_id) in
-      Hashtbl.replace groups k
-        ((r.tenor, r.tenor_years)
-        :: (Hashtbl.find_opt groups k |> Option.value ~default:[])))
-    curves;
-  Hashtbl.iter
-    (fun (ds, cid) tenors ->
-      let names = List.map fst (List.sort compare tenors) in
-      let want = List.sort compare expected in
-      if names <> want then
-        invalid_arg
-          (Printf.sprintf
-             "db: curve grid for %s on %s is [%s], expected Q14 [%s]" cid ds
-             (String.concat "," names) (String.concat "," want)))
-    groups
+  try Marketdata.check_curve_grid curves
+  with Marketdata.Curve_grid_error msg -> invalid_arg ("db: " ^ msg)
 
 let bundle_of_tuples ~prices ~fx ~curves ~vols ~spreads ~dividends =
   let price_rows =

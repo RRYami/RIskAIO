@@ -19,7 +19,12 @@ type shock = {
   target : string option;
 }
 
-type stress_scenario = { id : string; label : string; shocks : shock list }
+type stress_scenario = {
+  id : string;
+  label : string;
+  shocks : shock list;
+  horizon_days : int;
+}
 
 (** Starter library of 4 scenarios (decisions-log 2026-09-24). *)
 let starter_library =
@@ -28,17 +33,20 @@ let starter_library =
       id = "EQ_DOWN_20";
       label = "Equities −20%";
       shocks = [ { kind = Equity; size = -0.20; scope = All; target = None } ];
+      horizon_days = 1;
     };
     {
       id = "RATES_UP_100";
       label = "Rates +100bp parallel";
       shocks = [ { kind = Rates; size = 100.0; scope = All; target = None } ];
+      horizon_days = 1;
     };
     {
       id = "EUR_UP_10";
       label = "EUR +10% vs all";
       shocks =
         [ { kind = Fx; size = (1. /. 1.1) -. 1.; scope = All; target = None } ];
+      horizon_days = 1;
     };
     {
       id = "RISK_OFF";
@@ -54,6 +62,7 @@ let starter_library =
           { kind = Fx; size = 0.05; scope = Currency; target = Some "CHF" };
           { kind = Fx; size = 0.05; scope = Currency; target = Some "JPY" };
         ];
+      horizon_days = 1;
     };
   ]
 
@@ -61,6 +70,7 @@ type historical_window = {
   id : string;
   start : Risk_core.Calendar.date;
   end_ : Risk_core.Calendar.date;
+  horizon_days : int;
 }
 
 type backtest_config = { days : int; confidence : float }
@@ -97,6 +107,7 @@ type run_config = {
   stress_macro : Stress.scenario list;
   historical_windows : historical_window list;
   worst_window_days : int;
+  worst_window_horizon_days : int;
   chunk_size : int;
   backtest : backtest_config option;
   vol_model : vol_model;
@@ -125,6 +136,7 @@ let default =
     stress_macro = [];
     historical_windows = [];
     worst_window_days = 20;
+    worst_window_horizon_days = 1;
     chunk_size = 2_000;
     backtest = None;
     vol_model = Frozen;
@@ -153,6 +165,16 @@ let validate c =
   if
     List.exists (fun (s : Stress.scenario) -> s.horizon_days < 1) c.stress_macro
   then invalid_arg "stress_macro horizon_days must be >= 1";
+  if
+    List.exists (fun (s : stress_scenario) -> s.horizon_days < 0) c.stress
+  then invalid_arg "stress scenario horizon_days must be >= 0";
+  if
+    List.exists
+      (fun (w : historical_window) -> w.horizon_days < 0)
+      c.historical_windows
+  then invalid_arg "historical window horizon_days must be >= 0";
+  if c.worst_window_horizon_days < 0 then
+    invalid_arg "worst_window_horizon_days must be >= 0";
   if
     List.length
       (List.sort_uniq String.compare
@@ -243,6 +265,7 @@ let scenario_to_yojson (s : stress_scenario) =
       ("id", `String s.id);
       ("label", `String s.label);
       ("shocks", `List (List.map shock_to_yojson s.shocks));
+      ("horizon_days", `Int s.horizon_days);
     ]
 
 let scenario_of_yojson j =
@@ -250,6 +273,8 @@ let scenario_of_yojson j =
     id = j |> member "id" |> to_string;
     label = j |> member "label" |> to_string;
     shocks = j |> member "shocks" |> to_list |> List.map shock_of_yojson;
+    horizon_days =
+      (match j |> member "horizon_days" with `Null -> 1 | v -> to_int v);
   }
 
 let window_to_yojson (w : historical_window) =
@@ -258,6 +283,7 @@ let window_to_yojson (w : historical_window) =
       ("id", `String w.id);
       ("start", `String (Risk_core.Calendar.to_string w.start));
       ("end", `String (Risk_core.Calendar.to_string w.end_));
+      ("horizon_days", `Int w.horizon_days);
     ]
 
 let window_of_yojson j =
@@ -265,6 +291,8 @@ let window_of_yojson j =
     id = j |> member "id" |> to_string;
     start = j |> member "start" |> to_string |> Risk_core.Calendar.of_string;
     end_ = j |> member "end" |> to_string |> Risk_core.Calendar.of_string;
+    horizon_days =
+      (match j |> member "horizon_days" with `Null -> 1 | v -> to_int v);
   }
 
 let to_yojson c =
@@ -312,6 +340,7 @@ let to_yojson c =
        ( "historical_windows",
          `List (List.map window_to_yojson c.historical_windows) );
        ("worst_window_days", `Int c.worst_window_days);
+       ("worst_window_horizon_days", `Int c.worst_window_horizon_days);
        ("chunk_size", `Int c.chunk_size);
        ("vol_model", `String (vol_model_to_string c.vol_model));
        ("vol_pcs", `Int c.vol_pcs);
@@ -378,6 +407,10 @@ let of_yojson j =
     historical_windows =
       j |> member "historical_windows" |> to_list |> List.map window_of_yojson;
     worst_window_days = j |> member "worst_window_days" |> to_int;
+    worst_window_horizon_days =
+      (match j |> member "worst_window_horizon_days" with
+      | `Null -> 1
+      | v -> to_int v);
     chunk_size = j |> member "chunk_size" |> to_int;
     backtest;
     vol_model =
