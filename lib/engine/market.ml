@@ -21,8 +21,16 @@ exception Market_data_error of string
 let tenor_years = Array.of_list (List.map snd Marketdata.tenors)
 let n_tenors = Array.length tenor_years
 
+(** Curve interpolation strategy (D9). [Linear_zero] is the Q14 default:
+    linear on zero rates inside the grid, flat outside. The variant is the
+    seam for adding other schemes (e.g. monotone log-discount / Hagan-West)
+    later without changing callers. *)
+type interpolation = Linear_zero
+
+let default_interpolation = Linear_zero
+
 (** [(n, 12)] weights: z(t) is W times z_grid, linear inside, flat outside. *)
-let interp_weights times =
+let linear_zero_weights times =
   Array.map
     (fun t ->
       let tc =
@@ -42,6 +50,13 @@ let interp_weights times =
       w.(hi) <- w.(hi) +. frac;
       w)
     times
+
+let interp_weights_with (method_ : interpolation) times =
+  match method_ with Linear_zero -> linear_zero_weights times
+
+(** Default interpolation weights: [(n, 12)] with linear-zero inside, flat
+    outside. Signature kept unchanged for pricing/run callers. *)
+let interp_weights times = interp_weights_with default_interpolation times
 
 type market_state = {
   as_of : Calendar.date;
@@ -75,14 +90,22 @@ let market_state (b : Marketdata.bundle) as_of =
     List.filter
       (fun (r : Marketdata.curve_row) -> Calendar.equal r.date as_of)
       b.curves
-    |> List.sort (fun (a : Marketdata.curve_row) (b : Marketdata.curve_row) ->
-        let c = String.compare a.curve_id b.curve_id in
-        if c <> 0 then c else Float.compare a.tenor_years b.tenor_years)
   in
   if prices = [] || fx = [] || crows = [] then
     raise
       (Market_data_error
          ("market-data bundle has no as-of data for " ^ Calendar.to_string as_of));
+  (* Validate every dated curve group before sorting rows by tenor_years, so
+     mislabelled/misordered/non-finite grids cannot be silently reinterpreted. *)
+  (try Marketdata.check_curve_grid b.curves
+   with Marketdata.Curve_grid_error msg -> raise (Market_data_error msg));
+  let crows =
+    List.sort
+      (fun (a : Marketdata.curve_row) (b : Marketdata.curve_row) ->
+        let c = String.compare a.curve_id b.curve_id in
+        if c <> 0 then c else Float.compare a.tenor_years b.tenor_years)
+      crows
+  in
   let curves =
     let rec group acc cur rows =
       match rows with
@@ -124,6 +147,80 @@ let market_state (b : Marketdata.bundle) as_of =
       b.dividends
   in
   { as_of; prices; fx; curves; vols; spreads; dividends }
+
+(** One negative instantaneous-forward observation on the as-of curve grid.
+    [side] is ["left"] / ["right"] for one-sided knot slopes (flat
+    extrapolation gives slope 0 outside [1M, 30Y]) or ["grid"] for interior
+    fine-grid samples. *)
+type negative_forward = {
+  curve_id : string;
+  t : float;
+  tenor : string;
+  side : string;
+  forward : float;
+}
+
+let negative_forward_json p =
+  `Assoc
+    [
+      ("curve_id", `String p.curve_id);
+      ("t", `Float p.t);
+      ("tenor", `String p.tenor);
+      ("side", `String p.side);
+      ("forward", `Float p.forward);
+    ]
+
+(** Instantaneous forwards [f(t) = z(t) + t * z'(t)] for linear-in-zero
+    interpolation: evaluated at every knot from both one-sided slopes (flat
+    extrapolation outside the grid means slope 0 there) and on a fine grid
+    inside each segment. Returns only points with [f < 0]. *)
+let curve_negative_forwards (state : market_state) =
+  let subdivisions = 20 in
+  let curves =
+    List.sort (fun (a, _) (b, _) -> String.compare a b) state.curves
+  in
+  List.concat_map
+    (fun (curve_id, z) ->
+      let out = ref [] in
+      let emit t tenor side forward =
+        if forward < 0. then
+          out := { curve_id; t; tenor; side; forward } :: !out
+      in
+      let n = Array.length z in
+      List.iteri
+        (fun i (label, ti) ->
+          let z_i = z.(i) in
+          let slope_left =
+            if i = 0 then 0.
+            else
+              (z_i -. z.(i - 1)) /. (ti -. tenor_years.(i - 1))
+          in
+          let slope_right =
+            if i = n - 1 then 0.
+            else
+              (z.(i + 1) -. z_i) /. (tenor_years.(i + 1) -. ti)
+          in
+          emit ti label "left" (z_i +. (ti *. slope_left));
+          emit ti label "right" (z_i +. (ti *. slope_right)))
+        Marketdata.tenors;
+      for i = 0 to n - 2 do
+        let t0 = tenor_years.(i) and t1 = tenor_years.(i + 1) in
+        let z0 = z.(i) in
+        let slope = (z.(i + 1) -. z0) /. (t1 -. t0) in
+        for k = 1 to subdivisions - 1 do
+          let t =
+            t0
+            +. (float_of_int k /. float_of_int subdivisions) *. (t1 -. t0)
+          in
+          let forward = z0 +. (slope *. (t -. t0)) +. (t *. slope) in
+          emit t (Printf.sprintf "%.4gY" t) "grid" forward
+        done
+      done;
+      List.rev !out)
+    curves
+
+let curve_negative_forwards_json state =
+  `List (List.map negative_forward_json (curve_negative_forwards state))
 
 type factor_set = {
   names : string array;
