@@ -547,9 +547,20 @@ let test_run_macro_rows_corp_rates () =
   in
   let e = Pricing.exposures pricer in
   let expected = -.e.Pricing.dv01.(0) *. 100. in
+  (* RIS-18 (D6) ages stress repricing by the scenario horizon (macro default
+     1 day, minimum 1), so the reported P&L also contains the unshocked 1-day
+     roll. Remove that roll to keep checking the RIS-14 rates leg itself
+     against -DV01 * 100 at the original 2% tolerance. *)
+  let sum a = Array.fold_left ( +. ) 0. a in
+  let zero = Array.make (Array.length factors.names) 0. in
+  let roll =
+    sum (Pricing.values pricer [| zero |] ~horizon_days:sc.horizon_days ()).(0)
+    -. sum v0
+  in
+  let shock_pnl = pnl.Run.value -. roll in
   Alcotest.check Alcotest.bool "run-pnl-nonzero" true (pnl.Run.value < 0.);
   Alcotest.check Alcotest.bool "run-pnl-near-dv01" true
-    (abs_float (pnl.Run.value -. expected) <= 0.02 *. abs_float expected)
+    (abs_float (shock_pnl -. expected) <= 0.02 *. abs_float expected)
 
 let () =
   Alcotest.run "risk-ai-ris-14"
