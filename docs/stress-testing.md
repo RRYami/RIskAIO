@@ -57,17 +57,52 @@ runbook for hierarchy changes, flags, and known limitations.
 ## Scenario semantics worth remembering
 
 - S1 shocks are in **original factor units** (decimal returns/diffs, vol in
-  points). Unspecified factors get conditional-mean completion through the
-  hierarchy — a scenario that shocks only `EQ_WORLD` implicitly moves rates,
-  credit, vol, etc. by their historical regressions. To override, shock the
-  factor explicitly (its specified value then reproduces exactly).
-- `horizon_days` is recorded per scenario (default 1) and validated ≥ 1;
-  shock magnitudes are the caller's responsibility to scale to the horizon.
-  S2 historical windows sum daily changes over the window (linear
-  aggregation, consistent with the beta model).
+  points), or may be supplied in an explicit wire unit and normalised to
+  decimal before completion (see the unit table below). Unspecified factors
+  get conditional-mean completion through the hierarchy — a scenario that
+  shocks only `EQ_WORLD` implicitly moves rates, credit, vol, etc. by their
+  historical regressions. To override, shock the factor explicitly (its
+  specified value then reproduces exactly).
+- All stress repricing uses a **1-day horizon by default** (`horizon_days = 1`
+  for hypothetical scenarios and historical windows, and
+  `worst_window_horizon_days = 1` for worst-window stress; macro scenarios also
+  default to `horizon_days = 1`). Set the corresponding field to a larger value
+  for multi-day ageing, or to `0` for instantaneous repricing where config
+  validation allows it (the horizons must be `>= 0`; macro scenario horizons
+  remain `>= 1`). Aged valuation is passed straight to `Pricing.values`, the
+  same ADR-014 path used by VaR.
+- S2 historical windows are **inclusive at both ends** of the factor panel's
+  return dates (`start <= return_date <= end`), summing daily changes over the
+  window (linear aggregation, consistent with the beta model). A window whose
+  `start` equals a return date includes that day's return.
+- Worst-window labels use return end dates: `wp = worst_window_days` returns
+  are labelled ending at `dates.(worst + wp - 1)`. The reported start is
+  `dates.(worst - 1)` with `start_basis = "previous_observation"` when
+  `worst > 0`; when `worst = 0` there is no earlier observation in the panel,
+  so the start is `dates.(0)` with
+  `start_basis = "first_return_end_date"`.
 - Repriced P&L is authoritative; `beta_pnl` is the linear cross-check. A
   large gap between them indicates nonlinearity (options, convexity) or
   residual/idiosyncratic moves the beta model cannot see.
+
+## Shock unit registry
+
+Macro hypothetical shocks accept the following unit aliases; output is
+normalised to decimal factor units (`unit = "decimal"`). Unknown units are a
+loud `Stress_error` naming the unit and listing accepted units.
+
+| Unit family | Accepted aliases | Conversion | Factor family |
+|---|---|---|---|
+| Native | `decimal`, `log_return`, `simple_return`, `diff`, `factor_units` | unchanged | any (including unknown prefix) |
+| Basis points (diff) | `bp_diff`, `bp` | value / 10,000 | `Diff_factor` only |
+| Percent (return) | `pct`, `pct_change` | value / 100 | `Return_factor` only |
+| Vol points | `vol_pts`, `points` | unchanged (points) | `Vol_factor` only |
+
+Factor family comes from the supplied `Factors.factor_spec` when present
+(`family = "vol"` → vol; `ret_type = Diff` or family `rates`/`credit` → diff;
+otherwise return), else from the factor id prefix (`VOL_` → vol,
+`RATE_`/`CRED_` → diff, `EQ_`/`FX_`/`CMD_` → return). A non-native unit on an
+unknown prefix or mismatched family is rejected with `Stress_error`.
 
 ## Known limitations (v1)
 
