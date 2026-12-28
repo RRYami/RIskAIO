@@ -300,6 +300,166 @@ let derivative_checks (bundle : Marketdata.bundle) as_of =
      %!"
     expired_msg callput_msg style_msg
 
+let stress_scenario_roundtrip (url : string) =
+  let open Lwt.Infix in
+  let open Caqti_request.Infix in
+  let fail_wrap f =
+    Lwt.bind f (function
+      | Ok v -> Lwt.return v
+      | Error e -> Lwt.fail_with ("db: " ^ Caqti.Error.show e))
+  in
+  let suffix =
+    Printf.sprintf "%d_%d" (Unix.getpid ())
+      (int_of_float (Unix.gettimeofday () *. 1000.) mod 1_000_000_000)
+  in
+  let scenario_id = "RIS22C_SMOKE_" ^ suffix in
+  let draft_only_id = "RIS22C_SMOKE_DRAFT_" ^ suffix in
+  let factor_rate = "RATE_RIS22C_SMOKE_" ^ suffix in
+  let factor_eq = "EQ_RIS22C_SMOKE_" ^ suffix in
+  let spec_version = "v1_" ^ suffix in
+  let begin_req = Caqti_type.(unit ->. unit) "BEGIN" in
+  let rollback_req = Caqti_type.(unit ->. unit) "ROLLBACK" in
+  let insert_factor_req =
+    Caqti_type.(t5 string string string string string ->. unit)
+      "INSERT INTO factor_definition (factor_id, spec_version, family, spec, \
+       spec_hash) VALUES (?, ?, ?, ?::jsonb, ?)"
+  in
+  let insert_def_req =
+    Caqti_type.(t7 string int string string string int string ->. unit)
+      "INSERT INTO stress_scenario_def (scenario_id, version, label, \
+       narrative, kind, horizon_days, status) VALUES (?, ?, ?, ?, ?, ?, ?)"
+  in
+  let insert_shock_req =
+    Caqti_type.(t6 string int string string float string ->. unit)
+      "INSERT INTO stress_scenario_shock (scenario_id, version, factor_id, \
+       factor_spec_version, shock_value, unit) VALUES (?, ?, ?, ?, ?, ?)"
+  in
+  let load_and_check conn =
+    let check_shock sc factor_id expected =
+      match
+        List.find_opt
+          (fun (s : Stress.macro_shock) -> s.factor_id = factor_id)
+          sc.Stress.shocks
+      with
+      | Some s ->
+          if abs_float (s.value -. expected) > 1e-12 then
+            failf
+              "stress scenario %s: factor %s normalised to %.17g, expected \
+               %.17g"
+              sc.id factor_id s.value expected;
+          if s.unit <> "decimal" then
+            failf "stress scenario %s: factor %s unit is %S, expected decimal"
+              sc.id factor_id s.unit
+      | None ->
+          failf "stress scenario %s: missing shock for factor %s" sc.id
+            factor_id
+    in
+    Risk_api.Stress_pg.load_scenarios conn >>= fun scenarios ->
+    let ours =
+      List.filter (fun (s : Stress.scenario) -> s.id = scenario_id) scenarios
+    in
+    (match ours with
+    | [ sc ] ->
+        if sc.label <> "RIS-22c smoke approved v2" then
+          failf
+            "stress scenario %s loaded label %S, expected latest approved v2"
+            scenario_id sc.label;
+        if sc.kind <> Stress.Hypothetical then
+          failf "stress scenario %s loaded wrong kind" scenario_id;
+        if sc.horizon_days <> 3 then
+          failf "stress scenario %s loaded horizon_days=%d, expected 3"
+            scenario_id sc.horizon_days;
+        check_shock sc factor_rate 0.01;
+        check_shock sc factor_eq 0.05
+    | [] ->
+        failf "stress scenario %s (latest approved) was not loaded" scenario_id
+    | _ ->
+        failf
+          "stress scenario %s loaded more than once (%d rows); expected only \
+           the latest approved version"
+          scenario_id (List.length ours));
+    if List.exists (fun (s : Stress.scenario) -> s.id = draft_only_id) scenarios
+    then
+      failf "draft-only stress scenario %s was loaded without include_drafts"
+        draft_only_id;
+    Risk_api.Stress_pg.load_scenarios ~include_drafts:true conn
+    >>= fun with_drafts ->
+    (match
+       List.find_opt
+         (fun (s : Stress.scenario) -> s.id = scenario_id)
+         with_drafts
+     with
+    | Some sc ->
+        if sc.label <> "RIS-22c smoke draft v3" then
+          failf
+            "stress scenario %s with include_drafts loaded label %S, expected \
+             draft v3"
+            scenario_id sc.label;
+        if sc.horizon_days <> 7 then
+          failf
+            "stress scenario %s with include_drafts loaded horizon_days=%d, \
+             expected 7"
+            scenario_id sc.horizon_days;
+        check_shock sc factor_rate 0.025;
+        check_shock sc factor_eq 0.05
+    | None ->
+        failf "draft stress scenario %s not loaded with include_drafts"
+          scenario_id);
+    if
+      not
+        (List.exists
+           (fun (s : Stress.scenario) -> s.id = draft_only_id)
+           with_drafts)
+    then
+      failf "draft-only stress scenario %s not loaded with include_drafts"
+        draft_only_id;
+    Lwt.return ()
+  in
+  Lwt_main.run
+    ( Risk_api.Pg.connect url >>= fun conn ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      let exec req p = fail_wrap (C.exec req p) in
+      let insert_factor fid family =
+        exec insert_factor_req (fid, spec_version, family, "{}", spec_version)
+      in
+      let insert_def id version label horizon status =
+        exec insert_def_req
+          (id, version, label, "", "hypothetical", horizon, status)
+      in
+      let insert_shock id version fid value unit =
+        exec insert_shock_req (id, version, fid, spec_version, value, unit)
+      in
+      let rollback () =
+        Lwt.catch (fun () -> exec rollback_req ()) (fun _ -> Lwt.return ())
+      in
+      let body () =
+        exec begin_req () >>= fun () ->
+        insert_factor factor_rate "rates" >>= fun () ->
+        insert_factor factor_eq "equity" >>= fun () ->
+        insert_def scenario_id 1 "RIS-22c smoke approved v1" 2 "approved"
+        >>= fun () ->
+        insert_shock scenario_id 1 factor_rate 50. "bp_diff" >>= fun () ->
+        insert_shock scenario_id 1 factor_eq 2. "pct" >>= fun () ->
+        insert_def scenario_id 2 "RIS-22c smoke approved v2" 3 "approved"
+        >>= fun () ->
+        insert_shock scenario_id 2 factor_rate 100. "bp_diff" >>= fun () ->
+        insert_shock scenario_id 2 factor_eq 5. "pct" >>= fun () ->
+        insert_def scenario_id 3 "RIS-22c smoke draft v3" 7 "draft"
+        >>= fun () ->
+        insert_shock scenario_id 3 factor_rate 250. "bp_diff" >>= fun () ->
+        insert_shock scenario_id 3 factor_eq 9. "pct" >>= fun () ->
+        insert_def draft_only_id 1 "RIS-22c smoke draft only" 4 "draft"
+        >>= fun () ->
+        insert_shock draft_only_id 1 factor_rate 25. "bp_diff" >>= fun () ->
+        load_and_check conn >>= fun () -> exec rollback_req ()
+      in
+      Lwt.catch body (fun exn -> rollback () >>= fun () -> Lwt.fail exn) );
+  Printf.printf
+    "stress_scenarios: round-trip ok (%s latest approved v2, horizon=3, \
+     bp_diff 100 -> 0.01; draft v3 skipped by default)\n\
+     %!"
+    scenario_id
+
 let run () =
   let db_url = ref "" and as_of_arg = ref "" in
   Arg.parse
@@ -628,7 +788,8 @@ let run () =
   Printf.printf
     "stress_pnl: equity_-20pct=%.2f rate_+100bp=%.2f combined=%.2f EUR\n%!"
     equity_pnl rate_pnl combined_pnl;
-  derivative_checks bundle as_of
+  derivative_checks bundle as_of;
+  stress_scenario_roundtrip url
 
 let () =
   try run () with
