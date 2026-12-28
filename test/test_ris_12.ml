@@ -247,13 +247,13 @@ let test_mini_v1 () =
           (Pricing.base_values pricer).(option_pos)
         in
         let call = value_with "CALL" in
-        check_float ~tol:0.01 "mini-call" 4396.88 call;
+        check_float ~tol:0.01 "mini-call" 4356.385 call;
         List.iter
           (fun v ->
             check_float ~tol:1e-9 ("mini-call-" ^ v) call (value_with v))
           [ "Call"; "call"; "C" ];
         let put = value_with "PUT" in
-        check_float ~tol:0.01 "mini-put" 3808.26 put;
+        check_float ~tol:0.01 "mini-put" 3777.995 put;
         List.iter
           (fun v -> check_float ~tol:1e-9 ("mini-put-" ^ v) put (value_with v))
           [ "put"; "P" ]

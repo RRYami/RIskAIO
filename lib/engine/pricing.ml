@@ -2,11 +2,16 @@
 
     [Pricer.values] returns position values in the portfolio base currency,
     shape (n_scenarios, n_positions). Shocks are factor moves ([Market]).
-    [horizon_days] ages every dated instrument consistently (ADR-014): options
-    and futures lose [h] business days of time to expiry (/252, Q6); bonds and
-    FX forwards move their valuation date [h] TARGET2 business days forward —
-    cashflows inside the horizon are received as cash (no reinvestment), the
-    rest discounted over shortened times on the (shocked) curve. Missing market
+    [horizon_days] ages every dated instrument consistently (ADR-014): the
+    valuation date moves [h] TARGET2 business days forward. Time-basis
+    convention (D8, RIS-19): options and futures use Act/365 calendar time
+    from the aged valuation date (as_of + h TARGET2 business days) to the
+    expiry date, floored at 0, with one [t] for variance, discounting and
+    carry (previously business days / 252); bonds use Act/365 cashflow times;
+    FX forwards use Act/365 to settlement; bond roll ages cashflows by Act/365
+    calendar days elapsed. The day-count seam is [Day_count]; cashflows inside
+    the bond horizon are received as cash (no reinvestment), the rest
+    discounted over shortened times on the (shocked) curve. Missing market
     data fails the build with the full list — a position is never silently
     dropped.
 
@@ -23,7 +28,16 @@ exception Spec_error of string
 let linear_types = [ Refdata.Equity; Refdata.Etf; Refdata.Fund ]
 let bond_types = [ Refdata.Gov_bond; Refdata.Corp_bond ]
 let year_days = 365.
-let trading_days = 252.
+
+(** Act/365 calendar time from the aged valuation date (as_of + h TARGET2
+    business days) to [expiry], floored at 0. Shared by pricing and the SSVI
+    surface lookup so both use one [t] per option/future (D8). *)
+let time_to_expiry ?(convention = Day_count.default_convention) ~as_of ~expiry
+    h =
+  Float.max 0.
+    (Day_count.year_fraction ~convention
+       (Calendar.add_business_days as_of h)
+       expiry)
 
 (** Row-wise dot with a fixed summation order (chunk-size independence). *)
 let rowdot a v =
@@ -50,7 +64,7 @@ type option_spec = {
   pos : int;
   underlying : string;
   strike : float;
-  days_to_expiry : int;
+  expiry : Calendar.date;
   sigma : float;
   call : bool;
   style : string;
@@ -64,7 +78,7 @@ type future_spec = {
   pos : int;
   underlying : string;
   contracts : float;  (** quantity × multiplier *)
-  days_to_expiry : int;
+  expiry : Calendar.date;
   dividend_yield : float;
   currency : string;
   discount_curve : string;  (** resolved risk-free proxy (CP1) *)
@@ -364,7 +378,7 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
         pos;
         underlying = u;
         contracts = qty *. term_float t "multiplier";
-        days_to_expiry = Calendar.business_days_between state.as_of expiry;
+        expiry;
         dividend_yield =
           state_find "underlying dividend yield" state.dividends u;
         currency = inst.currency;
@@ -420,7 +434,7 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
         pos;
         underlying = u;
         strike = term_float t "strike";
-        days_to_expiry = Calendar.business_days_between state.as_of expiry;
+        expiry;
         sigma = state_find "underlying vol" state.vols u;
         call;
         style;
@@ -642,6 +656,12 @@ type pricer = {
     (int, float * (float array * float array array * float) list) Hashtbl.t;
 }
 
+let option_time (pricer : pricer) (o : option_spec) h =
+  time_to_expiry ~as_of:pricer.state.Market.as_of ~expiry:o.expiry h
+
+let future_time (pricer : pricer) (f : future_spec) h =
+  time_to_expiry ~as_of:pricer.state.Market.as_of ~expiry:f.expiry h
+
 let shocked_curve grid cols shocks_row scale =
   Array.init (Array.length grid) (fun t ->
       grid.(t) +. (shocks_row.(cols.(t)) *. scale))
@@ -651,7 +671,7 @@ let future_price state factors (f : future_spec) shocks_row curve_row h =
     List.assoc f.underlying state.Market.prices
     *. exp shocks_row.(Market.eq factors f.underlying)
   in
-  let t = float_of_int (Int.max (f.days_to_expiry - h) 0) /. trading_days in
+  let t = time_to_expiry ~as_of:state.Market.as_of ~expiry:f.expiry h in
   let w = (Market.interp_weights [| Float.max t 1e-9 |]).(0) in
   let r = rowdot [| curve_row |] w in
   s *. exp ((r.(0) -. f.dividend_yield) *. t)
@@ -847,10 +867,7 @@ let values_into pricer shocks ~lo ~hi ?(horizon_days = 0) ?(vol_shift = [])
     (fun (f : future_spec) f0 ->
       let eq_j = Market.eq pricer.factors f.underlying in
       let s0 = List.assoc f.underlying pricer.state.Market.prices in
-      let t =
-        float_of_int (Int.max (f.days_to_expiry - horizon_days) 0)
-        /. trading_days
-      in
+      let t = future_time pricer f horizon_days in
       let w = (Market.interp_weights [| Float.max t 1e-9 |]).(0) in
       let crow = curve_of f.discount_curve in
       for r = 0 to n - 1 do
@@ -868,10 +885,7 @@ let values_into pricer shocks ~lo ~hi ?(horizon_days = 0) ?(vol_shift = [])
     (fun oi (o : option_spec) ->
       let eq_j = Market.eq pricer.factors o.underlying in
       let s0 = List.assoc o.underlying pricer.state.Market.prices in
-      let t =
-        float_of_int (Int.max (o.days_to_expiry - horizon_days) 0)
-        /. trading_days
-      in
+      let t = option_time pricer o horizon_days in
       let w = (Market.interp_weights [| Float.max t 1e-9 |]).(0) in
       let crow = curve_of o.discount_curve in
       let s =
