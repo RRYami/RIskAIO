@@ -167,7 +167,29 @@ let derivative_checks (bundle : Marketdata.bundle) as_of =
   (match dbook.Pricing.options with
   | [ (o : Pricing.option_spec) ] ->
       check_curve "derivative option discount_curve" o.Pricing.discount_curve
-        "GOV:EA_AAA:EUR"
+        "GOV:EA_AAA:EUR";
+      let expiry = o.Pricing.expiry in
+      if not (Calendar.equal expiry (Calendar.of_string "2027-06-18")) then
+        failf "RIS12_OPT_EUR expiry is %s, expected 2027-06-18"
+          (Calendar.to_string expiry);
+      let cal_days = Calendar.to_ordinal expiry - Calendar.to_ordinal as_of in
+      let expected_t = Float.max 0. (float_of_int cal_days /. 365.) in
+      let t = Pricing.time_to_expiry ~as_of ~expiry 0 in
+      if Float.abs (t -. expected_t) > 1e-15 then
+        failf
+          "RIS12_OPT_EUR t=%.17g differs from Act/365 calendar days / 365 \
+           (%.17g, %d calendar days from %s)"
+          t expected_t cal_days (Calendar.to_string as_of);
+      let old_t =
+        float_of_int (Calendar.business_days_between as_of expiry) /. 252.
+      in
+      if Float.abs (t -. old_t) <= 1e-12 then
+        failf
+          "RIS12_OPT_EUR t=%.17g still equals the old business-day/252 basis \
+           %.17g"
+          t old_t;
+      Printf.printf "derivative time basis: RIS12_OPT_EUR t=%.12g (Act/365)\n%!"
+        t
   | _ -> failf "expected one derivative option");
   (match dbook.Pricing.futures with
   | [ (f : Pricing.future_spec) ] ->

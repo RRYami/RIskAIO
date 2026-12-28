@@ -163,7 +163,7 @@ let e2e_inputs ?expiry (bundle : Marketdata.bundle) fits =
     | Some e -> e
     | None -> Calendar.to_string (Calendar.add_business_days as_of 66)
   in
-  let t_exp = 66. /. 252. in
+  let t_exp = Day_count.year_fraction as_of (Calendar.of_string expiry) in
   let strike = last_close bundle *. exp ((0.02 -. 0.01) *. t_exp) in
   let und : Refdata.instrument_record =
     {
@@ -284,11 +284,18 @@ let sample =
     (let us = true_us () in
      let fits = e2e_fits (Array.to_list us) in
      let last_fit = List.nth fits (List.length fits - 1) in
+     let as_of_s =
+       Calendar.add_business_days (Calendar.of_string start_date) (n_days - 1)
+     in
+     let t_exp =
+       Day_count.year_fraction as_of_s
+         (Calendar.add_business_days as_of_s 66)
+     in
      let base_iv =
        Ssvi.iv
          (Ssvi.decode last_fit.Ssvi_calibration.expiries
             last_fit.Ssvi_calibration.u)
-         ~k:0. ~t:(66. /. 252.)
+         ~k:0. ~t:t_exp
      in
      let bundle = e2e_bundle ~n_days ~seed:99 in
      let bundle =
