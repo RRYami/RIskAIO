@@ -1047,7 +1047,18 @@ type exposures = {
   market_value : float array;
   exposure : float array;
   delta_equivalent : float array;
+  vega : float array; (** options only, per vol point; 0 elsewhere *)
+  gamma : float array;
+      (** options only: cash gamma for a 1% spot move; 0 elsewhere *)
+  theta : float array;
+      (** dated instruments only: 1 business day ageing P&L; 0 elsewhere *)
   dv01 : float array;
+  dv01_by_curve : (int * string * float) list;
+      (** pos, curve_id, central parallel DV01 of that position on that curve *)
+  krd01 : (int * string * string * float) list;
+      (** pos, curve_id, tenor label, central key-rate DV01 *)
+  rate_sensitive : bool array;
+      (** bonds, options, futures, FX forwards *)
   ytm : float array;
   mac : float array;
   mod_ytm : float array;
@@ -1056,7 +1067,8 @@ type exposures = {
   fx_exposure : (string * float) list;
 }
 
-(** Per-position exposure measures at the as-of state (base currency). *)
+(** Per-position exposure measures at the as-of state (base currency).
+    All bumps are central differences and values are in the base currency. *)
 let exposures pricer =
   let k = Market.size pricer.factors in
   let zero = [| Array.make k 0. |] in
@@ -1066,6 +1078,8 @@ let exposures pricer =
   let base = fx0 pricer.book.base_currency in
   let exposure = Array.copy v0 in
   let delta_eq = Array.make pricer.n_pos 0. in
+  let vega = Array.make pricer.n_pos 0. in
+  let gamma = Array.make pricer.n_pos 0. in
   (match pricer.book.options with
   | [] -> ()
   | opts ->
@@ -1080,51 +1094,158 @@ let exposures pricer =
       let bumped = values pricer bumps () in
       List.iteri
         (fun kk (o : option_spec) ->
-          let dv = bumped.(2 * kk).(o.pos) -. bumped.((2 * kk) + 1).(o.pos) in
-          delta_eq.(o.pos) <- dv /. 0.02;
-          exposure.(o.pos) <- delta_eq.(o.pos))
+          let v_up = bumped.(2 * kk).(o.pos) in
+          let v_dn = bumped.((2 * kk) + 1).(o.pos) in
+          delta_eq.(o.pos) <- (v_up -. v_dn) /. 0.02;
+          exposure.(o.pos) <- delta_eq.(o.pos);
+          (* Cash gamma for a 1% spot move:
+             0.5 * (V(S*1.01) - 2*V(S) + V(S*0.99)).
+             This is NOT raw gamma: raw gamma is this / (0.01*S)^2.
+             The spot bumps are log shocks log 1.01 and log 0.99, i.e.
+             exactly S*1.01 and S*0.99. *)
+          gamma.(o.pos) <-
+            0.5 *. (v_up -. (2. *. v0.(o.pos)) +. v_dn))
+        opts;
+      (* Vega: central +/-0.01 (1 vol point) bump of the option sigma via
+         [vol_shift], reported per vol point. [values] floors sigma at 1e-6;
+         sigma < 0.01 would clip the down bump, but realistic option vols are
+         well above that. In surface mode the engine prices with the flat
+         sigma stored on the option spec unless [vol_sigma] is supplied;
+         [exposures] supplies no [vol_sigma], so vega is the sensitivity to
+         that flat sigma used for frozen pricing (a parallel shift of the
+         surface is not applied). *)
+      let underlyings =
+        List.map (fun (o : option_spec) -> o.underlying) opts
+        |> List.sort_uniq String.compare
+      in
+      let shift d =
+        (values pricer zero
+           ~vol_shift:(List.map (fun u -> (u, d)) underlyings)
+           ())
+          .(0)
+      in
+      let vp = shift 0.01 in
+      let vm = shift (-0.01) in
+      List.iter
+        (fun (o : option_spec) ->
+          vega.(o.pos) <- (vp.(o.pos) -. vm.(o.pos)) /. 2.)
         opts);
   List.iter2
     (fun (f : future_spec) f0 ->
       exposure.(f.pos) <- f.contracts *. f0 *. fx0 f.currency /. base)
     pricer.book.futures
     (Array.to_list pricer.fut_f0);
-  let dv01 = Array.make pricer.n_pos 0. in
-  let ytm = Array.make pricer.n_pos Float.nan in
-  let mac = Array.make pricer.n_pos Float.nan in
-  let mod_ytm = Array.make pricer.n_pos Float.nan in
-  let convexity = Array.make pricer.n_pos Float.nan in
-  let convexity_eff = Array.make pricer.n_pos Float.nan in
-  let dy = 0.0001 in
+  let n_pos = pricer.n_pos in
+  let rate_sensitive = Array.make n_pos false in
+  let pos_curves = Array.make n_pos [] in
+  let mark pos cid =
+    rate_sensitive.(pos) <- true;
+    if not (List.mem cid pos_curves.(pos)) then
+      pos_curves.(pos) <- pos_curves.(pos) @ [ cid ]
+  in
+  List.iter (fun (b : bond_spec) -> mark b.pos b.curve) pricer.book.bonds;
   List.iter
-    (fun cid ->
-      let cols =
-        try Market.ir pricer.factors cid
-        with Market.Market_data_error _ -> (
-          match String.split_on_char ':' cid with
-          | [ "SWAP"; ccy ] -> Market.ir pricer.factors ccy
-          | _ -> raise (Market.Market_data_error ("unknown factor IR:" ^ cid)))
-      in
-      let bump_up = Array.make_matrix 1 k 0. in
-      let bump_dn = Array.make_matrix 1 k 0. in
+    (fun (o : option_spec) -> mark o.pos o.discount_curve)
+    pricer.book.options;
+  List.iter
+    (fun (f : future_spec) -> mark f.pos f.discount_curve)
+    pricer.book.futures;
+  List.iter
+    (fun (fwd : fx_forward_spec) ->
+      mark fwd.pos fwd.buy_curve;
+      mark fwd.pos fwd.sell_curve)
+    pricer.book.fx_forwards;
+  let used_curves =
+    Array.fold_left
+      (fun acc cs -> List.fold_left (fun acc c -> c :: acc) acc cs)
+      [] pos_curves
+    |> List.sort_uniq String.compare
+  in
+  let ir_cols cid =
+    try Market.ir pricer.factors cid
+    with Market.Market_data_error _ -> (
+      match String.split_on_char ':' cid with
+      | [ "SWAP"; ccy ] -> Market.ir pricer.factors ccy
+      | _ -> raise (Market.Market_data_error ("unknown factor IR:" ^ cid)))
+  in
+  let cols_by_curve = Array.of_list (List.map ir_cols used_curves) in
+  let theta = Array.make n_pos 0. in
+  let v1 = (values pricer zero ~horizon_days:1 ()).(0) in
+  for p = 0 to n_pos - 1 do
+    if rate_sensitive.(p) then theta.(p) <- v1.(p) -. v0.(p)
+  done;
+  let dv01 = Array.make n_pos 0. in
+  let dv01_by_curve = ref [] in
+  let ytm = Array.make n_pos Float.nan in
+  let mac = Array.make n_pos Float.nan in
+  let mod_ytm = Array.make n_pos Float.nan in
+  let convexity = Array.make n_pos Float.nan in
+  let convexity_eff = Array.make n_pos Float.nan in
+  let dy = 0.0001 in
+  let n_curves = List.length used_curves in
+  let par_rows = Array.make_matrix (2 * n_curves) k 0. in
+  List.iteri
+    (fun ci _cid ->
+      let cols = cols_by_curve.(ci) in
+      let up = par_rows.(2 * ci) and dn = par_rows.((2 * ci) + 1) in
       Array.iter
         (fun j ->
-          bump_up.(0).(j) <- dy;
-          bump_dn.(0).(j) <- -.dy)
-        cols;
-      let b_up = (values pricer bump_up ()).(0) in
-      let b_dn = (values pricer bump_dn ()).(0) in
+          up.(j) <- dy;
+          dn.(j) <- -.dy)
+        cols)
+    used_curves;
+  let par_vals = if n_curves = 0 then [||] else values pricer par_rows () in
+  List.iteri
+    (fun ci cid ->
+      let up = par_vals.(2 * ci) and dn = par_vals.((2 * ci) + 1) in
+      for p = 0 to n_pos - 1 do
+        if List.mem cid pos_curves.(p) then (
+          let d = (dn.(p) -. up.(p)) /. 2. in
+          dv01.(p) <- dv01.(p) +. d;
+          dv01_by_curve := (p, cid, d) :: !dv01_by_curve)
+      done;
       List.iter
         (fun (b : bond_spec) ->
-          if b.curve = cid then (
-            dv01.(b.pos) <- v0.(b.pos) -. b_up.(b.pos);
+          if b.curve = cid then
             let p0 = v0.(b.pos) in
             if Float.is_finite p0 && p0 <> 0. then
               convexity_eff.(b.pos) <-
-                (b_up.(b.pos) +. b_dn.(b.pos) -. 2. *. p0)
-                /. (p0 *. dy *. dy)))
+                (up.(b.pos) +. dn.(b.pos) -. (2. *. p0))
+                /. (p0 *. dy *. dy))
         pricer.book.bonds)
-    (curve_ids pricer.book);
+    used_curves;
+  let dv01_by_curve = List.rev !dv01_by_curve in
+  let n_tenors = List.length Marketdata.tenors in
+  let krd_rows = Array.make_matrix (2 * n_curves * n_tenors) k 0. in
+  List.iteri
+    (fun ci _cid ->
+      let cols = cols_by_curve.(ci) in
+      List.iteri
+        (fun ti _ ->
+          let base_i = ((ci * n_tenors) + ti) * 2 in
+          let j = cols.(ti) in
+          krd_rows.(base_i).(j) <- dy;
+          krd_rows.(base_i + 1).(j) <- -.dy)
+        Marketdata.tenors)
+    used_curves;
+  let krd_vals =
+    if n_curves = 0 then [||] else values pricer krd_rows ()
+  in
+  let krd01 = ref [] in
+  List.iteri
+    (fun ci cid ->
+      List.iteri
+        (fun ti (label, _) ->
+          let base_i = ((ci * n_tenors) + ti) * 2 in
+          let up = krd_vals.(base_i) and dn = krd_vals.(base_i + 1) in
+          for p = 0 to n_pos - 1 do
+            if List.mem cid pos_curves.(p) then
+              let d = (dn.(p) -. up.(p)) /. 2. in
+              krd01 := (p, cid, label, d) :: !krd01
+          done)
+        Marketdata.tenors)
+    used_curves;
+  let krd01 = List.rev !krd01 in
   List.iter
     (fun (b : bond_spec) ->
       let fx_ccy = fx0 b.currency in
@@ -1168,7 +1289,13 @@ let exposures pricer =
     market_value = v0;
     exposure;
     delta_equivalent = delta_eq;
+    vega;
+    gamma;
+    theta;
     dv01;
+    dv01_by_curve;
+    krd01;
+    rate_sensitive;
     ytm;
     mac;
     mod_ytm;

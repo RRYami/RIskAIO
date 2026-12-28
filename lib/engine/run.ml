@@ -1066,11 +1066,26 @@ let exposure_rows pricer (book : Pricing.book) =
   (* cons-accumulate + one rev at the end: (@) per row is quadratic. *)
   let rows = ref [] in
   let push r = rows := r :: !rows in
+  let krd_by_pos = Array.make (Array.length e.market_value) [] in
+  List.iter
+    (fun ((pos, _, _, _) as k) ->
+      krd_by_pos.(pos) <- k :: krd_by_pos.(pos))
+    e.krd01;
+  Array.iteri (fun pos l -> krd_by_pos.(pos) <- List.rev l) krd_by_pos;
   List.iter
     (fun (p : Pricing.position_info) ->
       let key = p.instrument_id and i = p.index in
       let meta =
         [ ("type", `String (Refdata.string_of_inst_type p.inst_type)) ]
+      in
+      let is_option = p.inst_type = Refdata.Listed_option in
+      let is_bond =
+        p.inst_type = Refdata.Gov_bond || p.inst_type = Refdata.Corp_bond
+      in
+      let is_dated =
+        is_option || is_bond
+        || p.inst_type = Refdata.Future
+        || p.inst_type = Refdata.Fx_forward
       in
       push
         {
@@ -1092,7 +1107,7 @@ let exposure_rows pricer (book : Pricing.book) =
           value = e.exposure.(i);
           value_currency = Some base;
         };
-      if p.inst_type = Refdata.Listed_option then
+      if is_option then (
         push
           {
             view = "exposures";
@@ -1103,7 +1118,38 @@ let exposure_rows pricer (book : Pricing.book) =
             value = e.delta_equivalent.(i);
             value_currency = Some base;
           };
-      if e.dv01.(i) <> 0. then (
+        push
+          {
+            view = "exposures";
+            dimension = Some "position";
+            key = Some key;
+            measure = "vega";
+            slice = meta;
+            value = e.vega.(i);
+            value_currency = Some base;
+          };
+        push
+          {
+            view = "exposures";
+            dimension = Some "position";
+            key = Some key;
+            measure = "gamma";
+            slice = meta;
+            value = e.gamma.(i);
+            value_currency = Some base;
+          });
+      if is_dated then
+        push
+          {
+            view = "exposures";
+            dimension = Some "position";
+            key = Some key;
+            measure = "theta";
+            slice = meta;
+            value = e.theta.(i);
+            value_currency = Some base;
+          };
+      if e.rate_sensitive.(i) then (
         let mv = e.market_value.(i) in
         push
           {
@@ -1115,17 +1161,33 @@ let exposure_rows pricer (book : Pricing.book) =
             value = e.dv01.(i);
             value_currency = Some base;
           };
-        push
-          {
-            view = "exposures";
-            dimension = Some "position";
-            key = Some key;
-            measure = "mod_duration";
-            slice = meta;
-            value = (if mv = 0. then 0. else e.dv01.(i) *. 10_000. /. mv);
-            value_currency = None;
-          });
-      if p.inst_type = Refdata.Gov_bond || p.inst_type = Refdata.Corp_bond then (
+        if is_bond && e.dv01.(i) <> 0. then
+          push
+            {
+              view = "exposures";
+              dimension = Some "position";
+              key = Some key;
+              measure = "mod_duration";
+              slice = meta;
+              value = (if mv = 0. then 0. else e.dv01.(i) *. 10_000. /. mv);
+              value_currency = None;
+            };
+        List.iter
+          (fun (_, curve, tenor, value) ->
+            push
+              {
+                view = "exposures";
+                dimension = Some "position";
+                key = Some key;
+                measure = "krd01";
+                slice =
+                  meta
+                  @ [ ("curve", `String curve); ("tenor", `String tenor) ];
+                value;
+                value_currency = Some base;
+              })
+          krd_by_pos.(i));
+      if is_bond then (
         let put measure value =
           if Float.is_finite value then
             push
@@ -1173,6 +1235,8 @@ let exposure_rows pricer (book : Pricing.book) =
   tot "gross" (Array.fold_left (fun a v -> a +. abs_float v) 0. e.exposure);
   tot "net" (Array.fold_left ( +. ) 0. e.exposure);
   tot "dv01" (Array.fold_left ( +. ) 0. e.dv01);
+  tot "vega" (Array.fold_left ( +. ) 0. e.vega);
+  tot "theta" (Array.fold_left ( +. ) 0. e.theta);
   List.rev !rows
 
 (* --- entry point --- *)
