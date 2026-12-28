@@ -479,8 +479,9 @@ let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
                 | None -> o.Pricing.sigma
                 | Some u_arr -> (
                     let t_rem =
-                      float_of_int (Int.max (o.Pricing.days_to_expiry - h) 0)
-                      /. 252.
+                      Pricing.time_to_expiry
+                        ~as_of:pricer.Pricing.state.Market.as_of
+                        ~expiry:o.Pricing.expiry h
                     in
                     if t_rem <= 0. then o.Pricing.sigma
                     else

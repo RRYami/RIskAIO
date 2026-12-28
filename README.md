@@ -141,6 +141,25 @@ European Black 1.37 µs/eval, American BS-2002 ~108 µs/eval single-domain
   `mod_duration_ytm`, `convexity` (periodic), `convexity_eff` (`±1bp` double
   bump), alongside existing `dv01`/`mod_duration` (effective).
 
+## Time-basis convention (D8)
+
+One Act/365 calendar-time `t` per instrument path, with horizon ageing in
+TARGET2 business days (`as_of` moves `h` business days forward):
+
+* **Listed options and futures**: `t = max 0 (ordinal(expiry) -
+  ordinal(as_of + h business days)) / 365`, used consistently for variance
+  (Black-Scholes / SSVI surface lookup), discounting and carry/forward. The
+  aged valuation date is `as_of + h TARGET2 business days`; previously time
+  to expiry was business days / 252.
+* **Bonds** retain Act/365 cashflow times; **FX forwards** retain Act/365 to
+  settlement; the **bond roll** ages cashflows by Act/365 calendar days
+  elapsed.
+* `Day_count` (`lib/core/day_count.ml`) is the day-count seam: default
+  `Act_365`, with registry-based string parsing (`ACT/365`, `Act/365`,
+  `act_365`, `actual/365` → canonical `ACT/365`). Future conventions
+  (`Act_360`, `Act_Act`, `Thirty_360`, `Bus_252`) are added as constructors,
+  registry rows, and match branches without changing callers.
+
 ## Design notes
 
 * **Money is exact at the boundary, float64 in the core.** `Money.t` holds an

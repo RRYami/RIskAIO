@@ -213,9 +213,7 @@ let test_european_vega () =
   let book, _state, _factors, pricer = euro_options_book () in
   let e = Pricing.exposures pricer in
   let expiry = Calendar.of_string "2027-09-22" in
-  let t =
-    float_of_int (Calendar.business_days_between as_of expiry) /. 252.
-  in
+  let t = Day_count.year_fraction as_of expiry in
   let r = curve_rate "GOV:EA_AAA:EUR" t in
   let expected =
     analytic_vega ~s:100. ~k:100. ~t ~r ~q:0.01 ~sigma:0.25 ~contracts:100.
@@ -257,9 +255,7 @@ let test_european_gamma () =
   let book, _state, _factors, pricer = euro_options_book () in
   let e = Pricing.exposures pricer in
   let expiry = Calendar.of_string "2027-09-22" in
-  let t =
-    float_of_int (Calendar.business_days_between as_of expiry) /. 252.
-  in
+  let t = Day_count.year_fraction as_of expiry in
   let r = curve_rate "GOV:EA_AAA:EUR" t in
   let expected =
     analytic_cash_gamma ~s:100. ~k:100. ~t ~r ~q:0.01 ~sigma:0.25
@@ -388,8 +384,7 @@ let test_futures_dv01 () =
     | _ -> Alcotest.fail "expected one future"
   in
   let t =
-    float_of_int (Calendar.business_days_between as_of (Calendar.of_string "2027-12-17"))
-    /. 252.
+    Day_count.year_fraction as_of (Calendar.of_string "2027-12-17")
   in
   let r = curve_rate "GOV:EA_AAA:EUR" t in
   let f0 = 100. *. exp ((r -. 0.01) *. t) in
