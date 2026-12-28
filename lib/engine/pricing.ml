@@ -349,6 +349,26 @@ let state_find what m k =
   | None -> raise (Spec_error ("no " ^ what ^ " for " ^ k))
   | Some v -> v
 
+let ccy_eq a b = String.equal (String.trim a) (String.trim b)
+
+let require_iso_currency ~what ~instrument ccy =
+  if not (Currencies.is_iso_currency (Some (String.trim ccy))) then
+    raise
+      (Spec_error
+         (Printf.sprintf "%s %s has non-ISO currency %S (expected ISO 4217)"
+            what instrument ccy))
+
+let check_price_row_currency (state : Market.market_state) ~instrument ~ccy =
+  match List.assoc_opt instrument state.Market.price_ccy with
+  | Some pccy when not (ccy_eq pccy ccy) ->
+      raise
+        (Spec_error
+           (Printf.sprintf
+              "price-row currency %S differs from instrument currency %S \
+               (instrument %s)"
+              pccy ccy instrument))
+  | _ -> ()
+
 let add_spec (book : book) pos (inst : Refdata.instrument_record)
     (under : Refdata.instrument_record option) qty (state : Market.market_state)
     =
@@ -501,6 +521,9 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
       raise (Spec_error ("settled on " ^ Calendar.to_string settle));
     let buy_ccy = term_string t "buy_currency" in
     let sell_ccy = term_string t "sell_currency" in
+    require_iso_currency ~what:"FX forward buy_currency" ~instrument:key buy_ccy;
+    require_iso_currency ~what:"FX forward sell_currency" ~instrument:key
+      sell_ccy;
     let buy_curve =
       resolve_curve state ~role_label:"risk-free"
         ~role:Curve_policy.Risk_free_proxy ~ccy:buy_ccy ~country:"" ~rating:""
@@ -580,6 +603,25 @@ let build_book (holdings : Holdings.holding_row list)
             let issuer, sector, country = dims inst under in
             let pos = List.length !book.positions in
             try
+              require_iso_currency ~what:"instrument"
+                ~instrument:inst.instrument_id inst.currency;
+              (match under with
+              | Some (u : Refdata.instrument_record) ->
+                  require_iso_currency ~what:"underlying instrument"
+                    ~instrument:u.instrument_id u.currency;
+                  check_price_row_currency state ~instrument:u.instrument_id
+                    ~ccy:u.currency
+              | None -> ());
+              check_price_row_currency state ~instrument:inst.instrument_id
+                ~ccy:inst.currency;
+              let hccy = String.trim row.currency in
+              if hccy <> "" && not (ccy_eq row.currency inst.currency) then
+                raise
+                  (Spec_error
+                     (Printf.sprintf
+                        "holding currency %S differs from instrument currency \
+                         %S"
+                        row.currency inst.currency));
               let nb = add_spec !book pos inst under qty state in
               book := nb;
               let portfolio =
