@@ -50,6 +50,6 @@ echo "==> Building OCaml DB smoke executable"
 # shellcheck disable=SC2086
 $dune_cmd build bin/db_smoke.exe
 
-echo "==> Running OCaml engine against live TimescaleDB"
+echo "==> Running OCaml engine against live TimescaleDB (market data + stress scenario round trip)"
 # shellcheck disable=SC2086
 exec $dune_cmd exec bin/db_smoke.exe -- --db-url "$DATABASE_URL"

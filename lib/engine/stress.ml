@@ -148,6 +148,101 @@ type scenario = {
   window : (Calendar.date * Calendar.date) option;  (** S2 inclusive window *)
 }
 
+type scenario_def_row = {
+  scenario_id : string;
+  version : int;
+  label : string;
+  narrative : string;
+  kind : string;
+  horizon_days : int;
+  status : string;
+}
+(** Row shapes of [stress_scenario_def] / [stress_scenario_shock]
+    ([db/stress.sql]) for the pure DB scenario mapper. *)
+
+type scenario_shock_row = {
+  scenario_id : string;
+  version : int;
+  factor_id : string;
+  factor_spec_version : string;
+  shock_value : float;
+  unit : string;
+}
+
+(** Pure mapper from DB scenario rows to {!scenario} values. By default only
+    [status = "approved"] rows are considered and, per [scenario_id], only the
+    latest version. Draft rows are included only when [include_drafts] is set.
+    [historical] (no window table exists), [reverse] (deferred) and unknown
+    kinds are rejected with a {!Stress_error} naming the scenario and kind. DB
+    [horizon_days] must be >= 1 and is preserved so the scenario ages by it
+    (D6). Shocks are normalised through {!normalise_units} (D7). *)
+let scenario_of_rows ?(specs = []) ?(include_drafts = false) defs shocks =
+  let status_allowed (d : scenario_def_row) =
+    match d.status with
+    | "approved" -> true
+    | "draft" -> include_drafts
+    | s ->
+        err
+          "stress: scenario %s has unknown status %S (expected approved or \
+           draft)"
+          d.scenario_id s
+  in
+  let chosen = Hashtbl.create 16 in
+  List.iter
+    (fun (d : scenario_def_row) ->
+      if status_allowed d then
+        match Hashtbl.find_opt chosen d.scenario_id with
+        | Some (prev : scenario_def_row) when prev.version >= d.version -> ()
+        | _ -> Hashtbl.replace chosen d.scenario_id d)
+    defs;
+  let selected =
+    Hashtbl.to_seq_values chosen
+    |> List.of_seq
+    |> List.sort (fun (a : scenario_def_row) (b : scenario_def_row) ->
+           String.compare a.scenario_id b.scenario_id)
+  in
+  List.map
+    (fun (d : scenario_def_row) ->
+      let kind =
+        match d.kind with
+        | "hypothetical" -> Hypothetical
+        | "historical" ->
+            err
+              "stress: scenario %s has unsupported kind %S (no historical \
+               window table exists)"
+              d.scenario_id d.kind
+        | "reverse" ->
+            err
+              "stress: scenario %s has unsupported kind %S (reverse stress is \
+               deferred)"
+              d.scenario_id d.kind
+        | k ->
+            err
+              "stress: scenario %s has unknown kind %S (expected hypothetical)"
+              d.scenario_id k
+      in
+      if d.horizon_days < 1 then
+        err "stress: scenario %s has invalid horizon_days %d (must be >= 1)"
+          d.scenario_id d.horizon_days;
+      let raw_shocks =
+        shocks
+        |> List.filter (fun (s : scenario_shock_row) ->
+               String.equal s.scenario_id d.scenario_id && s.version = d.version)
+        |> List.sort (fun (a : scenario_shock_row) (b : scenario_shock_row) ->
+               String.compare a.factor_id b.factor_id)
+        |> List.map (fun (s : scenario_shock_row) ->
+               { factor_id = s.factor_id; value = s.shock_value; unit = s.unit })
+      in
+      {
+        id = d.scenario_id;
+        label = d.label;
+        kind;
+        horizon_days = d.horizon_days;
+        shocks = normalise_units ~specs raw_shocks;
+        window = None;
+      })
+    selected
+
 type generated = {
   dz : float array;  (** scaled-Z coordinates *)
   dx : float array;  (** full shock vector, original units, hierarchy order *)
