@@ -830,6 +830,7 @@ let ws_test_pricer npos =
     {
       Market.as_of = date;
       prices = [];
+      price_ccy = [];
       fx = [];
       curves = [];
       vols = [];

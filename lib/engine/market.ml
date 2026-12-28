@@ -61,6 +61,8 @@ let interp_weights times = interp_weights_with default_interpolation times
 type market_state = {
   as_of : Calendar.date;
   prices : (string * float) list;
+  price_ccy : (string * string) list;
+      (** instrument_id -> price-row currency *)
   fx : (string * float) list;  (** EUR per unit; EUR = 1 *)
   curves : (string * float array) list;  (** curve_id -> zero rates on grid *)
   vols : (string * float) list;
@@ -70,13 +72,21 @@ type market_state = {
 }
 
 let market_state (b : Marketdata.bundle) as_of =
-  let prices =
-    List.filter_map
-      (fun (r : Marketdata.price_row) ->
-        if Calendar.equal r.date as_of then
-          Some (r.instrument_id, Money.float_of r.close)
-        else None)
+  let price_rows =
+    List.filter
+      (fun (r : Marketdata.price_row) -> Calendar.equal r.date as_of)
       b.prices
+  in
+  let prices =
+    List.map
+      (fun (r : Marketdata.price_row) ->
+        (r.instrument_id, Money.float_of r.close))
+      price_rows
+  in
+  let price_ccy =
+    List.map
+      (fun (r : Marketdata.price_row) -> (r.instrument_id, r.currency))
+      price_rows
   in
   let fx =
     List.filter_map
@@ -146,7 +156,7 @@ let market_state (b : Marketdata.bundle) as_of =
       (fun (r : Marketdata.dividend_row) -> (r.instrument_id, r.dividend_yield))
       b.dividends
   in
-  { as_of; prices; fx; curves; vols; spreads; dividends }
+  { as_of; prices; price_ccy; fx; curves; vols; spreads; dividends }
 
 (** One negative instantaneous-forward observation on the as-of curve grid.
     [side] is ["left"] / ["right"] for one-sided knot slopes (flat
