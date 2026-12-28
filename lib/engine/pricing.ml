@@ -84,6 +84,55 @@ type future_spec = {
   discount_curve : string;  (** resolved risk-free proxy (CP1) *)
 }
 
+(** Bond analytics YTM conventions (decision D10). [Act_365] is the default
+    and preserves the legacy periodic formula; [Act_act_icma] discounts the
+    fractional first period by compounding. The variant and registry mirror
+    {!Day_count}: accepted aliases map to a canonical convention and unknown
+    strings never guess. *)
+type ytm_convention = Act_365 | Act_act_icma
+
+let default_ytm_convention = Act_365
+
+(** Accepted aliases -> canonical convention. Canonical names are printed by
+    {!string_of_ytm_convention}. *)
+let ytm_convention_registry : (string list * ytm_convention) list =
+  [
+    ( [ "ACT/365"; "Act/365"; "act_365"; "actual/365"; "ACT_365" ],
+      Act_365 );
+    ( [
+        "ACT/ACT ICMA";
+        "Act/Act ICMA";
+        "act_act_icma";
+        "actual/actual icma";
+        "ACT/ACT-ICMA";
+        "ICMA";
+      ],
+      Act_act_icma );
+  ]
+
+let accepted_ytm_conventions =
+  List.concat_map (fun (aliases, _) -> aliases) ytm_convention_registry
+
+(** Parse a YTM convention from the registry; unknown strings raise
+    [Invalid_argument] listing the accepted aliases (never guessed). *)
+let ytm_convention_of_string s =
+  match
+    List.find_opt
+      (fun (aliases, _) -> List.exists (String.equal s) aliases)
+      ytm_convention_registry
+  with
+  | Some (_, c) -> c
+  | None ->
+      invalid_arg
+        (Printf.sprintf
+           "pricing: unknown YTM convention %S (accepted names: %s)" s
+           (String.concat ", " accepted_ytm_conventions))
+
+(** Canonical name. *)
+let string_of_ytm_convention = function
+  | Act_365 -> "ACT/365"
+  | Act_act_icma -> "ACT/ACT ICMA"
+
 type bond_spec = {
   pos : int;
   times : float array;
@@ -93,6 +142,8 @@ type bond_spec = {
   currency : string;  (** for FX conversion *)
   curve : string;  (** curve_id: GOV:.. / ISSUER:.. / RATING:.. *)
   freq : int;  (** coupon_frequency, for periodic YTM *)
+  accrued_per_unit : float;  (** accrued interest per unit par at as_of *)
+  icma_w : float;  (** fractional first coupon period for Act/Act ICMA *)
 }
 
 type fx_forward_spec = {
@@ -280,8 +331,13 @@ let add_months (d : Calendar.date) months =
   in
   try_day [ d.d; 30; 29; 28 ]
 
-(** Future cashflows per unit par: equal coupons + redemption. *)
-let bond_cashflows terms as_of =
+(** Future cashflow schedule per unit par: equal coupons + redemption. Returns
+    (times, cfs, future coupon dates ascending, prev_coupon_date) where
+    [prev_coupon_date] is the latest schedule date <= [as_of], i.e. the start
+    of the current coupon period [prev_coupon_date, next_coupon_date].
+    Odd coupon stubs (short/long first or last periods) and settlement lag are
+    out of scope for v1. *)
+let bond_schedule terms as_of =
   let maturity = Calendar.of_string (term_string terms "maturity") in
   if Calendar.compare maturity as_of <= 0 then
     raise (Spec_error ("bond matured on " ^ Calendar.to_string maturity));
@@ -304,15 +360,21 @@ let bond_cashflows terms as_of =
   let step = 12 / freq in
   let dates = ref [] in
   let k = ref 0 in
+  let prev_coupon = ref None in
   let go = ref true in
   while !go do
     let d = add_months maturity (-(!k * step)) in
     if Calendar.compare d as_of > 0 then (
       dates := d :: !dates;
       incr k)
-    else go := false
+    else (
+      prev_coupon := Some d;
+      go := false)
   done;
   let dates = !dates in
+  let prev_coupon_date =
+    match !prev_coupon with Some d -> d | None -> assert false
+  in
   let times =
     Array.of_list
       (List.map
@@ -324,7 +386,62 @@ let bond_cashflows terms as_of =
   let n = List.length dates in
   let cfs = Array.make n coupon in
   cfs.(n - 1) <- cfs.(n - 1) +. 1.;
+  (times, cfs, dates, prev_coupon_date)
+
+(** Future cashflows per unit par: equal coupons + redemption. *)
+let bond_cashflows terms as_of =
+  let times, cfs, _, _ = bond_schedule terms as_of in
   (times, cfs)
+
+(* --- accrued interest / clean value (D10) ---
+   Accrued interest per unit par at [as_of]:
+     AI = c_period * (days since previous coupon) / (days in current coupon
+          period)
+   where c_period = coupon_rate / coupon_frequency and days are calendar-day
+   ordinal differences. AI = 0 on a coupon date and for zero-coupon bonds.
+   Scope (v1): odd coupon stubs (short/long first or last periods) and
+   settlement lag (valuation at trade date; reference data has no settlement
+   date) are out of scope. *)
+
+let accrued_per_unit_from_schedule terms ~as_of ~dates ~prev_coupon_date =
+  let freq = term_int terms "coupon_frequency" in
+  let coupon = term_float terms "coupon_rate" /. float_of_int freq in
+  match dates with
+  | [] -> 0.
+  | next :: _ ->
+      let period_days =
+        Calendar.to_ordinal next - Calendar.to_ordinal prev_coupon_date
+      in
+      if coupon = 0. || period_days <= 0 then 0.
+      else
+        let elapsed_days =
+          Calendar.to_ordinal as_of - Calendar.to_ordinal prev_coupon_date
+        in
+        coupon *. float_of_int elapsed_days /. float_of_int period_days
+
+let icma_w_from_schedule ~as_of ~dates ~prev_coupon_date =
+  match dates with
+  | [] -> 1.
+  | next :: _ ->
+      let period_days =
+        Calendar.to_ordinal next - Calendar.to_ordinal prev_coupon_date
+      in
+      if period_days <= 0 then 1.
+      else
+        float_of_int (Calendar.to_ordinal next - Calendar.to_ordinal as_of)
+        /. float_of_int period_days
+
+(** Accrued interest per unit par at [as_of]. *)
+let bond_accrued terms as_of =
+  let _times, _cfs, dates, prev_coupon_date = bond_schedule terms as_of in
+  accrued_per_unit_from_schedule terms ~as_of ~dates ~prev_coupon_date
+
+(** Act/Act ICMA fractional first coupon period w at [as_of]: days from as_of to
+    the next coupon over days in the current coupon period; 1 on a coupon
+    date. *)
+let bond_icma_w terms as_of =
+  let _times, _cfs, dates, prev_coupon_date = bond_schedule terms as_of in
+  icma_w_from_schedule ~as_of ~dates ~prev_coupon_date
 
 (** (issuer, sector, country); derivatives inherit their underlying's
     dimensions. *)
@@ -498,8 +615,15 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
     let spread =
       match List.assoc_opt key state.spreads with Some s -> s | None -> 0.
     in
-    let times, cfs = bond_cashflows t state.as_of in
+    let times, cfs, dates, prev_coupon_date = bond_schedule t state.as_of in
     let freq = term_int t "coupon_frequency" in
+    let accrued_per_unit =
+      accrued_per_unit_from_schedule t ~as_of:state.as_of ~dates
+        ~prev_coupon_date
+    in
+    let icma_w =
+      icma_w_from_schedule ~as_of:state.as_of ~dates ~prev_coupon_date
+    in
     let spec =
       {
         pos;
@@ -510,6 +634,8 @@ let add_spec (book : book) pos (inst : Refdata.instrument_record)
         currency = inst.currency;
         curve;
         freq;
+        accrued_per_unit;
+        icma_w;
       }
     in
     { book with bonds = book.bonds @ [ spec ] })
@@ -1046,27 +1172,59 @@ let base_values pricer =
   (values pricer [| Array.make k 0. |] ()).(0)
 
 (** Bond analytics (YTM family), periodic with coupon frequency m.
-    Price per unit par at yield y: Σ CF/(1+y/m)^(m·t), t=Actual/365.
-    YTM solves periodic price = engine local PV (continuous curve+spread).
-    Mac/Mod/Convexity are YTM-weighted; effective convexity is bump-based. *)
 
-let bond_price_at_y times cfs m y =
+    Two yield conventions:
+    - [Act_365] (default, legacy formula unchanged): price per unit par at
+      yield y is Σ CF/(1+y/m)^(m·t) with t = Actual/365.
+    - [Act_act_icma]: price per unit par is Σ CF_i/(1+y/m)^(w + k_i), where
+      k_i = i for the i-th remaining coupon (0-based, ascending dates) and
+      w = (days from as_of to next coupon)/(days in current coupon period);
+      on a coupon date w = 1.
+
+    YTM solves periodic price = engine local PV (continuous curve+spread).
+    Mac/Mod/Convexity are YTM-weighted with the default Act/365 convention;
+    effective convexity is bump-based. *)
+
+let bond_price_at_y ?(convention = default_ytm_convention) ?(icma_w = 1.) times
+    cfs m y =
   let base = 1. +. y /. float_of_int m in
   if base <= 0. then Float.infinity
   else
     let s = ref 0. in
     for i = 0 to Array.length times - 1 do
-      s :=
-        !s +. cfs.(i) /. (base ** (float_of_int m *. times.(i)))
+      let exponent =
+        match convention with
+        | Act_365 -> float_of_int m *. times.(i)
+        | Act_act_icma -> icma_w +. float_of_int i
+      in
+      s := !s +. (cfs.(i) /. (base ** exponent))
     done;
     !s
 
-let bond_ytm times cfs m target =
+let bond_ytm ?(convention = default_ytm_convention) ?(icma_w = 1.) times cfs m
+    target =
   if not (Float.is_finite target && target > 0.) then Float.nan
   else if Array.length times = 0 then Float.nan
   else
-    let f y = bond_price_at_y times cfs m y -. target in
-    let lo = -.float_of_int m +. 1e-6 and hi = ref 10. in
+    let f y = bond_price_at_y ~convention ~icma_w times cfs m y -. target in
+    let lo =
+      match convention with
+      | Act_365 -> -.float_of_int m +. 1e-6
+      | Act_act_icma ->
+          (* Keep the same lower bound when its price is finite; for long
+             schedules the base near [-m] underflows compound powers, so pull
+             the bound up just enough for (1 + y/m)^max_exp to stay finite. *)
+          let base_lo = -.float_of_int m +. 1e-6 in
+          let max_exp =
+            icma_w +. float_of_int (Array.length times - 1)
+          in
+          if max_exp <= 0. then base_lo
+          else
+            let base_min = exp (-250. *. log 10. /. max_exp) in
+            Float.max base_lo
+              (float_of_int m *. (base_min -. 1.))
+    in
+    let hi = ref 10. in
     let flo = f lo in
     if not (flo > 0.) then Float.nan
     else (
@@ -1115,7 +1273,13 @@ type exposures = {
       (** pos, curve_id, tenor label, central key-rate DV01 *)
   rate_sensitive : bool array;
       (** bonds, options, futures, FX forwards *)
+  clean_value : float array;
+      (** bonds only: dirty - accrued in base currency; NaN elsewhere *)
+  accrued : float array;
+      (** bonds only: accrued interest in base currency; NaN elsewhere *)
   ytm : float array;
+  ytm_act_act_icma : float array;
+      (** bonds only: Act/Act ICMA YTM (reported ytm stays Act/365) *)
   mac : float array;
   mod_ytm : float array;
   convexity : float array;
@@ -1232,7 +1396,10 @@ let exposures pricer =
   done;
   let dv01 = Array.make n_pos 0. in
   let dv01_by_curve = ref [] in
+  let clean_value = Array.make n_pos Float.nan in
+  let accrued = Array.make n_pos Float.nan in
   let ytm = Array.make n_pos Float.nan in
+  let ytm_act_act_icma = Array.make n_pos Float.nan in
   let mac = Array.make n_pos Float.nan in
   let mod_ytm = Array.make n_pos Float.nan in
   let convexity = Array.make n_pos Float.nan in
@@ -1305,10 +1472,19 @@ let exposures pricer =
   List.iter
     (fun (b : bond_spec) ->
       let fx_ccy = fx0 b.currency in
+      let accrued_base =
+        if fx_ccy = 0. then 0.
+        else b.accrued_per_unit *. b.face *. fx_ccy /. base
+      in
+      accrued.(b.pos) <- accrued_base;
+      clean_value.(b.pos) <- v0.(b.pos) -. accrued_base;
       if b.face <> 0. && fx_ccy <> 0. then (
         let target = v0.(b.pos) *. base /. (b.face *. fx_ccy) in
         let y = bond_ytm b.times b.cashflows b.freq target in
         ytm.(b.pos) <- y;
+        ytm_act_act_icma.(b.pos) <-
+          bond_ytm ~convention:Act_act_icma ~icma_w:b.icma_w b.times
+            b.cashflows b.freq target;
         let macv, modv, convv = bond_mac_mod_conv b.times b.cashflows b.freq y in
         mac.(b.pos) <- macv;
         mod_ytm.(b.pos) <- modv;
@@ -1352,7 +1528,10 @@ let exposures pricer =
     dv01_by_curve;
     krd01;
     rate_sensitive;
+    clean_value;
+    accrued;
     ytm;
+    ytm_act_act_icma;
     mac;
     mod_ytm;
     convexity;

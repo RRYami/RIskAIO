@@ -1189,6 +1189,26 @@ let exposure_rows pricer (book : Pricing.book) =
               })
           krd_by_pos.(i));
       if is_bond then (
+        push
+          {
+            view = "exposures";
+            dimension = Some "position";
+            key = Some key;
+            measure = "clean_value";
+            slice = meta;
+            value = e.clean_value.(i);
+            value_currency = Some base;
+          };
+        push
+          {
+            view = "exposures";
+            dimension = Some "position";
+            key = Some key;
+            measure = "accrued";
+            slice = meta;
+            value = e.accrued.(i);
+            value_currency = Some base;
+          };
         let put measure value =
           if Float.is_finite value then
             push
