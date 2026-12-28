@@ -401,7 +401,7 @@ let stress_scenario_roundtrip (url : string) =
              expected 7"
             scenario_id sc.horizon_days;
         check_shock sc factor_rate 0.025;
-        check_shock sc factor_eq 0.05
+        check_shock sc factor_eq 0.09
     | None ->
         failf "draft stress scenario %s not loaded with include_drafts"
           scenario_id);
