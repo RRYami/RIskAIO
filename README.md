@@ -140,6 +140,24 @@ European Black 1.37 µs/eval, American BS-2002 ~108 µs/eval single-domain
 * Exposures add `ytm` (periodic `m=freq`, Brent `1e-12`), `mac_duration`,
   `mod_duration_ytm`, `convexity` (periodic), `convexity_eff` (`±1bp` double
   bump), alongside existing `dv01`/`mod_duration` (effective).
+* Bond model value stays the **dirty** price (PV of remaining cashflows,
+  including the next coupon in full). Exposures add per-position `clean_value`
+  and `accrued` in base currency, with `clean = dirty - accrued`:
+  `AI_per_unit = c_period × days_since_prev / period_days` where
+  `c_period = coupon_rate / coupon_frequency` and days are calendar-day ordinal
+  differences; `AI = 0` on a coupon date and for zero-coupon bonds. Position
+  accrued scales with face (`qty × par_value`) and FX, so shorts carry negative
+  accrued. Exposure rows emit both measures for bonds even when accrued is 0.
+* The YTM family defaults to `Act_365` (legacy formula unchanged). An optional
+  `Act_act_icma` convention (registry aliases via `ytm_convention_of_string`)
+  discounts with `(1 + y/m)^(w + k_i)`, where `w` is the fraction of the
+  current coupon period remaining from `as_of` and `k_i = i` for the `i`-th
+  remaining coupon; on a coupon date `w = 1`. `exposures.ytm`/duration/
+  convexity keep using `Act_365`; `exposures.ytm_act_act_icma` is available
+  separately.
+* Out of scope for v1: odd coupon stubs (short/long first or last periods) and
+  settlement lag (valuation at trade date; reference data has no settlement
+  date).
 
 ## Time-basis convention (D8)
 
