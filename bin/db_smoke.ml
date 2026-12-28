@@ -200,6 +200,39 @@ let derivative_checks (bundle : Marketdata.bundle) as_of =
       if not (Float.is_finite v) then
         failf "derivative base value[%d] is not finite (%.17g)" i v)
     dvals;
+  let dexpo = Pricing.exposures dpricer in
+  Array.iteri
+    (fun i _ ->
+      List.iter
+        (fun (name, arr) ->
+          let x = arr.(i) in
+          if not (Float.is_finite x) then
+            failf "derivative exposure %s[%d] is not finite (%.17g)" name i x)
+        [
+          ("market_value", dexpo.Pricing.market_value);
+          ("exposure", dexpo.Pricing.exposure);
+          ("delta_equivalent", dexpo.Pricing.delta_equivalent);
+          ("vega", dexpo.Pricing.vega);
+          ("gamma", dexpo.Pricing.gamma);
+          ("theta", dexpo.Pricing.theta);
+          ("dv01", dexpo.Pricing.dv01);
+        ])
+    dvals;
+  List.iter
+    (fun (_, _, v) ->
+      if not (Float.is_finite v) then
+        failf "derivative dv01_by_curve value is not finite (%.17g)" v)
+    dexpo.Pricing.dv01_by_curve;
+  List.iter
+    (fun (_, _, _, v) ->
+      if not (Float.is_finite v) then
+        failf "derivative krd01 value is not finite (%.17g)" v)
+    dexpo.Pricing.krd01;
+  List.iter
+    (fun (ccy, v) ->
+      if not (Float.is_finite v) then
+        failf "derivative fx_exposure %s is not finite (%.17g)" ccy v)
+    dexpo.Pricing.fx_exposure;
   let label_of_pos i =
     match
       List.find_opt
@@ -215,6 +248,15 @@ let derivative_checks (bundle : Marketdata.bundle) as_of =
           (fun i v -> Printf.sprintf "%s=%.6f" (label_of_pos i) v)
           dvals)
     |> String.concat ", ");
+  (match dbook.Pricing.options with
+  | [ (o : Pricing.option_spec) ] ->
+      let vg = dexpo.Pricing.vega.(o.Pricing.pos) in
+      if not (Float.is_finite vg) then
+        failf "RIS12_OPT_EUR vega is not finite (%.17g)" vg;
+      if not (vg > 0.) then
+        failf "RIS12_OPT_EUR vega should be > 0, got %.17g" vg;
+      Printf.printf "derivative exposures: RIS12_OPT_EUR vega=%.6f\n%!" vg
+  | _ -> failf "expected one derivative option for vega check");
   let check_negative label ~call_put ~style ~expiry expected =
     let neg_inst =
       instrument "RIS12_NEG_OPT" Refdata.Listed_option "EUR"
@@ -441,6 +483,33 @@ let run () =
     base_values;
   if not (!nav > 0. && Float.is_finite !nav) then
     failf "total NAV is not finite positive (%.17g)" !nav;
+  let bexpo = Pricing.exposures pricer in
+  let max_rel = ref 0. in
+  List.iter
+    (fun (b : Pricing.bond_spec) ->
+      let krd_sum =
+        List.fold_left
+          (fun acc (pos, _, _, v) ->
+            if pos = b.Pricing.pos then acc +. v else acc)
+          0. bexpo.Pricing.krd01
+      in
+      let dv01 = bexpo.Pricing.dv01.(b.Pricing.pos) in
+      let diff = abs_float (krd_sum -. dv01) in
+      let tol = Float.max (1e-6 *. abs_float dv01) 1e-9 in
+      if not (diff <= tol) then
+        failf
+          "bond position %d: sum krd01 %.17g != dv01 %.17g (diff %.3g > \
+           tol %.3g)"
+          b.Pricing.pos krd_sum dv01 diff tol;
+      let rel =
+        if abs_float dv01 > 1e-12 then diff /. abs_float dv01 else 0.
+      in
+      if rel > !max_rel then max_rel := rel)
+    book.Pricing.bonds;
+  Printf.printf
+    "bond exposures: %d bonds, sum krd01 ~= dv01 (max rel err %.3e)\n%!"
+    (List.length book.Pricing.bonds)
+    !max_rel;
   let history = factors.Market.history in
   let n_scen = Array.length history in
   if n_scen < 1 then failf "no historical scenarios built from the bundle";
