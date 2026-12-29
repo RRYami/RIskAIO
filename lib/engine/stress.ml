@@ -102,23 +102,41 @@ let factor_family_of_id id =
   then Some Return_factor
   else None
 
+let find_spec specs factor_id =
+  let find specs =
+    List.find_opt
+      (fun (spec : Factors.factor_spec) -> String.equal spec.id factor_id)
+      specs
+  in
+  match find specs with
+  | Some spec -> Some spec
+  | None -> find Factors.mvp_specs
+
 (** Convert a shock's unit to decimal factor units. Native units pass through
-    unchanged; non-native units require a matching factor family. *)
+    unchanged except [simple_return] on a log-return factor, which is converted
+    with [log1p]; non-native percent shocks on log-return factors likewise map
+    to [log1p]. Non-native units require a matching factor family. Return
+    conventions are looked up in [specs], falling back to {!Factors.mvp_specs}
+    by factor id when the caller supplies no specs (e.g. DB-loaded scenarios). *)
 let normalise_units ?(specs = []) shocks =
   List.map
     (fun (s : macro_shock) ->
       let unit = shock_unit_of_string s.unit in
+      let spec = find_spec specs s.factor_id in
+      let is_log_return =
+        match spec with
+        | Some (s : Factors.factor_spec) -> s.ret_type = Factors.Log_return
+        | None -> false
+      in
       let out value = { s with value; unit = "decimal" } in
       match unit with
-      | Native -> out s.value
+      | Native ->
+          if String.equal s.unit "simple_return" && is_log_return then
+            out (Float.log1p s.value)
+          else out s.value
       | _ ->
           let family =
-            match
-              List.find_opt
-                (fun (spec : Factors.factor_spec) ->
-                  String.equal spec.id s.factor_id)
-                specs
-            with
+            match spec with
             | Some spec -> factor_family_of_spec spec
             | None -> (
                 match factor_family_of_id s.factor_id with
@@ -132,7 +150,9 @@ let normalise_units ?(specs = []) shocks =
           (match (unit, family) with
           | Basis_points, Diff_factor -> out (s.value /. 10_000.)
           | Vol_points, Vol_factor -> out s.value
-          | Percent, Return_factor -> out (s.value /. 100.)
+          | Percent, Return_factor ->
+              if is_log_return then out (Float.log1p (s.value /. 100.))
+              else out (s.value /. 100.)
           | _ ->
               err
                 "stress: shock unit %S is invalid for factor %s (family %s)"

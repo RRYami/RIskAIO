@@ -232,8 +232,56 @@ let test_log_return_factors () =
   let model : Stress_model.model = { orth; lambda = 0.; fits = [ fit ] } in
   let tr = Stress.translate model [| Float.log 0.8 |] in
   Alcotest.check eps5 "EQ shock ln(0.8)" (Float.log 0.8)
-    (List.assoc "EQ:IDX:SPX" tr.engine_shocks);
-  Alcotest.check eps5 "ln(0.8) value" (-0.22314) (Float.log 0.8)
+    (List.assoc "EQ:IDX:SPX" tr.engine_shocks)
+
+let test_normalise_log_return_units () =
+  let def : Stress.scenario_def_row =
+    {
+      scenario_id = "U";
+      version = 1;
+      label = "U";
+      narrative = "";
+      kind = "hypothetical";
+      horizon_days = 1;
+      status = "approved";
+    }
+  in
+  let via_rows factor_id value unit =
+    let row : Stress.scenario_shock_row =
+      {
+        scenario_id = "U";
+        version = 1;
+        factor_id;
+        factor_spec_version = "v1";
+        shock_value = value;
+        unit;
+      }
+    in
+    match Stress.scenario_of_rows [ def ] [ row ] with
+    | [ sc ] -> List.hd sc.Stress.shocks
+    | _ -> Alcotest.fail "expected one scenario"
+  in
+  let check name factor_id value unit expected =
+    let direct =
+      List.hd (Stress.normalise_units [ { Stress.factor_id; value; unit } ])
+    in
+    Alcotest.check eps5 (name ^ " normalise") expected direct.Stress.value;
+    Alcotest.check Alcotest.string (name ^ " normalise unit") "decimal"
+      direct.Stress.unit;
+    let from_rows = via_rows factor_id value unit in
+    Alcotest.check eps5
+      (name ^ " scenario_of_rows")
+      expected from_rows.Stress.value;
+    Alcotest.check Alcotest.string
+      (name ^ " scenario_of_rows unit")
+      "decimal" from_rows.Stress.unit
+  in
+  check "EQ_WORLD -20 pct" "EQ_WORLD" (-20.) "pct" (Float.log 0.8);
+  check "EQ_WORLD simple_return -0.2" "EQ_WORLD" (-0.2) "simple_return"
+    (Float.log 0.8);
+  check "EQ_WORLD log_return -0.22314" "EQ_WORLD" (-0.22314) "log_return"
+    (-0.22314);
+  check "RATE_USD_LEVEL 100 bp_diff" "RATE_USD_LEVEL" 100. "bp_diff" 0.01
 
 (* --- c. P2-13: stray credit-tenor averaging + diagnostic count --- *)
 
@@ -399,8 +447,11 @@ let () =
             test_excess_return_convention;
         ] );
       ( "log-returns",
-        [ Alcotest.test_case "eq-fx-oil-ln-0.8" `Quick test_log_return_factors ]
-      );
+        [
+          Alcotest.test_case "eq-fx-oil-ln-0.8" `Quick test_log_return_factors;
+          Alcotest.test_case "normalise-and-rows-units" `Quick
+            test_normalise_log_return_units;
+        ] );
       ( "credit-tenor",
         [
           Alcotest.test_case "average-and-diagnostic-count" `Quick

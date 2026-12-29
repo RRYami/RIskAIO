@@ -98,16 +98,22 @@ loud `Stress_error` naming the unit and listing accepted units.
 
 | Unit family | Accepted aliases | Conversion | Factor family |
 |---|---|---|---|
-| Native | `decimal`, `log_return`, `simple_return`, `diff`, `factor_units` | unchanged | any (including unknown prefix) |
+| Native | `decimal`, `log_return`, `diff`, `factor_units` | unchanged | any (including unknown prefix) |
+| Simple return | `simple_return` | unchanged for Simple/diff factors; `log1p(value)` for `Log_return` factors | any |
 | Basis points (diff) | `bp_diff`, `bp` | value / 10,000 | `Diff_factor` only |
-| Percent (return) | `pct`, `pct_change` | value / 100 | `Return_factor` only |
+| Percent (return) | `pct`, `pct_change` | value / 100 for Simple factors; `log1p(value / 100)` for `Log_return` factors | `Return_factor` only |
 | Vol points | `vol_pts`, `points` | unchanged (points) | `Vol_factor` only |
 
-Factor family comes from the supplied `Factors.factor_spec` when present
-(`family = "vol"` → vol; `ret_type = Diff` or family `rates`/`credit` → diff;
-otherwise return), else from the factor id prefix (`VOL_` → vol,
-`RATE_`/`CRED_` → diff, `EQ_`/`FX_`/`CMD_` → return). A non-native unit on an
-unknown prefix or mismatched family is rejected with `Stress_error`.
+Factor family and return convention come from the supplied
+`Factors.factor_spec` when present, falling back to `Factors.mvp_specs` by
+factor id otherwise (`family = "vol"` → vol; `ret_type = Diff` or family
+`rates`/`credit` → diff; otherwise return). If no spec matches, the family
+falls back to the factor id prefix (`VOL_` → vol, `RATE_`/`CRED_` → diff,
+`EQ_`/`FX_`/`CMD_` → return). A non-native unit on an unknown prefix or
+mismatched family is rejected with `Stress_error`. `log_return` is always
+passed through unchanged, and `pct`/`pct_change`/`simple_return` on
+`Log_return` factors (notably `EQ_*`, `FX_*_BASKET`, `CMD_OIL`) are converted
+with `log1p` so `-20 pct` becomes `ln(0.8) = -0.22314`.
 
 ## Known limitations (v1)
 
