@@ -115,6 +115,15 @@ fields, wrong types, invalid enum values and validation failures return `400`
 dispatch (registered in `lib/api/routes_v1.ml`); both prefixes remain available
 and share the same request parser and partial-config merge.
 
+CORS is disabled by default. Configure exact browser origins with
+`CORS_ALLOWED_ORIGINS` (comma-separated) or repeat `--cors-origin ORIGIN`
+(overrides the environment variable); invalid origins or wildcards fail at
+startup. Allowed origins are echoed in `Access-Control-Allow-Origin` with
+`Vary: Origin`. `OPTIONS` preflight is handled on all legacy and `/v1` routes
+(`204` with allowed methods `GET, POST, PUT, PATCH, DELETE, OPTIONS`, headers
+`Content-Type, Authorization, Idempotency-Key`, and max-age), and CORS headers
+are applied to error responses too. No credentialed cookies are enabled.
+
 ## Dev playground (non-production diagnostics)
 
 `dune exec bin/dev.exe -- ...` — inspect calculations and benchmark the engine:
