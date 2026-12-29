@@ -1,0 +1,351 @@
+[
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "NVDA",
+        "overlay": false,
+        "scheme": "BBG_TICKER",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "NVDA"
+      }
+    ],
+    "instrument_id": "NVDA",
+    "overlay": false,
+    "terms": {
+      "country": "US",
+      "exchange": "XNAS",
+      "issuer": "NVIDIA Corporation",
+      "sector": "semiconductors"
+    },
+    "type": "EQUITY"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "AVGO",
+        "overlay": false,
+        "scheme": "BBG_TICKER",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "AVGO"
+      }
+    ],
+    "instrument_id": "AVGO",
+    "overlay": false,
+    "terms": {
+      "country": "US",
+      "exchange": "XNAS",
+      "issuer": "Broadcom Inc.",
+      "sector": "semiconductors"
+    },
+    "type": "EQUITY"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "TXN",
+        "overlay": false,
+        "scheme": "BBG_TICKER",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "TXN"
+      }
+    ],
+    "instrument_id": "TXN",
+    "overlay": false,
+    "terms": {
+      "country": "US",
+      "exchange": "XNAS",
+      "issuer": "Texas Instruments Incorporated",
+      "sector": "semiconductors"
+    },
+    "type": "EQUITY"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "MU",
+        "overlay": false,
+        "scheme": "BBG_TICKER",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "MU"
+      }
+    ],
+    "instrument_id": "MU",
+    "overlay": false,
+    "terms": {
+      "country": "US",
+      "exchange": "XNAS",
+      "issuer": "Micron Technology, Inc.",
+      "sector": "semiconductors"
+    },
+    "type": "EQUITY"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "AMD",
+        "overlay": false,
+        "scheme": "BBG_TICKER",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "AMD"
+      }
+    ],
+    "instrument_id": "AMD",
+    "overlay": false,
+    "terms": {
+      "country": "US",
+      "exchange": "XNAS",
+      "issuer": "Advanced Micro Devices, Inc.",
+      "sector": "semiconductors"
+    },
+    "type": "EQUITY"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "MRVL",
+        "overlay": false,
+        "scheme": "BBG_TICKER",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "MRVL"
+      }
+    ],
+    "instrument_id": "MRVL",
+    "overlay": false,
+    "terms": {
+      "country": "US",
+      "exchange": "XNAS",
+      "issuer": "Marvell Technology, Inc.",
+      "sector": "semiconductors"
+    },
+    "type": "EQUITY"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "MSFT",
+        "overlay": false,
+        "scheme": "BBG_TICKER",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "MSFT"
+      }
+    ],
+    "instrument_id": "MSFT",
+    "overlay": false,
+    "terms": {
+      "country": "US",
+      "exchange": "XNAS",
+      "issuer": "Microsoft Corporation",
+      "sector": "software"
+    },
+    "type": "EQUITY"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "GOOGL",
+        "overlay": false,
+        "scheme": "BBG_TICKER",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "GOOGL"
+      }
+    ],
+    "instrument_id": "GOOGL",
+    "overlay": false,
+    "terms": {
+      "country": "US",
+      "exchange": "XNAS",
+      "issuer": "Alphabet Inc.",
+      "sector": "internet"
+    },
+    "type": "EQUITY"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "NDX",
+        "overlay": false,
+        "scheme": "BBG_TICKER",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "^NDX"
+      }
+    ],
+    "instrument_id": "NDX",
+    "overlay": false,
+    "terms": {
+      "country": "US",
+      "exchange": "XNAS",
+      "issuer": "Nasdaq-100 Index",
+      "sector": "index"
+    },
+    "type": "EQUITY"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "OPT01",
+        "overlay": false,
+        "scheme": "OCC",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "OPT01"
+      }
+    ],
+    "instrument_id": "OPT01",
+    "overlay": false,
+    "terms": {
+      "call_put": "PUT",
+      "expiry": "2027-06-18",
+      "multiplier": 100,
+      "strike": 24400.0,
+      "style": "EUROPEAN",
+      "underlying_instrument_id": "NDX"
+    },
+    "type": "LISTED_OPTION"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "OPT02",
+        "overlay": false,
+        "scheme": "OCC",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "OPT02"
+      }
+    ],
+    "instrument_id": "OPT02",
+    "overlay": false,
+    "terms": {
+      "call_put": "PUT",
+      "expiry": "2027-06-18",
+      "multiplier": 100,
+      "strike": 22000.0,
+      "style": "EUROPEAN",
+      "underlying_instrument_id": "NDX"
+    },
+    "type": "LISTED_OPTION"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "OPT03",
+        "overlay": false,
+        "scheme": "OCC",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "OPT03"
+      }
+    ],
+    "instrument_id": "OPT03",
+    "overlay": false,
+    "terms": {
+      "call_put": "CALL",
+      "expiry": "2027-06-18",
+      "multiplier": 100,
+      "strike": 29600.0,
+      "style": "EUROPEAN",
+      "underlying_instrument_id": "NDX"
+    },
+    "type": "LISTED_OPTION"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "USD",
+    "identifiers": [
+      {
+        "instrument_id": "OPT04",
+        "overlay": false,
+        "scheme": "OCC",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "OPT04"
+      }
+    ],
+    "instrument_id": "OPT04",
+    "overlay": false,
+    "terms": {
+      "call_put": "PUT",
+      "expiry": "2027-06-18",
+      "multiplier": 100,
+      "strike": 105.0,
+      "style": "AMERICAN",
+      "underlying_instrument_id": "NVDA"
+    },
+    "type": "LISTED_OPTION"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "EUR",
+    "identifiers": [
+      {
+        "instrument_id": "FXFWD01",
+        "overlay": false,
+        "scheme": "BBG_TICKER",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "EURUSD 2027-06-15 FWD"
+      }
+    ],
+    "instrument_id": "FXFWD01",
+    "overlay": false,
+    "terms": {
+      "buy_currency": "EUR",
+      "buy_notional": 10000000.0,
+      "sell_currency": "USD",
+      "sell_notional": 10828036.8,
+      "settlement_date": "2027-06-15"
+    },
+    "type": "FX_FORWARD"
+  },
+  {
+    "base_instrument_id": null,
+    "currency": "EUR",
+    "identifiers": [
+      {
+        "instrument_id": "CASH-EUR",
+        "overlay": false,
+        "scheme": "BBG_TICKER",
+        "valid_from": "2020-01-01",
+        "valid_to": null,
+        "value": "EUR CASH"
+      }
+    ],
+    "instrument_id": "CASH-EUR",
+    "overlay": false,
+    "terms": {},
+    "type": "CASH"
+  }
+]

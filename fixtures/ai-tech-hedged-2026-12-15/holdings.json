@@ -1,0 +1,128 @@
+[
+  {
+    "currency": "USD",
+    "instrument_id": "NVDA",
+    "market_value_local": "1933748.416220",
+    "price": "119.220001",
+    "quantity": "16220",
+    "raw_identifier": "NVDA",
+    "raw_identifier_type": "BBG_TICKER"
+  },
+  {
+    "currency": "USD",
+    "instrument_id": "AVGO",
+    "market_value_local": "1504085.151576",
+    "price": "349.950012",
+    "quantity": "4298",
+    "raw_identifier": "AVGO",
+    "raw_identifier_type": "BBG_TICKER"
+  },
+  {
+    "currency": "USD",
+    "instrument_id": "TXN",
+    "market_value_local": "1074238.917323",
+    "price": "259.040009",
+    "quantity": "4147",
+    "raw_identifier": "TXN",
+    "raw_identifier_type": "BBG_TICKER"
+  },
+  {
+    "currency": "USD",
+    "instrument_id": "MU",
+    "market_value_local": "859208.571560",
+    "price": "743.260010",
+    "quantity": "1156",
+    "raw_identifier": "MU",
+    "raw_identifier_type": "BBG_TICKER"
+  },
+  {
+    "currency": "USD",
+    "instrument_id": "AMD",
+    "market_value_local": "859437.948603",
+    "price": "415.790009",
+    "quantity": "2067",
+    "raw_identifier": "AMD",
+    "raw_identifier_type": "BBG_TICKER"
+  },
+  {
+    "currency": "USD",
+    "instrument_id": "MRVL",
+    "market_value_local": "752064.740168",
+    "price": "149.160004",
+    "quantity": "5042",
+    "raw_identifier": "MRVL",
+    "raw_identifier_type": "BBG_TICKER"
+  },
+  {
+    "currency": "USD",
+    "instrument_id": "MSFT",
+    "market_value_local": "2148560.634912",
+    "price": "422.279999",
+    "quantity": "5088",
+    "raw_identifier": "MSFT",
+    "raw_identifier_type": "BBG_TICKER"
+  },
+  {
+    "currency": "USD",
+    "instrument_id": "GOOGL",
+    "market_value_local": "1611392.132959",
+    "price": "262.570007",
+    "quantity": "6137",
+    "raw_identifier": "GOOGL",
+    "raw_identifier_type": "BBG_TICKER"
+  },
+  {
+    "price": "1453.834301734498",
+    "market_value_local": "581533.720693799085",
+    "currency": "USD",
+    "instrument_id": "OPT01",
+    "quantity": "4",
+    "raw_identifier": "OPT01",
+    "raw_identifier_type": "OCC"
+  },
+  {
+    "price": "669.188682068708",
+    "market_value_local": "-267675.472827483085",
+    "currency": "USD",
+    "instrument_id": "OPT02",
+    "quantity": "-4",
+    "raw_identifier": "OPT02",
+    "raw_identifier_type": "OCC"
+  },
+  {
+    "price": "1178.470280179729",
+    "market_value_local": "-471388.112071891723",
+    "currency": "USD",
+    "instrument_id": "OPT03",
+    "quantity": "-4",
+    "raw_identifier": "OPT03",
+    "raw_identifier_type": "OCC"
+  },
+  {
+    "price": "9.373830466102",
+    "market_value_local": "92800.921614409308",
+    "currency": "USD",
+    "instrument_id": "OPT04",
+    "quantity": "99",
+    "raw_identifier": "OPT04",
+    "raw_identifier_type": "OCC"
+  },
+  {
+    "market_value_local": "-3.419849023223",
+    "currency": "EUR",
+    "instrument_id": "FXFWD01",
+    "price": "1.0",
+    "quantity": "1",
+    "raw_identifier": "EURUSD 2027-06-15 FWD",
+    "raw_identifier_type": "BBG_TICKER"
+  },
+  {
+    "market_value_local": "60250.990883197213",
+    "quantity": "60250.990883197213",
+    "currency": "EUR",
+    "instrument_id": "CASH-EUR",
+    "price": "1.0",
+    "raw_identifier": "EUR CASH",
+    "raw_identifier_type": "BBG_TICKER"
+  }
+]

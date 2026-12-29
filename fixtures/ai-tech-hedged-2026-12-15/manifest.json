@@ -1,0 +1,230 @@
+{
+  "files": {
+    "config.json": {
+      "bytes": 2420,
+      "sha256": "fb13468356a11fe6c3eed3c5e8102d84e9860ce81e8e9b7e1dc91db314082b38"
+    },
+    "holdings.csv": {
+      "bytes": 914,
+      "sha256": "ece14584dd85bba8e74c12302d94cbf36156c9f2c2a0400298ec41524cea6913"
+    },
+    "holdings.json": {
+      "bytes": 3205,
+      "sha256": "683abae79670c3f48b241424f948e33e98013cdb813c53fd6ad9a631b8c9f663"
+    },
+    "instruments.json": {
+      "bytes": 7657,
+      "sha256": "cfb5b5cc5fe6bcd31df3d95013e1c8cbc50cfe0fe37964e4e1389cb499956e25"
+    },
+    "marketdata.json": {
+      "bytes": 2145739,
+      "sha256": "815773df169c269b5ca61356ccff74ac005e3dd09eebfec1819dc79576d0e875"
+    },
+    "marketdata/curves.csv": {
+      "bytes": 444570,
+      "sha256": "9e2b73b765f96f5724ef3e8529acf26e527d4189f7ab2c0a1dcdd1436842b5c1"
+    },
+    "marketdata/dividends.csv": {
+      "bytes": 210,
+      "sha256": "7fe78abaa9239201b6430ecc97d8362e2592c8168b82b89c7840f726025040fc"
+    },
+    "marketdata/fx.csv": {
+      "bytes": 19052,
+      "sha256": "e12a9aa4896b0fee28a542fb62892c5014dfe3d66ba1f6b3fc1608ed32d2fa41"
+    },
+    "marketdata/prices.csv": {
+      "bytes": 167654,
+      "sha256": "79ea5ee422f654ac33f4c6c7e0e757712bbfe13f9405663b5db9e48e0bc3a2be"
+    },
+    "marketdata/spreads.csv": {
+      "bytes": 163,
+      "sha256": "e99f6c6928d3e70a93fad48085c90b0fb6907ab49d582d0b145a6b1a00be36d1"
+    },
+    "marketdata/vols.csv": {
+      "bytes": 210,
+      "sha256": "a5da93fa28df0a2d20a74478e63dc43a0b60a7c2aaec71625d5ab9a435bd8089"
+    }
+  },
+  "engine_pricing": {
+    "pricer": "Risk_engine.Pricing (build_book + make_pricer + base_values)",
+    "as_of": "2026-12-15",
+    "base_currency": "EUR",
+    "usd_rate_to_eur": "0.930819946554",
+    "options": {
+      "OPT01": {
+        "instrument_id": "OPT01",
+        "underlying": "NDX",
+        "call_put": "PUT",
+        "style": "EUROPEAN",
+        "strike": 24400.0,
+        "expiry": "2027-06-18",
+        "quantity": 4.0,
+        "multiplier": 100.0,
+        "per_unit_premium_usd": "1453.834301734498",
+        "market_value_usd": "581533.720693799085",
+        "market_value_eur": "541303.186815468245"
+      },
+      "OPT02": {
+        "instrument_id": "OPT02",
+        "underlying": "NDX",
+        "call_put": "PUT",
+        "style": "EUROPEAN",
+        "strike": 22000.0,
+        "expiry": "2027-06-18",
+        "quantity": -4.0,
+        "multiplier": 100.0,
+        "per_unit_premium_usd": "669.188682068708",
+        "market_value_usd": "-267675.472827483085",
+        "market_value_eur": "-249157.669311056437"
+      },
+      "OPT03": {
+        "instrument_id": "OPT03",
+        "underlying": "NDX",
+        "call_put": "CALL",
+        "style": "EUROPEAN",
+        "strike": 29600.0,
+        "expiry": "2027-06-18",
+        "quantity": -4.0,
+        "multiplier": 100.0,
+        "per_unit_premium_usd": "1178.470280179729",
+        "market_value_usd": "-471388.112071891723",
+        "market_value_eur": "-438777.457284882257"
+      },
+      "OPT04": {
+        "instrument_id": "OPT04",
+        "underlying": "NVDA",
+        "call_put": "PUT",
+        "style": "AMERICAN",
+        "strike": 105.0,
+        "expiry": "2027-06-18",
+        "quantity": 99.0,
+        "multiplier": 100.0,
+        "per_unit_premium_usd": "9.373830466102",
+        "market_value_usd": "92800.921614409308",
+        "market_value_eur": "86380.948897273236"
+      }
+    },
+    "net_option_premium_usd": "-64728.942591166415",
+    "net_option_premium_eur": "-60250.990883197213",
+    "fx_forward_market_value_eur": "-3.419849023223",
+    "cash_eur_balance": "60250.990883197213",
+    "nav_eur_after_cash_update": "9999550.007322609425",
+    "nav_eur": "9999550.007322609425"
+  },
+  "as_of": "2026-12-15",
+  "business_days": 360,
+  "counts": {
+    "curves": 8640,
+    "dividends": 15,
+    "fx": 720,
+    "holdings": 14,
+    "instruments": 15,
+    "prices": 5400,
+    "spreads": 15,
+    "vols": 15
+  },
+  "date_axis": {
+    "business_days": 360,
+    "calendar": "TARGET2",
+    "end": "2026-12-15",
+    "start": "2025-07-22"
+  },
+  "fx_cross_check": {
+    "abs_diff": 0.0010216276168824034,
+    "date": "2026-12-15",
+    "ecb_reference_rate": 1.0733,
+    "ecb_series": "EXR/D.USD.EUR.SP00.A",
+    "market_fx_rate_to_eur_usd": "0.9308199465538579",
+    "pair": "EURUSD",
+    "rel_diff": 0.0009518565330125813,
+    "yfinance_close": 1.0743216276168823,
+    "yfinance_ticker": "EURUSD=X"
+  },
+  "fx_forward": {
+    "as_of": "2026-12-15",
+    "buy_currency": "EUR",
+    "buy_notional": 10000000.0,
+    "contract_rate": 1.08280368,
+    "fair_forward_rate": 1.082803679532993,
+    "formula": "F = S * exp((r_USD - r_EUR) * T)",
+    "inputs": {
+      "EUR_curve": "GOV:EA_AAA:EUR",
+      "S_eurusd": 1.074322,
+      "S_source": "Yahoo Finance EURUSD=X close 2026-12-15 1.0743216276168823 rounded to 1.074322 (ECB EXR D.USD.EUR.SP00.A cross-check 1.0733)",
+      "T_years": 0.4986301369863014,
+      "US_curve": "GOV:US:USD",
+      "day_count": "ACT/365",
+      "days": 182,
+      "interpolation": "linear on zero rates over Q14 grid (3M 0.25Y to 6M 0.5Y)",
+      "r_EUR_cc": 0.02950224606869863,
+      "r_USD_cc": 0.04527327834712668
+    },
+    "instrument_id": "FXFWD01",
+    "pair": "EURUSD",
+    "quoted_sources_tried": [
+      {
+        "result": "no data / delisted",
+        "source": "Yahoo Finance via yfinance",
+        "tickers": [
+          "EURUSD6M=X", "EURUSD3M=X", "EURUSD1M=X", "EURUSD12M=X",
+          "EURUSD1Y=X", "EUR6M=X", "EURUSD=F"
+        ]
+      },
+      {
+        "result": "CME Euro FX nearby quarterly futures close 1.07890 on 2026-12-15; not a six-month 2027-06-15 forward, not used",
+        "source": "Yahoo Finance via yfinance",
+        "tickers": [ "6E=F" ]
+      },
+      {
+        "query": "EURUSD6M / EURUSD forward",
+        "result": "no matching quotes",
+        "source": "Yahoo Finance symbol search"
+      },
+      {
+        "result": "JavaScript challenge, no forward quote",
+        "source": "Stooq",
+        "url": "https://stooq.com/q/d/l/?s=eurusd&i=d"
+      }
+    ],
+    "sell_currency": "USD",
+    "sell_notional": 10828036.8,
+    "settlement_date": "2027-06-15",
+    "source": "Covered interest parity on the committed 2026-12-15 snapshot; no quoted EURUSD 6M forward or swap points dated on or before 2026-12-15 available"
+  },
+  "generator": "risk-ai/fetch_ai_tech_hedged.py",
+  "method": {
+    "date_axis": "TARGET2 business days 2025-07-22..2026-12-15 (360 days; superset of Demo's 300 days). On closed-exchange holidays prior real observations are carried forward.",
+    "dividends": "ln(1 + sum(dividends in (2025-12-15, 2026-12-15]) / unadjusted close on 2026-12-15)",
+    "ecb_curve": "ECB YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_* stored as GOV:EA_AAA:EUR; the ECB 1M point is the 3M value flat-extrapolated (no SR_1M point in this series)",
+    "fx": "rate_to_eur = EUR per 1 unit; USD = 1 / EURUSD close",
+    "fx_forward": "FXFWD01 buys EUR 10,000,000 and sells USD 10,000,000 * F rounded to cents; F = S * exp((r_USD - r_EUR) * T) with S = 2026-12-15 EURUSD close, r_USD/r_EUR linearly interpolated on the Q14 zero grid, T = 182/365 ACT/365 to 2027-06-15",
+    "ndx_option_strikes": "OPT01 (95%) and OPT03 (115%) NDX strikes round to the nearest 100-point listed strike; OPT02 (85%) uses the 500-point listed grid (21,869.21 -> 22,000, a listed strike); OPT04 (90% NVDA) uses 5-point strikes",
+    "realised_vol": "sample stdev (ddof=1) of 252 observed trading-day log returns * sqrt(252)",
+    "us_treasury_zero_curve": "GOV:US:USD"
+  },
+  "sources": {
+    "ecb_curve": "ECB Data Portal YC/B.U2.EUR.4F.G_N_C.SV_C_YM (AAA government bond Svensson continuous spot rates)",
+    "ecb_exr": "ECB Data Portal EXR/D.USD.EUR.SP00.A",
+    "equities_ndx_vxn_fx": "Yahoo Finance via yfinance (auto_adjust=False), daily closes 2025-07-01..2026-12-15",
+    "fx_forward": "Covered interest parity F = S * exp((r_USD - r_EUR) * T) on the committed 2026-12-15 snapshot curves; no quoted EURUSD 6M forward/swap points dated <= 2026-12-15",
+    "us_treasury": "US Treasury daily Treasury par yield curve rates (2025, 2026), bootstrapped to continuous zeros with data/src/riskai_data/curves.py::treasury_zero_from_dgs"
+  },
+  "version": "ai-tech-hedged-2026-12-15",
+  "vol_sources": {
+    "AMD": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "AVGO": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "CASH-EUR": "non-vol instrument: 0.0",
+    "FXFWD01": "non-vol instrument: 0.0",
+    "GOOGL": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "MRVL": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "MSFT": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "MU": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "NDX": "Yahoo Finance ^VXN close on 2026-12-15 (CBOE Nasdaq-100 Volatility Index)",
+    "NVDA": "1-year realised volatility (252 trading-day log returns ending 2026-12-15; yfinance live option chain reflects today, not 2026-12-15)",
+    "OPT01": "non-vol instrument: 0.0",
+    "OPT02": "non-vol instrument: 0.0",
+    "OPT03": "non-vol instrument: 0.0",
+    "OPT04": "non-vol instrument: 0.0",
+    "TXN": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)"
+  }
+}
