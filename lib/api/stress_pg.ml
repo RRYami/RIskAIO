@@ -1,8 +1,11 @@
-(** Live Postgres reader for the DB stress scenario library
-    ([stress_scenario_def] + [stress_scenario_shock], [db/stress.sql]). Selects
-    the rows through Caqti and hands them to the pure
-    {!Risk_engine.Stress.scenario_of_rows}; status/version filtering and unit
-    normalisation stay in the engine. *)
+(** Live Postgres readers for stress data ([db/stress.sql]):
+    - the DB stress scenario library ([stress_scenario_def] +
+      [stress_scenario_shock]): selects rows through Caqti and hands them to the
+      pure {!Risk_engine.Stress.scenario_of_rows}; status/version filtering and
+      unit normalisation stay in the engine;
+    - persisted macro factor observations ([v_factor_observations]): RIS-26
+      selects rows through Caqti and lets {!Macro_loader} pick a vintage
+      available at [as_of] and materialise a {!Risk_core.Stress_panel.panel}. *)
 
 open Lwt.Infix
 open Caqti_request.Infix
@@ -59,3 +62,40 @@ let load_scenario_rows (conn : Pg.t) =
 let load_scenarios ?(specs = []) ?(include_drafts = false) (conn : Pg.t) =
   load_scenario_rows conn >>= fun (defs, shocks) ->
   Lwt.return (Stress.scenario_of_rows ~specs ~include_drafts defs shocks)
+
+type factor_observation = {
+  factor_id : string;
+  spec_version : string;
+  data_vintage : string;
+  date : Risk_core.Calendar.date;
+  level : float option;
+  ret : float option;
+}
+(** Persisted factor-observation row ([v_factor_observations]). [level] is the
+    raw panel series level used by the macro panel loader; [ret] is retained for
+    completeness / future prebuilt-return sources. *)
+
+let factor_observations_req =
+  Caqti_type.(
+    unit ->* t6 string string string string (option float) (option float))
+    "SELECT factor_id, spec_version, data_vintage, date::text, level, ret FROM \
+     v_factor_observations ORDER BY data_vintage, date, factor_id"
+
+(** All persisted factor observations. Vintage/as-of selection is pure and lives
+    in {!Macro_loader.panel_of_rows}. *)
+let load_factor_observations (conn : Pg.t) =
+  let module C = (val conn : Caqti_lwt.CONNECTION) in
+  fail_wrap (C.collect_list factor_observations_req ())
+  |> Lwt.map (fun rows ->
+         List.map
+           (fun (factor_id, spec_version, data_vintage, date_s, level, ret) ->
+             let date =
+               try Risk_core.Calendar.of_string date_s
+               with Risk_core.Calendar.Invalid_date msg ->
+                 failwith
+                   (Printf.sprintf
+                      "stress_pg: invalid factor_observations date %S (%s)"
+                      date_s msg)
+             in
+             { factor_id; spec_version; data_vintage; date; level; ret })
+           rows)

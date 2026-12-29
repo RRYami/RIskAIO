@@ -100,6 +100,14 @@ config, surf_fits?}` — the file-fixture shapes, so any parity fixture doubles
 as a request body. Results (rows, per-horizon P&L, diagnostics) persist as one
 JSONB document per run; market inputs are snapshotted by the caller.
 
+When `config.stress_macro` is non-empty, the worker loads the macro panel from
+Postgres `v_factor_observations` (selecting a vintage available at the run's
+`as_of`), fits the macro stress model server-side, emits `view:"stress"` rows
+for each requested scenario, and persists `diagnostics.stress_model` plus the
+normalized stress-model tables. Missing macro data, fit failures, unknown
+factors, or future-dated scenarios fail the run with an error naming
+`config.stress_macro`. Runs with empty `stress_macro` are unchanged.
+
 `config` is optional and partial: supplied fields merge over the JSON form of
 `Config.default` (`config: {}` and an omitted config both mean the default).
 Explicit values are preserved; arrays replace the default array (so `stress:

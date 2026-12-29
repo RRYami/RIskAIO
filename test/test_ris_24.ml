@@ -106,21 +106,18 @@ let post_job_config svc body =
 
 let test_empty_and_partial_config () =
   let default = Config.default in
-  check_config "empty object equals default" default
-    (parse_config (`Assoc []));
+  check_config "empty object equals default" default (parse_config (`Assoc []));
   check_config "null equals default" default (parse_config `Null);
   check_config "single override changes only horizons"
     { default with horizons = [ 1; 20 ] }
-    (parse_config
-       (`Assoc [ ("horizons", `List [ `Int 1; `Int 20 ]) ]));
+    (parse_config (`Assoc [ ("horizons", `List [ `Int 1; `Int 20 ]) ]));
   check_config "explicit empty stress replaces starter library"
     { default with stress = [] }
     (parse_config (`Assoc [ ("stress", `List []) ]));
   check_config "explicit empty stress_macro" default
     (parse_config (`Assoc [ ("stress_macro", `List []) ]));
   check_config "explicit null top-level resets to default" default
-    (parse_config
-       (`Assoc [ ("history_days", `Null); ("stress", `Null) ]));
+    (parse_config (`Assoc [ ("history_days", `Null); ("stress", `Null) ]));
   check_config "explicit null backtest is None"
     { default with backtest = None }
     (parse_config (`Assoc [ ("backtest", `Null) ]));
@@ -202,14 +199,10 @@ let full_config : Config.run_config =
           kind = Stress.Hypothetical;
           horizon_days = 2;
           shocks =
-            [
-              {
-                Stress.factor_id = "EQ_TEST";
-                value = -0.1;
-                unit = "decimal";
-              };
-            ];
-          window = Some (Calendar.of_string "2024-01-02", Calendar.of_string "2024-01-05");
+            [ { Stress.factor_id = "EQ_TEST"; value = -0.1; unit = "decimal" } ];
+          window =
+            Some
+              (Calendar.of_string "2024-01-02", Calendar.of_string "2024-01-05");
         };
       ];
     historical_windows =
@@ -231,8 +224,7 @@ let full_config : Config.run_config =
   }
 
 let test_full_config_unchanged () =
-  check_config "full valid config roundtrips through partial parser"
-    full_config
+  check_config "full valid config roundtrips through partial parser" full_config
     (parse_config (Config.to_yojson full_config));
   check_config "default config to_yojson parses unchanged" Config.default
     (parse_config (Config.to_yojson Config.default))
@@ -261,10 +253,7 @@ let test_http_config_merge () =
   let v1_config =
     let code, resp =
       call svc
-        ~body:
-          (body_with
-             ~config:(`Assoc [ ("horizons", `List [ `Int 5 ]) ])
-             ())
+        ~body:(body_with ~config:(`Assoc [ ("horizons", `List [ `Int 5 ]) ]) ())
         `POST "/v1/runs"
     in
     Alcotest.check Alcotest.int "v1 accepted" 202 code;
@@ -275,15 +264,13 @@ let test_http_config_merge () =
     | Some job -> job.Risk_api.Job.config
     | None -> Alcotest.fail "v1 run missing"
   in
-  check_config "HTTP /v1 partial config" { Config.default with horizons = [ 5 ] }
+  check_config "HTTP /v1 partial config"
+    { Config.default with horizons = [ 5 ] }
     v1_config;
   let code, resp = call svc `GET "/v1/nope" in
   Alcotest.check Alcotest.int "unknown v1 route" 404 code;
-  let err_code, _, _ =
-    error_field_and_message (Yojson.Basic.to_string resp)
-  in
-  Alcotest.check Alcotest.string "unknown route error.code" "not_found"
-    err_code
+  let err_code, _, _ = error_field_and_message (Yojson.Basic.to_string resp) in
+  Alcotest.check Alcotest.string "unknown route error.code" "not_found" err_code
 
 (* --- HTTP: parse errors --- *)
 
@@ -293,12 +280,15 @@ let test_http_parse_errors () =
     expect_http_validation svc ~body:(body_with ~config ()) ~field;
     match Config.of_partial_yojson config with
     | Ok _ -> Alcotest.failf "%s: expected config error" label
-    | Error e -> Alcotest.check Alcotest.string (label ^ " unit field") field
-                  ("config." ^ e.Config.field)
+    | Error e ->
+        Alcotest.check Alcotest.string (label ^ " unit field") field
+          ("config." ^ e.Config.field)
   in
-  check_config_error "wrong type" (`Assoc [ ("history_days", `String "500") ])
+  check_config_error "wrong type"
+    (`Assoc [ ("history_days", `String "500") ])
     "config.history_days";
-  check_config_error "wrong array type" (`Assoc [ ("horizons", `String "1") ])
+  check_config_error "wrong array type"
+    (`Assoc [ ("horizons", `String "1") ])
     "config.horizons";
   check_config_error "negative array element wrong type"
     (`Assoc [ ("horizons", `List [ `Int 1; `String "x" ]) ])
@@ -319,7 +309,8 @@ let test_http_parse_errors () =
              ] );
        ])
     "config.stress[0].horizon_days";
-  check_config_error "unknown config field" (`Assoc [ ("bogus", `Int 1) ])
+  check_config_error "unknown config field"
+    (`Assoc [ ("bogus", `Int 1) ])
     "config.bogus";
   check_config_error "unknown nested stress field"
     (`Assoc
@@ -369,10 +360,7 @@ let test_http_parse_errors () =
                      `List
                        [
                          `Assoc
-                           [
-                             ("kind", `String "magic");
-                             ("size", `Float 0.1);
-                           ];
+                           [ ("kind", `String "magic"); ("size", `Float 0.1) ];
                        ] );
                  ];
              ] );
@@ -414,8 +402,7 @@ let test_http_parse_errors () =
   Alcotest.check Alcotest.string "config array field" "config" field;
   (* unknown top-level field *)
   let body =
-    Yojson.Basic.to_string
-      (`Assoc (base_fields () @ [ ("surprise", `Int 1) ]))
+    Yojson.Basic.to_string (`Assoc (base_fields () @ [ ("surprise", `Int 1) ]))
   in
   expect_http_validation svc ~body ~field:"surprise";
   (* top-level wrong types *)
@@ -426,13 +413,17 @@ let test_http_parse_errors () =
             (fun (k, v) -> if k = key then (k, value) else (k, v))
             (base_fields ())))
   in
-  expect_http_validation svc ~body:(with_field "as_of" (`Int 20240922))
+  expect_http_validation svc
+    ~body:(with_field "as_of" (`Int 20240922))
     ~field:"as_of";
-  expect_http_validation svc ~body:(with_field "holdings" (`String "nope"))
+  expect_http_validation svc
+    ~body:(with_field "holdings" (`String "nope"))
     ~field:"holdings";
-  expect_http_validation svc ~body:(with_field "instruments" (`String "nope"))
+  expect_http_validation svc
+    ~body:(with_field "instruments" (`String "nope"))
     ~field:"instruments";
-  expect_http_validation svc ~body:(with_field "marketdata" (`List []))
+  expect_http_validation svc
+    ~body:(with_field "marketdata" (`List []))
     ~field:"marketdata";
   (* invalid as_of value *)
   expect_http_validation svc
@@ -504,7 +495,9 @@ let failing_svc () =
   in
   {
     Risk_api.Service.store;
+    macro_loader = Risk_api.Macro_loader.unavailable;
     flags = Hashtbl.create 4;
+    completions = Hashtbl.create 4;
     mu = Lwt_mutex.create ();
     seq = 0;
   }
@@ -567,22 +560,21 @@ let test_http_validation_rules () =
          ("backtest", `Assoc [ ("days", `Int 10); ("confidence", `Float 1.0) ]);
        ])
     "config.backtest.confidence";
-  check "history_days" (`Assoc [ ("history_days", `Int 200) ])
+  check "history_days"
+    (`Assoc [ ("history_days", `Int 200) ])
     "config.history_days";
-  check "confidences empty" (`Assoc [ ("confidences", `List []) ])
+  check "confidences empty"
+    (`Assoc [ ("confidences", `List []) ])
     "config.confidences";
   check "confidences element"
     (`Assoc [ ("confidences", `List [ `Float 0.95; `Float 1.2 ]) ])
     "config.confidences[1]";
-  check "horizons empty" (`Assoc [ ("horizons", `List []) ])
-    "config.horizons";
+  check "horizons empty" (`Assoc [ ("horizons", `List []) ]) "config.horizons";
   check "horizons element"
     (`Assoc [ ("horizons", `List [ `Int 1; `Int 0 ]) ])
     "config.horizons[1]";
-  check "curve_pcs high" (`Assoc [ ("curve_pcs", `Int 13) ])
-    "config.curve_pcs";
-  check "curve_pcs low" (`Assoc [ ("curve_pcs", `Int (-1)) ])
-    "config.curve_pcs";
+  check "curve_pcs high" (`Assoc [ ("curve_pcs", `Int 13) ]) "config.curve_pcs";
+  check "curve_pcs low" (`Assoc [ ("curve_pcs", `Int (-1)) ]) "config.curve_pcs";
   check "stress_macro horizon"
     (`Assoc
        [
@@ -592,10 +584,7 @@ let test_http_validation_rules () =
     "config.stress_macro[0].horizon_days";
   check "stress horizon"
     (`Assoc
-       [
-         ( "stress",
-           `List [ stress_scenario ~horizon_days:(`Int (-1)) () ] );
-       ])
+       [ ("stress", `List [ stress_scenario ~horizon_days:(`Int (-1)) () ]) ])
     "config.stress[0].horizon_days";
   check "historical window horizon"
     (`Assoc
@@ -611,19 +600,11 @@ let test_http_validation_rules () =
     (`Assoc
        [
          ( "stress_macro",
-           `List
-             [
-               macro_scenario ~id:"M" ();
-               macro_scenario ~id:"M" ();
-             ] );
+           `List [ macro_scenario ~id:"M" (); macro_scenario ~id:"M" () ] );
        ])
     "config.stress_macro[1].id";
   check "montecarlo n_scenarios"
-    (`Assoc
-       [
-         ("method", `String "montecarlo");
-         ("n_scenarios", `Int 99);
-       ])
+    (`Assoc [ ("method", `String "montecarlo"); ("n_scenarios", `Int 99) ])
     "config.n_scenarios";
   check "vol_pcs" (`Assoc [ ("vol_pcs", `Int (-1)) ]) "config.vol_pcs";
   check "bootstrap needs universe"
@@ -694,8 +675,7 @@ let test_persisted_payload () =
     && job.Risk_api.Job.config.Config.vol_model = Config.Frozen
     && job.Risk_api.Job.config.Config.worst_window_horizon_days = 1);
   let roundtrip =
-    Risk_api.Job.payload_of_yojson
-      (Risk_api.Job.payload_to_yojson job)
+    Risk_api.Job.payload_of_yojson (Risk_api.Job.payload_to_yojson job)
   in
   Alcotest.check Alcotest.string "persisted roundtrip id" "run-legacy-1"
     roundtrip.Risk_api.Job.id
@@ -720,8 +700,6 @@ let () =
             test_http_validation_rules;
         ] );
       ( "regression",
-        [
-          Alcotest.test_case "persisted-payload" `Quick
-            test_persisted_payload;
-        ] );
+        [ Alcotest.test_case "persisted-payload" `Quick test_persisted_payload ]
+      );
     ]
