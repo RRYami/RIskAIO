@@ -44,7 +44,6 @@ let of_mem (m : Store.Mem.t) =
    portfolio/market loading. Keep the association outside [Service.t] so the
    record shape stays backward-compatible with existing custom stores/tests. *)
 let pg_stores : (store * Pg.t) list ref = ref []
-
 let register_pg store conn = pg_stores := (store, conn) :: !pg_stores
 
 let of_pg (conn : Pg.t) =

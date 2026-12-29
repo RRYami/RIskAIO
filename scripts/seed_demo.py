@@ -271,8 +271,9 @@ def build_seed_sql() -> tuple[str, dict[str, list[Any]]]:
         "horizon_days": 20,
         "confidence": 0.99,
     }
+    history_days = int(fixture_config["history_days"])
     run_config = {
-        "history_days": fixture_config["history_days"],
+        "history_days": history_days,
         "stress_macro": DEMO_STRESS_MACRO,
     }
     portfolio_rows = [
@@ -564,7 +565,7 @@ WHERE f.factor_id = ANY (ARRAY[{old_ids_sql}]::text[])
     # Inserts: plain rows into the same tables client imports use.
     lines.extend(
         [
-            """
+            f"""
 INSERT INTO entities (id, name)
 SELECT id, name FROM _seed_entities
 ON CONFLICT DO NOTHING;
@@ -577,6 +578,16 @@ SELECT id, entity_id, name, strategy, base_currency, domicile,
        var_limit::jsonb, run_config::jsonb, version::int
 FROM _seed_portfolios
 ON CONFLICT DO NOTHING;
+
+-- Upgrade only the seed-owned Demo portfolio when it predates history_days.
+-- Other rows and user-edited Demo rows that already carry history_days stay
+-- untouched.
+UPDATE portfolios
+   SET run_config = jsonb_set(run_config, '{{history_days}}',
+                              to_jsonb({history_days}))
+ WHERE id = '{PORTFOLIO_ID}'
+   AND entity_id = '{ENTITY_ID}'
+   AND NOT (run_config ? 'history_days');
 
 INSERT INTO share_classes
   (id, entity_id, portfolio_id, code, name, currency, distribution_policy, hedged)
@@ -897,7 +908,8 @@ def psql_invocation() -> tuple[list[str], dict[str, str]]:
 
 
 def main() -> int:
-    generate_inputs()
+    if os.environ.get("RISK_AI_SEED_SKIP_GENERATE") != "1":
+        generate_inputs()
     sql, summary = build_seed_sql()
     args, env = psql_invocation()
     completed = subprocess.run(

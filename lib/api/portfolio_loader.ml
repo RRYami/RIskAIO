@@ -49,10 +49,11 @@ type loaded = {
 
 let portfolio_req =
   Caqti_type.(
-    t2 string string ->? t6 string string float string (option string) string)
-    "SELECT base_currency, var_horizons::text, confidence, horizon_method, \
-     var_limit::text, run_config::text FROM portfolios WHERE id = ? AND \
-     entity_id = ?"
+    string
+    ->? t7 string string string float string (option string) string)
+    "SELECT entity_id, base_currency, var_horizons::text, confidence, \
+     horizon_method, var_limit::text, run_config::text FROM portfolios WHERE \
+     id = ?"
 
 let positions_req =
   Caqti_type.(
@@ -91,14 +92,14 @@ let settings_of_row ~var_horizons_s ~confidence ~horizon_method ~var_limit_s =
   in
   Portfolio_settings.of_yojson json
 
-let load_portfolio (conn : Pg.t) ~entity_id ~portfolio_id =
+let load_portfolio (conn : Pg.t) ~portfolio_id =
   Pg.with_lock conn (fun () ->
       let module C = (val conn : Caqti_lwt.CONNECTION) in
-      fail_wrap (C.find_opt portfolio_req (portfolio_id, entity_id))
-      >>= function
+      fail_wrap (C.find_opt portfolio_req portfolio_id) >>= function
       | None -> Lwt.return_none
       | Some
-          ( base_currency,
+          ( entity_id,
+            base_currency,
             var_horizons_s,
             confidence,
             horizon_method,
@@ -352,6 +353,7 @@ let bundle_hash (b : Marketdata.bundle) =
 let input_metadata ~portfolio ~as_of ~snapshot ~bundle ~config ~positions_hash
     ~instruments_hash =
   let as_of_s = Calendar.to_string as_of in
+  let market_hash = bundle_hash bundle in
   let market_data =
     `Assoc
       [
@@ -364,12 +366,11 @@ let input_metadata ~portfolio ~as_of ~snapshot ~bundle ~config ~positions_hash
         ("dividends", `Int (List.length bundle.Marketdata.dividends));
         ( "undated_snapshots",
           `List [ `String "vols"; `String "spreads"; `String "dividends" ] );
-        ("hash", `String (bundle_hash bundle));
+        ("hash", `String market_hash);
       ]
   in
   let config_json = Config.to_yojson config in
   let config_hash = json_hash config_json in
-  let market_hash = bundle_hash bundle in
   let input_hash =
     "md5:"
     ^ Digest.to_hex
@@ -403,19 +404,30 @@ let input_metadata ~portfolio ~as_of ~snapshot ~bundle ~config ~positions_hash
         ("input_hash", `String input_hash);
       ] )
 
-let load (conn : Pg.t) ~entity_id ~portfolio_id ~as_of ~request_config =
-  load_portfolio conn ~entity_id ~portfolio_id >>= fun portfolio_opt ->
+let load (conn : Pg.t) ?entity_id ~portfolio_id ~as_of ~request_config () =
+  load_portfolio conn ~portfolio_id >>= fun portfolio_opt ->
   match portfolio_opt with
   | None ->
       Lwt.return_error
         (Errors.not_found ~field:"id" ("no such portfolio: " ^ portfolio_id))
   | Some portfolio -> (
-      match
-        resolve_config ~settings:portfolio.settings
-          ~run_config:portfolio.run_config ~request_config
-      with
-      | Error e -> Lwt.return_error (Errors.validation ~field:e.field e.message)
-      | Ok config -> (
+      let entity_matches =
+        match entity_id with
+        | None -> true
+        | Some expected -> String.equal expected portfolio.entity_id
+      in
+      if not entity_matches then
+        Lwt.return_error
+          (Errors.not_found ~field:"id" ("no such portfolio: " ^ portfolio_id))
+      else
+        let entity_id = portfolio.entity_id in
+        match
+          resolve_config ~settings:portfolio.settings
+            ~run_config:portfolio.run_config ~request_config
+        with
+        | Error e ->
+            Lwt.return_error (Errors.validation ~field:e.field e.message)
+        | Ok config -> (
           load_positions conn ~entity_id ~portfolio_id ~as_of >>= function
           | None ->
               Lwt.return_error
@@ -437,6 +449,13 @@ let load (conn : Pg.t) ~entity_id ~portfolio_id ~as_of ~request_config =
                       Market_pg.load_bundle ~as_of conn >|= fun bundle ->
                       Ok bundle)
                     (function
+                      | Invalid_argument m when m = "db: curve grid is empty" ->
+                          Lwt.return_error
+                            (Errors.validation ~field:"marketdata"
+                               (Printf.sprintf
+                                  "market-data bundle has no as-of data for \
+                                   %s; as_of must match a market date exactly"
+                                  (Calendar.to_string as_of)))
                       | Invalid_argument m ->
                           Lwt.return_error
                             (Errors.validation ~field:"marketdata" m)

@@ -74,17 +74,14 @@ let snapshot_fields j =
   match (j.positions_snapshot, j.instruments_snapshot) with
   | [], [] -> []
   | positions, instruments ->
-      [
-        ("positions", `List positions);
-        ("instruments", `List instruments);
-        ( "snapshot",
-          `Assoc
-            [
-              ("positions", `List positions); ("instruments", `List instruments);
-            ] );
-      ]
+      [ ("positions", `List positions); ("instruments", `List instruments) ]
 
-let to_yojson ?(with_rows = true) (j : t) =
+let to_yojson ?(with_rows = true) ?with_snapshots (j : t) =
+  let with_snapshots =
+    match with_snapshots with
+    | Some b -> b
+    | None -> with_rows
+  in
   `Assoc
     ([
        ("id", `String j.id);
@@ -104,7 +101,7 @@ let to_yojson ?(with_rows = true) (j : t) =
     @ optional_string "entity_id" j.entity_id
     @ optional_string "portfolio_id" j.portfolio_id
     @ optional_json "portfolio_settings" j.portfolio_settings
-    @ snapshot_fields j
+    @ (if with_snapshots then snapshot_fields j else [])
     @ optional_json "input_metadata" j.input_metadata
     @ optional_string "input_hash" j.input_hash
     @ if with_rows then [ ("rows", `List j.rows) ] else [])
@@ -205,11 +202,17 @@ let payload_of_yojson (j : Yojson.Basic.t) =
     let base = placeholder_inputs as_of base_currency in
     let holdings =
       try Holdings.holdings_of_yojson (`List positions_snapshot)
-      with _ -> []
+      with exn ->
+        invalid_arg
+          (Printf.sprintf "payload: malformed positions snapshot (%s)"
+             (Printexc.to_string exn))
     in
     let instruments =
       try Refdata.instruments_of_yojson (`List instruments_snapshot)
-      with _ -> []
+      with exn ->
+        invalid_arg
+          (Printf.sprintf "payload: malformed instruments snapshot (%s)"
+             (Printexc.to_string exn))
     in
     { base with Run.holdings; instruments }
   in

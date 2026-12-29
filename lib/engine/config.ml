@@ -956,14 +956,10 @@ let parse_run_config ?(base = default) j =
       (* Missing keys inherit [base]; explicit [null] still resets to the
          module default, preserving RIS-24 partial-config semantics when a
          portfolio layer supplies a non-default base. *)
-      let base_fields =
-        match to_yojson base with `Assoc fs -> fs | _ -> []
-      in
+      let base_fields = match to_yojson base with `Assoc fs -> fs | _ -> [] in
       let fields =
         fields
-        @ List.filter
-            (fun (k, _) -> not (List.mem_assoc k fields))
-            base_fields
+        @ List.filter (fun (k, _) -> not (List.mem_assoc k fields)) base_fields
       in
       let* () = cfg_check_keys "" cfg_config_keys fields in
       let parse_or key parse default =

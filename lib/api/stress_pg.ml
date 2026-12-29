@@ -31,34 +31,47 @@ let load_scenario_rows (conn : Pg.t) =
       let module C = (val conn : Caqti_lwt.CONNECTION) in
       fail_wrap (C.collect_list scenario_defs_req ()) >>= fun def_rows ->
       fail_wrap (C.collect_list scenario_shocks_req ()) >>= fun shock_rows ->
-  let defs =
-    List.map
-      (fun (scenario_id, version, label, narrative, kind, horizon_days, status)
-         ->
-        Stress.
-          { scenario_id; version; label; narrative; kind; horizon_days; status })
-      def_rows
-  in
-  let shocks =
-    List.map
-      (fun ( scenario_id,
-             version,
-             factor_id,
-             factor_spec_version,
-             shock_value,
-             unit ) ->
-        Stress.
-          {
-            scenario_id;
-            version;
-            factor_id;
-            factor_spec_version;
-            shock_value;
-            unit;
-          })
-      shock_rows
-  in
-  Lwt.return (defs, shocks))
+      let defs =
+        List.map
+          (fun ( scenario_id,
+                 version,
+                 label,
+                 narrative,
+                 kind,
+                 horizon_days,
+                 status ) ->
+            Stress.
+              {
+                scenario_id;
+                version;
+                label;
+                narrative;
+                kind;
+                horizon_days;
+                status;
+              })
+          def_rows
+      in
+      let shocks =
+        List.map
+          (fun ( scenario_id,
+                 version,
+                 factor_id,
+                 factor_spec_version,
+                 shock_value,
+                 unit ) ->
+            Stress.
+              {
+                scenario_id;
+                version;
+                factor_id;
+                factor_spec_version;
+                shock_value;
+                unit;
+              })
+          shock_rows
+      in
+      Lwt.return (defs, shocks))
 
 let load_scenarios ?(specs = []) ?(include_drafts = false) (conn : Pg.t) =
   load_scenario_rows conn >>= fun (defs, shocks) ->
@@ -98,7 +111,7 @@ let load_factor_observations ?as_of (conn : Pg.t) =
       |> Lwt.map (fun rows ->
              List.map
                (fun (factor_id, spec_version, data_vintage, date_s, level, ret)
-                    ->
+                  ->
                  let date =
                    try Risk_core.Calendar.of_string date_s
                    with Risk_core.Calendar.Invalid_date msg ->

@@ -291,8 +291,7 @@ let save (conn : t) (j : Job.t) =
       | Some sm -> persist_stress conn j.Job.id sm)
 
 let of_payload s =
-  try Some (Job.payload_of_yojson (Yojson.Basic.from_string s))
-  with _ -> None
+  Some (Job.payload_of_yojson (Yojson.Basic.from_string s))
 
 let create conn j = save conn j
 let update conn j = save conn j

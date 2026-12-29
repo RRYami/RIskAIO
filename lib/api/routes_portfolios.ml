@@ -48,15 +48,7 @@ let parse_request body =
                   let config =
                     match List.assoc_opt "config" fields with
                     | None | Some `Null -> Ok None
-                    | Some (`Assoc _ as v) -> (
-                        match Config.parse_partial_yojson v with
-                        | Ok _ -> Ok (Some v)
-                        | Error (e : Config.field_error) ->
-                            let field =
-                              if e.field = "" then "config"
-                              else "config." ^ e.field
-                            in
-                            Error (field_error field e.message))
+                    | Some (`Assoc _ as v) -> Ok (Some v)
                     | Some _ -> Error (field_error "config" "expected object")
                   in
                   match config with
@@ -71,11 +63,19 @@ let parse_request body =
 
 let entity_id_of_request req =
   match Uri.get_query_param (Cohttp.Request.uri req) "entity_id" with
-  | Some s when String.trim s <> "" -> Ok (String.trim s)
-  | _ ->
-      Error
-        (field_error "entity_id"
-           "query parameter entity_id is required for portfolio runs")
+  | Some s when String.trim s <> "" -> Some (String.trim s)
+  | _ -> None
+
+let validate_request_config = function
+  | None -> Ok ()
+  | Some v -> (
+      match Config.parse_partial_yojson v with
+      | Ok _ -> Ok ()
+      | Error (e : Config.field_error) ->
+          let field =
+            if e.field = "" then "config" else "config." ^ e.field
+          in
+          Error (field_error field e.message))
 
 let handle_post svc portfolio_id req body =
   let open Lwt.Infix in
@@ -83,34 +83,36 @@ let handle_post svc portfolio_id req body =
   match parse_request body_s with
   | Error e -> Errors.respond e
   | Ok request -> (
-      match entity_id_of_request req with
-      | Error e -> Errors.respond e
-      | Ok entity_id -> (
-          match Service.pg_conn svc with
-          | None ->
+      match Service.pg_conn svc with
+      | None -> (
+          match validate_request_config request.config with
+          | Error e -> Errors.respond e
+          | Ok () ->
               Errors.respond
                 (Errors.make ~status:`Service_unavailable ~code:"unavailable"
                    ~field:""
                    "portfolio runs require Postgres mode; start the API with \
-                    --db-url (memory-only mode has no portfolio data)")
-          | Some conn -> (
-              Portfolio_loader.load conn ~entity_id ~portfolio_id
-                ~as_of:request.as_of ~request_config:request.config
-              >>= function
-              | Error e -> Errors.respond e
-              | Ok loaded ->
-                  Service.submit
-                    ~entity_id:loaded.Portfolio_loader.portfolio.entity_id
-                    ~portfolio_id:loaded.portfolio.id
-                    ~portfolio_settings:loaded.portfolio_settings_json
-                    ~positions_snapshot:loaded.positions_json
-                    ~instruments_snapshot:loaded.instruments_json
-                    ~input_metadata:loaded.input_metadata
-                    ~input_hash:loaded.input_hash svc ~inputs:loaded.inputs
-                    ~config:loaded.config
-                  >>= fun job ->
-                  json_response ~status:`Accepted
-                    (Job.to_yojson ~with_rows:false job))))
+                    --db-url (memory-only mode has no portfolio data)"))
+      | Some conn -> (
+          Portfolio_loader.load conn
+            ?entity_id:(entity_id_of_request req)
+            ~portfolio_id ~as_of:request.as_of
+            ~request_config:request.config ()
+          >>= function
+          | Error e -> Errors.respond e
+          | Ok loaded ->
+              Service.submit
+                ~entity_id:loaded.Portfolio_loader.portfolio.entity_id
+                ~portfolio_id:loaded.portfolio.id
+                ~portfolio_settings:loaded.portfolio_settings_json
+                ~positions_snapshot:loaded.positions_json
+                ~instruments_snapshot:loaded.instruments_json
+                ~input_metadata:loaded.input_metadata
+                ~input_hash:loaded.input_hash svc ~inputs:loaded.inputs
+                ~config:loaded.config
+              >>= fun job ->
+              json_response ~status:`Accepted
+                (Job.to_yojson ~with_rows:false job)))
 
 let handle svc meth path req body =
   match (meth, path) with

@@ -59,6 +59,15 @@ let has_key key = function
   | `Assoc fields -> List.mem_assoc key fields
   | _ -> false
 
+let contains hay needle =
+  let lh = String.length hay and ln = String.length needle in
+  if ln = 0 then true
+  else
+    let rec go i =
+      i + ln <= lh && (String.sub hay i ln = needle || go (i + 1))
+    in
+    go 0
+
 let json_string j key =
   match Yojson.Basic.Util.member key j with
   | `String s -> s
@@ -244,10 +253,10 @@ let test_http_rejections () =
   let code, resp =
     call svc ~body:{|{"as_of":"2026-09-22"}|} `POST "/v1/portfolios/demo/runs"
   in
-  Alcotest.check Alcotest.int "missing entity status" 400 code;
-  let err_code, _, field = error_parts resp in
-  Alcotest.check Alcotest.string "missing entity code" "validation" err_code;
-  Alcotest.check Alcotest.string "missing entity field" "entity_id" field;
+  Alcotest.check Alcotest.int "omitted entity accepted in memory mode" 503 code;
+  let err_code, _, _ = error_parts resp in
+  Alcotest.check Alcotest.string "omitted entity memory code" "unavailable"
+    err_code;
   let code, _ = call svc `GET path in
   Alcotest.check Alcotest.int "GET not routed" 404 code
 
@@ -291,6 +300,140 @@ let test_failed_and_cancelled_jobs () =
     && cancelled.Risk_api.Job.pnl = []
     && cancelled.Risk_api.Job.diagnostics = []
     && cancelled.Risk_api.Job.var_limit = None)
+
+(* --- snapshot response shape, malformed persistence --- *)
+
+let test_snapshot_response_shape () =
+  let svc = api_svc () in
+  let inputs =
+    Risk_api.Job.placeholder_inputs (Calendar.of_string "2024-08-22") "EUR"
+  in
+  let positions =
+    List.init 16 (fun i ->
+        `Assoc
+          [
+            ("instrument_id", `String (Printf.sprintf "EQ-%02d" i));
+            ("quantity", `String "1");
+            ("market_value_local", `String "100");
+            ("currency", `String "EUR");
+            ("price", `String "10");
+            ("raw_identifier", `String "");
+            ("raw_identifier_type", `String "");
+            ("blob", `String (String.make 200 'x'));
+          ])
+  in
+  let instruments =
+    List.init 16 (fun i ->
+        `Assoc
+          [
+            ("instrument_id", `String (Printf.sprintf "EQ-%02d" i));
+            ("type", `String "EQUITY");
+            ("currency", `String "EUR");
+            ("terms", `Assoc []);
+            ("overlay", `Bool false);
+            ("base_instrument_id", `Null);
+            ("blob", `String (String.make 200 'x'));
+          ])
+  in
+  let job =
+    Lwt_main.run
+      (Risk_api.Service.submit
+         ~runner:(fun _ _ ~should_cancel:_ -> failwith "shape only")
+         ~positions_snapshot:positions ~instruments_snapshot:instruments svc
+         ~inputs ~config:Config.default
+      >>= fun job ->
+      Risk_api.Service.await ~timeout_s:10. svc job.Risk_api.Job.id)
+  in
+  let short_json = Risk_api.Job.to_yojson ~with_rows:false job in
+  let detail_json = Risk_api.Job.to_yojson job in
+  let short_s = Yojson.Basic.to_string short_json in
+  let detail_s = Yojson.Basic.to_string detail_json in
+  Alcotest.check Alcotest.bool "202/list omit positions" false
+    (has_key "positions" short_json);
+  Alcotest.check Alcotest.bool "202/list omit instruments" false
+    (has_key "instruments" short_json);
+  Alcotest.check Alcotest.bool "202/list omit nested snapshot" false
+    (has_key "snapshot" short_json);
+  Alcotest.check Alcotest.bool "detail includes positions" true
+    (has_key "positions" detail_json);
+  Alcotest.check Alcotest.bool "detail includes instruments" true
+    (has_key "instruments" detail_json);
+  Alcotest.check Alcotest.bool "detail has no nested snapshot duplicate" false
+    (has_key "snapshot" detail_json);
+  Alcotest.check Alcotest.int "detail positions count" 16
+    (List.length (json_list detail_json "positions"));
+  Alcotest.check Alcotest.int "detail instruments count" 16
+    (List.length (json_list detail_json "instruments"));
+  Alcotest.check Alcotest.bool "202/list response is smaller than detail" true
+    (String.length short_s + 1000 < String.length detail_s);
+  let list_code, list_resp = call svc `GET "/v1/runs" in
+  Alcotest.check Alcotest.int "list status" 200 list_code;
+  let list_job =
+    match list_resp with
+    | `List (job_json :: _) -> job_json
+    | _ -> Alcotest.fail "expected non-empty run list"
+  in
+  Alcotest.check Alcotest.bool "list omits positions" false
+    (has_key "positions" list_job);
+  Alcotest.check Alcotest.bool "list omits instruments" false
+    (has_key "instruments" list_job);
+  Alcotest.check Alcotest.bool "list omits nested snapshot" false
+    (has_key "snapshot" list_job);
+  let detail_code, detail_resp =
+    call svc `GET ("/v1/runs/" ^ job.Risk_api.Job.id)
+  in
+  Alcotest.check Alcotest.int "GET by id status" 200 detail_code;
+  Alcotest.check Alcotest.int "GET by id positions" 16
+    (List.length (json_list detail_resp "positions"));
+  Alcotest.check Alcotest.bool "GET by id no nested snapshot" false
+    (has_key "snapshot" detail_resp);
+  let payload = Risk_api.Job.payload_to_yojson job in
+  Alcotest.check Alcotest.bool "persisted snapshots stored once" true
+    (has_key "positions" payload
+    && has_key "instruments" payload
+    && not (has_key "snapshot" payload));
+  let roundtrip = Risk_api.Job.payload_of_yojson payload in
+  Alcotest.check Alcotest.int "roundtrip positions" 16
+    (List.length roundtrip.Risk_api.Job.positions_snapshot);
+  Alcotest.check Alcotest.int "roundtrip instruments" 16
+    (List.length roundtrip.Risk_api.Job.instruments_snapshot)
+
+let test_malformed_snapshot_fails_loud () =
+  let base_fields =
+    [
+      ("id", `String "run-bad");
+      ("created", `Float 1.0);
+      ("finished", `Null);
+      ("status", `String "done");
+      ("error", `Null);
+      ("as_of", `String "2024-08-22");
+      ("base_currency", `String "EUR");
+      ("config", Config.to_yojson Config.default);
+      ("diagnostics", `Assoc []);
+      ("rows", `List []);
+      ("pnl", `Assoc []);
+    ]
+  in
+  let make ?positions ?instruments () =
+    `Assoc
+      (base_fields
+      @ (match positions with Some p -> [ ("positions", p) ] | None -> [])
+      @
+      match instruments with Some i -> [ ("instruments", i) ] | None -> [])
+  in
+  let check label j needle =
+    match Risk_api.Job.payload_of_yojson j with
+    | _ -> Alcotest.failf "%s: expected malformed snapshot failure" label
+    | exception Invalid_argument msg ->
+        Alcotest.check Alcotest.bool (label ^ " message") true
+          (contains msg needle)
+  in
+  check "bad positions"
+    (make ~positions:(`List [ `Int 1 ]) ())
+    "positions snapshot";
+  check "bad instruments"
+    (make ~instruments:(`List [ `Int 1 ]) ())
+    "instruments snapshot"
 
 (* --- Postgres-gated helpers and tests --- *)
 
@@ -357,6 +500,69 @@ let find_demo conn =
   |> Lwt.map (function
        | Some (id, eid, Some as_of) -> Some (id, eid, as_of)
        | _ -> None)
+
+let find_seed_script () =
+  let has_script d =
+    Sys.file_exists (Filename.concat d "scripts/seed_demo.py")
+  in
+  let from_fixtures =
+    match Sys.getenv_opt "RISK_AI_FIXTURES" with
+    | Some d ->
+        let abs_d =
+          if Filename.is_relative d then Filename.concat (Sys.getcwd ()) d
+          else d
+        in
+        let root = Filename.dirname (Filename.dirname abs_d) in
+        if has_script root then Some root else None
+    | None -> None
+  in
+  let rec up d n =
+    if n < 0 then None
+    else if has_script d then Some d
+    else up (Filename.dirname d) (n - 1)
+  in
+  match from_fixtures with
+  | Some root -> Filename.concat root "scripts/seed_demo.py"
+  | None -> (
+      match up (Sys.getcwd ()) 4 with
+      | Some root -> Filename.concat root "scripts/seed_demo.py"
+      | None -> Alcotest.fail "scripts/seed_demo.py not found")
+
+let read_file path =
+  let ic = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in_noerr ic)
+    (fun () ->
+      let n = in_channel_length ic in
+      really_input_string ic n)
+
+let run_seed_script ~url =
+  let script = find_seed_script () in
+  let out = Filename.temp_file "seed_demo_" ".log" in
+  let fd = Unix.openfile out [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
+  let base_env =
+    Array.to_list (Unix.environment ())
+    |> List.filter (fun s ->
+           (not (String.starts_with ~prefix:"DATABASE_URL=" s))
+           && not (String.starts_with ~prefix:"RISK_AI_SEED_SKIP_GENERATE=" s))
+  in
+  let env =
+    Array.of_list
+      (("DATABASE_URL=" ^ url)
+      :: "RISK_AI_SEED_SKIP_GENERATE=1" :: base_env)
+  in
+  let pid =
+    Unix.create_process_env "python3" [| "python3"; script |] env Unix.stdin
+      fd fd
+  in
+  Unix.close fd;
+  let _, status = Unix.waitpid [] pid in
+  let text = read_file out in
+  Sys.remove out;
+  Alcotest.check Alcotest.bool
+    ("seed_demo.py exit status (output: " ^ text ^ ")")
+    true (status = Unix.WEXITED 0);
+  text
 
 let fixture_dir () =
   let rel = "fixtures/demo-v1" in
@@ -433,14 +639,19 @@ let test_demo_e2e () =
           | Some (portfolio_id, entity_id, as_of) ->
               let svc = service_of_conn conn in
               let path =
-                Printf.sprintf "/v1/portfolios/%s/runs?entity_id=%s"
-                  portfolio_id entity_id
+                Printf.sprintf "/v1/portfolios/%s/runs" portfolio_id
               in
               let body =
                 Yojson.Basic.to_string (`Assoc [ ("as_of", `String as_of) ])
               in
               submit_and_poll_lwt svc path body
               >>= fun (run_id, submitted, job) ->
+              Alcotest.check Alcotest.bool "202 omits positions snapshot" false
+                (has_key "positions" submitted);
+              Alcotest.check Alcotest.bool "202 omits instruments snapshot"
+                false (has_key "instruments" submitted);
+              Alcotest.check Alcotest.bool "202 omits nested snapshot" false
+                (has_key "snapshot" submitted);
               Alcotest.check Alcotest.string "202 entity_id" entity_id
                 (json_string submitted "entity_id");
               Alcotest.check Alcotest.string "202 portfolio_id" portfolio_id
@@ -490,6 +701,8 @@ let test_demo_e2e () =
                 (List.length (json_list job "positions"));
               Alcotest.check Alcotest.bool "instruments snapshot persisted" true
                 (List.length (json_list job "instruments") = 16);
+              Alcotest.check Alcotest.bool "GET omits nested snapshot" false
+                (has_key "snapshot" job);
               Alcotest.check Alcotest.bool "input metadata persisted" true
                 (has_key "input_metadata" job);
               Alcotest.check Alcotest.bool "input hash persisted" true
@@ -657,6 +870,13 @@ let test_db_scoping_and_validation () =
               let c, _, _ = error_parts (Yojson.Basic.from_string text) in
               Alcotest.check Alcotest.string "unknown portfolio code"
                 "not_found" c;
+              call_lwt ~body svc `POST "/v1/portfolios/no-such-portfolio/runs"
+              >>= fun (code, text) ->
+              Alcotest.check Alcotest.int
+                "unknown portfolio without entity 404" 404 code;
+              let c, _, _ = error_parts (Yojson.Basic.from_string text) in
+              Alcotest.check Alcotest.string "unknown portfolio no entity code"
+                "not_found" c;
               (* empty portfolio and then missing market data *)
               let empty_pf = "ris28-empty-" ^ suffix in
               exec conn
@@ -704,13 +924,16 @@ let test_db_scoping_and_validation () =
                   call_lwt ~body:old_body svc `POST path_empty
                   >>= fun (code, text) ->
                   Alcotest.check Alcotest.int "missing market data 400" 400 code;
-                  let c, _, field =
+                  let c, msg, field =
                     error_parts (Yojson.Basic.from_string text)
                   in
                   Alcotest.check Alcotest.string "missing market code"
                     "validation" c;
                   Alcotest.check Alcotest.string "missing market field"
                     "marketdata" field;
+                  Alcotest.check Alcotest.bool
+                    "exact market date message" true
+                    (contains msg "as_of must match a market date exactly");
                   Lwt.return_unit)
               >>= fun () ->
               (* config error on Demo is field-level *)
@@ -813,6 +1036,71 @@ let test_market_cutoff () =
                   Lwt.catch
                     (fun () -> exec conn "ROLLBACK")
                     (fun _ -> Lwt.return_unit)))
+
+let test_reseed_upgrade () =
+  match db_url () with
+  | None | Some "" -> Alcotest.skip ()
+  | Some url ->
+      with_conn url (fun conn ->
+          let open Lwt.Infix in
+          find_demo conn >>= fun demo ->
+          match demo with
+          | None -> Lwt.fail_with "seeded Demo portfolio not found"
+          | Some (portfolio_id, entity_id, as_of) ->
+              let module C = (val conn : Caqti_lwt.CONNECTION) in
+              let cfg_req =
+                Caqti_type.(t2 string string ->? string)
+                  "SELECT run_config::text FROM portfolios WHERE id = ? AND \
+                   entity_id = ?"
+              in
+              exec conn
+                (Printf.sprintf
+                   "UPDATE portfolios SET run_config = run_config - \
+                    'history_days' WHERE id = '%s' AND entity_id = '%s'"
+                   portfolio_id entity_id)
+              >>= fun () ->
+              fail_wrap (C.find_opt cfg_req (portfolio_id, entity_id))
+              >>= fun before_opt ->
+              (match before_opt with
+              | Some txt ->
+                  let cfg = Yojson.Basic.from_string txt in
+                  Alcotest.check Alcotest.bool
+                    "old-style row lacks history_days" false
+                    (match
+                       Yojson.Basic.Util.member "history_days" cfg
+                     with
+                    | `Null -> false
+                    | _ -> true)
+              | None -> Alcotest.fail "Demo portfolio missing before reseed");
+              let output = run_seed_script ~url in
+              Alcotest.check Alcotest.bool
+                "reseed upgrade not reported as conflict" false
+                (contains output "  - portfolios:");
+              fail_wrap (C.find_opt cfg_req (portfolio_id, entity_id))
+              >>= fun after_opt ->
+              (match after_opt with
+              | Some txt ->
+                  let cfg = Yojson.Basic.from_string txt in
+                  let hd =
+                    Yojson.Basic.Util.(cfg |> member "history_days" |> to_int)
+                  in
+                  Alcotest.check Alcotest.int "reseeded history_days" 299 hd
+              | None -> Alcotest.fail "Demo portfolio missing after reseed");
+              let svc = service_of_conn conn in
+              let path =
+                Printf.sprintf "/v1/portfolios/%s/runs" portfolio_id
+              in
+              let body =
+                Yojson.Basic.to_string (`Assoc [ ("as_of", `String as_of) ])
+              in
+              submit_and_poll_lwt svc path body
+              >>= fun (_run_id, _submitted, job) ->
+              Alcotest.check Alcotest.string "reseeded run status" "done"
+                (json_string job "status");
+              let cfg = Yojson.Basic.Util.member "config" job in
+              Alcotest.check Alcotest.int "reseeded run history_days" 299
+                Yojson.Basic.Util.(cfg |> member "history_days" |> to_int);
+              Lwt.return_unit)
 
 let test_historical_immutability () =
   match db_url () with
@@ -918,16 +1206,21 @@ let () =
             test_resolve_config_precedence;
           Alcotest.test_case "failed-and-cancelled-no-results" `Quick
             test_failed_and_cancelled_jobs;
+          Alcotest.test_case "malformed-snapshot-fails-loud" `Quick
+            test_malformed_snapshot_fails_loud;
         ] );
       ( "http",
         [
           Alcotest.test_case "memory-503" `Quick test_memory_503;
           Alcotest.test_case "rejects-inline-and-validates" `Quick
             test_http_rejections;
+          Alcotest.test_case "snapshot-response-shape" `Quick
+            test_snapshot_response_shape;
         ] );
       ( "db",
         [
           Alcotest.test_case "demo-e2e" `Quick test_demo_e2e;
+          Alcotest.test_case "reseed-upgrade" `Quick test_reseed_upgrade;
           Alcotest.test_case "scoping-and-validation" `Quick
             test_db_scoping_and_validation;
           Alcotest.test_case "market-cutoff" `Quick test_market_cutoff;

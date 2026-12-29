@@ -104,7 +104,9 @@ let market_state (b : Marketdata.bundle) as_of =
   if prices = [] || fx = [] || crows = [] then
     raise
       (Market_data_error
-         ("market-data bundle has no as-of data for " ^ Calendar.to_string as_of));
+         ("market-data bundle has no as-of data for "
+        ^ Calendar.to_string as_of
+        ^ "; as_of must match a market date exactly"));
   (* Validate every dated curve group before sorting rows by tenor_years, so
      mislabelled/misordered/non-finite grids cannot be silently reinterpreted. *)
   (try Marketdata.check_curve_grid b.curves
