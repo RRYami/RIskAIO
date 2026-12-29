@@ -380,7 +380,7 @@ let test_snapshot_response_shape () =
   Alcotest.check Alcotest.bool "list omits nested snapshot" false
     (has_key "snapshot" list_job);
   let detail_code, detail_resp =
-    call svc `GET ("/v1/runs/" ^ job.Risk_api.Job.id)
+    call svc `GET ("/api/runs/" ^ job.Risk_api.Job.id)
   in
   Alcotest.check Alcotest.int "GET by id status" 200 detail_code;
   Alcotest.check Alcotest.int "GET by id positions" 16
@@ -515,18 +515,26 @@ let submit_and_poll_lwt svc path body =
       if n > 3000 then Lwt.fail_with ("timed out waiting for run " ^ id)
       else
         Lwt_unix.sleep 0.1 >>= fun () ->
+        (* Polling uses the v1 run summary, which is readable in every state
+           (queued/running/failed/cancelled/done). *)
         call_lwt svc `GET ("/v1/runs/" ^ id) >>= fun (code, text) ->
         if code <> 200 then
           Lwt.fail_with (Printf.sprintf "GET run returned %d: %s" code text)
         else
-          let job = Yojson.Basic.from_string text in
-          match json_string job "status" with
-          | "done" -> Lwt.return (id, submitted, job)
+          let summary = Yojson.Basic.from_string text in
+          match json_string summary "status" with
+          | "done" ->
+              (* The rest of this suite inspects the full persisted legacy job. *)
+              call_lwt svc `GET ("/api/runs/" ^ id) >>= fun (code, text) ->
+              if code <> 200 then
+                Lwt.fail_with
+                  (Printf.sprintf "GET full run returned %d: %s" code text)
+              else Lwt.return (id, submitted, Yojson.Basic.from_string text)
           | "failed" | "cancelled" ->
               Lwt.fail_with
                 (Printf.sprintf "run %s ended %s: %s" id
-                   (json_string job "status")
-                   (match Yojson.Basic.Util.member "error" job with
+                   (json_string summary "status")
+                   (match Yojson.Basic.Util.member "error" summary with
                    | `String s -> s
                    | _ -> ""))
           | _ -> poll (n + 1)
@@ -868,7 +876,7 @@ let test_demo_e2e () =
               (* restart: new connection/service reads persisted analytics *)
               connect_schema url schema >>= fun conn2 ->
               let svc2 = service_of_conn conn2 in
-              call_lwt svc2 `GET ("/v1/runs/" ^ run_id) >>= fun (code, text) ->
+              call_lwt svc2 `GET ("/api/runs/" ^ run_id) >>= fun (code, text) ->
               Alcotest.check Alcotest.int "restart GET status" 200 code;
               let reloaded = Yojson.Basic.from_string text in
               Alcotest.check Alcotest.string "restart status" "done"
@@ -1269,7 +1277,7 @@ let test_historical_immutability () =
               >>= fun () ->
               connect_schema url schema >>= fun conn2 ->
               let svc2 = service_of_conn conn2 in
-              call_lwt svc2 `GET ("/v1/runs/" ^ run_id) >>= fun (code, text) ->
+              call_lwt svc2 `GET ("/api/runs/" ^ run_id) >>= fun (code, text) ->
               Alcotest.check Alcotest.int "GET after edit" 200 code;
               let reloaded = Yojson.Basic.from_string text in
               Alcotest.check Alcotest.bool "historical rows unchanged" true
