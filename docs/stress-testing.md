@@ -63,6 +63,11 @@ runbook for hierarchy changes, flags, and known limitations.
   shocks only `EQ_WORLD` implicitly moves rates, credit, vol, etc. by their
   historical regressions. To override, shock the factor explicitly (its
   specified value then reproduces exactly).
+- Equity, ETF and fund positions are treated as **excess returns**
+  (`S = S0 × exp(log_shock)`, no risk-free/dividend carry over the horizon);
+  `EQ_*`, `FX_*_BASKET` and `CMD_OIL` panel factors use log returns, so a
+  −20% level move is `ln(0.8) = −0.22314` and a macro shock is a log shock
+  directly.
 - All stress repricing uses a **1-day horizon by default** (`horizon_days = 1`
   for hypothetical scenarios and historical windows, and
   `worst_window_horizon_days = 1` for worst-window stress; macro scenarios also

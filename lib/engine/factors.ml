@@ -434,6 +434,10 @@ let mvp_specs =
   [
     (* Equal weights: synthetic placeholder until the database service
        supplies index market caps (contract Q4); a spec row, not code. *)
+    (* Macro equity, FX-basket and oil factors use log returns so they share
+       units with the instrument/FX stress targets (D11): a -20% level move
+       enters the factor as ln(0.8) = -0.22314 and a macro shock is directly
+       a log shock. *)
     spec_of "EQ_WORLD" "equity"
       (Weighted
          {
@@ -441,23 +445,23 @@ let mvp_specs =
              [ "IDX:SPX"; "IDX:SXXP"; "IDX:TOPIX"; "IDX:FTSE"; "IDX:HSI" ];
            weights = [ 0.2; 0.2; 0.2; 0.2; 0.2 ];
          })
-      Simple;
+      Log_return;
     spec_of "FX_USD_BASKET" "fx"
       (Weighted { constituents = [ "FX:USD" ]; weights = [ 1. ] })
-      Simple;
+      Log_return;
     spec_of "FX_EUR_BASKET" "fx"
       (Weighted
          { constituents = [ "FX:GBP"; "FX:JPY" ]; weights = [ 0.5; 0.5 ] })
-      Simple;
+      Log_return;
     spec_of "EQ_EUROPE" "equity"
       (Weighted { constituents = [ "IDX:SXXP" ]; weights = [ 1. ] })
-      Simple;
+      Log_return;
     spec_of "EQ_US" "equity"
       (Weighted { constituents = [ "IDX:SPX" ]; weights = [ 1. ] })
-      Simple;
+      Log_return;
     spec_of "EQ_JP" "equity"
       (Weighted { constituents = [ "IDX:TOPIX" ]; weights = [ 1. ] })
-      Simple;
+      Log_return;
   ]
   @ rates
   @ [
@@ -466,7 +470,7 @@ let mvp_specs =
       spec_of "VOL_EQ_VIX" "vol" (Diff_series "VOL:VIX") Diff;
       spec_of "CMD_OIL" "commodity"
         (Weighted { constituents = [ "FUT:OIL" ]; weights = [ 1. ] })
-        Simple;
+        Log_return;
     ]
 
 (* --- JSON (registry/persistence representation, plan D7) --- *)

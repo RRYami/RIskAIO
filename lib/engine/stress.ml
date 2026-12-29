@@ -26,9 +26,10 @@
     Δz_credit with no double counting. A benchmark tenor fit is only also
     emitted as [IR:B:<tenor>] when B is in the book's curves ([book_curves]);
     otherwise it exists only to feed corporates and would be an unknown engine
-    factor. Stray curve-tenor targets on credit curves stay summed into
-    [spread_shift]. Vol: [VOL_EQ_VIX] points in [dx] map to a uniform
-    per-underlying sigma shift (points/100) at the call site. *)
+    factor. Stray curve-tenor targets on credit curves are averaged per curve
+    into [spread_shift] (not summed) and their counts are returned in
+    [credit_tenor_counts] for diagnostics. Vol: [VOL_EQ_VIX] points in [dx]
+    map to a uniform per-underlying sigma shift (points/100) at the call site. *)
 
 exception Stress_error of string
 
@@ -324,6 +325,8 @@ type translated = {
   spread_shift : (string * float) list;  (** curve_id -> decimal shift *)
   beta_pnl : (string * float) list;  (** target_id -> linear beta P&L *)
   vol_points : float;  (** ΔVOL_EQ_VIX in points, 0 if factor absent *)
+  credit_tenor_counts : (string * int) list;
+      (** curve_id -> number of stray credit-tenor predictions averaged *)
 }
 
 let is_credit_curve curve_id =
@@ -349,6 +352,18 @@ let translate ?(credit_rates = []) ?(book_curves = [])
   let add_spread curve v =
     let cur = Hashtbl.find_opt spread_map curve |> Option.value ~default:0. in
     Hashtbl.replace spread_map curve (cur +. v)
+  in
+  let credit_tenor_sums = Hashtbl.create 16 in
+  let credit_tenor_counts = Hashtbl.create 16 in
+  let add_stray_credit_tenor curve v =
+    let sum =
+      Hashtbl.find_opt credit_tenor_sums curve |> Option.value ~default:0.
+    in
+    let n =
+      Hashtbl.find_opt credit_tenor_counts curve |> Option.value ~default:0
+    in
+    Hashtbl.replace credit_tenor_sums curve (sum +. v);
+    Hashtbl.replace credit_tenor_counts curve (n + 1)
   in
   let credit_links =
     let seen = Hashtbl.create 16 in
@@ -378,9 +393,9 @@ let translate ?(credit_rates = []) ?(book_curves = [])
           let curve_id = curve_of_tenor_target fit.target_id in
           if is_credit_curve curve_id then
             (* D8: credit curves price via spread_shift, never IR vectors.
-                Stray tenor targets on one credit curve are summed into the
-                same key; callers should pre-aggregate into one curve target. *)
-            add_spread curve_id v
+               Stray tenor targets on one credit curve are averaged per curve
+               (not summed) before combining with any Credit_curve target. *)
+            add_stray_credit_tenor curve_id v
           else
             let credits = credits_for curve_id in
             if credits = [] then engine := ("IR:" ^ fit.target_id, v) :: !engine
@@ -400,8 +415,17 @@ let translate ?(credit_rates = []) ?(book_curves = [])
       | Stress_model.Credit_curve -> add_spread fit.target_id v
       | Stress_model.Portfolio -> ())
     model.fits;
+  Hashtbl.iter
+    (fun curve sum ->
+      let n = Hashtbl.find credit_tenor_counts curve in
+      add_spread curve (sum /. float_of_int n))
+    credit_tenor_sums;
   let spread =
     Hashtbl.to_seq spread_map |> List.of_seq
+    |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+  in
+  let stray_counts =
+    Hashtbl.to_seq credit_tenor_counts |> List.of_seq
     |> List.sort (fun (a, _) (b, _) -> String.compare a b)
   in
   {
@@ -409,6 +433,7 @@ let translate ?(credit_rates = []) ?(book_curves = [])
     spread_shift = spread;
     beta_pnl = List.rev !pnl;
     vol_points;
+    credit_tenor_counts = stray_counts;
   }
 
 (** Engine shock vector aligned with [factor_names]. Translated names not

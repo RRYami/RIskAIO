@@ -15,6 +15,11 @@
     data fails the build with the full list — a position is never silently
     dropped.
 
+    Equity carry convention (D11): equity, ETF and fund positions are treated
+    as excess returns. Their value is [S0 * exp(log_shock)] with no risk-free
+    or dividend carry applied over the horizon; [r] and dividend yield enter
+    option and future carries only.
+
     Divergence: instrument ids are strings (36-char UUID text, as stored); the
     Python side uses [UUID] objects — same values, different type. *)
 

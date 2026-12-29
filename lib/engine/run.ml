@@ -1039,6 +1039,11 @@ let macro_stress_rows ?bundle pricer (book : Pricing.book) v0 nav
           ("horizon_days", `Int sc.horizon_days);
           ("lambda", `Float macro.model.lambda);
           ("vol_points", `Float tr.vol_points);
+          ( "credit_tenor_counts",
+            `Assoc
+              (List.map
+                 (fun (c, n) -> (c, `Int n))
+                 tr.credit_tenor_counts) );
         ]
       in
       emit sc.id "pnl" pnl (Some base) meta;
@@ -1457,7 +1462,28 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
     diag @ vdiag
     @ (match macro_stress with
       | None -> []
-      | Some macro -> stress_model_diag macro)
+      | Some macro ->
+          let counts = Hashtbl.create 16 in
+          List.iter
+            (fun (fit : Stress_model.fit) ->
+              match fit.target_kind with
+              | Stress_model.Curve_tenor ->
+                  let curve_id = Stress.curve_of_tenor_target fit.target_id in
+                  if Stress.is_credit_curve curve_id then
+                    let n =
+                      Hashtbl.find_opt counts curve_id
+                      |> Option.value ~default:0
+                    in
+                    Hashtbl.replace counts curve_id (n + 1)
+              | _ -> ())
+            macro.model.fits;
+          let credit_tenor_counts =
+            Hashtbl.to_seq counts |> List.of_seq
+            |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+            |> List.map (fun (c, n) -> (c, `Int n))
+          in
+          stress_model_diag macro
+          @ [ ("credit_tenor_counts", `Assoc credit_tenor_counts) ])
     @ [
         ( "method",
           `String
