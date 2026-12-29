@@ -81,6 +81,15 @@ let expect_http_validation svc ~body ~field =
   Alcotest.check Alcotest.string "error.field" field actual_field;
   Alcotest.check Alcotest.bool "non-empty message" true (message <> "")
 
+let expect_http_error svc ?body meth path ~status ~code =
+  let actual_status, resp = call svc ?body meth path in
+  Alcotest.check Alcotest.int ("status for " ^ path) status actual_status;
+  let err_code, message, _ =
+    error_field_and_message (Yojson.Basic.to_string resp)
+  in
+  Alcotest.check Alcotest.string ("error.code for " ^ path) code err_code;
+  Alcotest.check Alcotest.bool "non-empty message" true (message <> "")
+
 let post_job_config svc body =
   let code, resp = call svc ~body `POST "/api/runs" in
   Alcotest.check Alcotest.int "accepted" 202 code;
@@ -439,6 +448,77 @@ let test_http_parse_errors () =
   Alcotest.check Alcotest.string "malformed JSON field" "body" field;
   Alcotest.check Alcotest.bool "malformed JSON message" true (message <> "")
 
+let test_http_holding_decimal_errors () =
+  let svc = api_svc () in
+  let holding ?(quantity = "10") ?(market_value_local = "100") ?(price = "10")
+      () =
+    `Assoc
+      [
+        ("instrument_id", `String "EQ:A");
+        ("quantity", `String quantity);
+        ("market_value_local", `String market_value_local);
+        ("currency", `String "EUR");
+        ("price", `String price);
+        ("raw_identifier", `String "A");
+        ("raw_identifier_type", `String "ISIN");
+      ]
+  in
+  let body holdings =
+    Yojson.Basic.to_string
+      (`Assoc
+         (List.map
+            (fun (k, v) ->
+              if k = "holdings" then (k, `List holdings) else (k, v))
+            (base_fields ())))
+  in
+  let check ~path ~holdings ~field =
+    let body = body holdings in
+    let code, resp = call svc ~body `POST path in
+    Alcotest.check Alcotest.int ("status for " ^ field) 400 code;
+    let err_code, message, actual_field =
+      error_field_and_message (Yojson.Basic.to_string resp)
+    in
+    Alcotest.check Alcotest.string "error.code" "validation" err_code;
+    Alcotest.check Alcotest.string "error.field" field actual_field;
+    Alcotest.check Alcotest.bool "non-empty message" true (message <> "")
+  in
+  check ~path:"/api/runs"
+    ~holdings:[ holding ~quantity:"abc" () ]
+    ~field:"holdings[0].quantity";
+  check ~path:"/v1/runs"
+    ~holdings:[ holding (); holding ~market_value_local:"not-a-decimal" () ]
+    ~field:"holdings[1].market_value_local";
+  check ~path:"/api/runs"
+    ~holdings:[ holding ~price:"bad" () ]
+    ~field:"holdings[0].price"
+
+let failing_svc () =
+  let fail _ = Lwt.fail (Failure "store boom") in
+  let store : Risk_api.Service.store =
+    {
+      create = fail;
+      update = fail;
+      get = (fun _ -> Lwt.fail (Failure "store boom"));
+      list = (fun () -> Lwt.fail (Failure "store boom"));
+    }
+  in
+  {
+    Risk_api.Service.store;
+    flags = Hashtbl.create 4;
+    mu = Lwt_mutex.create ();
+    seq = 0;
+  }
+
+let test_http_internal_errors () =
+  let svc = failing_svc () in
+  expect_http_error svc `GET "/api/runs" ~status:500 ~code:"internal";
+  expect_http_error svc `GET "/api/runs/run-x" ~status:500 ~code:"internal";
+  expect_http_error svc `GET "/api/runs/run-x/pnl?h=h1" ~status:500
+    ~code:"internal";
+  expect_http_error svc ~body:(body_with ()) `POST "/api/runs" ~status:500
+    ~code:"internal";
+  expect_http_error svc `DELETE "/api/runs/run-x" ~status:500 ~code:"internal"
+
 (* --- HTTP: every Config.validate rule has a code + field path --- *)
 
 let stress_scenario ?(horizon_days = `Int 1) () =
@@ -633,6 +713,9 @@ let () =
         [
           Alcotest.test_case "config-merge" `Quick test_http_config_merge;
           Alcotest.test_case "parse-errors" `Quick test_http_parse_errors;
+          Alcotest.test_case "holding-decimal-errors" `Quick
+            test_http_holding_decimal_errors;
+          Alcotest.test_case "internal-errors" `Quick test_http_internal_errors;
           Alcotest.test_case "validation-rules" `Quick
             test_http_validation_rules;
         ] );

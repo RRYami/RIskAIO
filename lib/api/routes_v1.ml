@@ -27,10 +27,37 @@ let with_field field f =
   with
   | Yojson.Basic.Util.Type_error (m, _) -> Error (field_error field m)
   | Yojson.Json_error m -> Error (field_error field ("bad JSON: " ^ m))
+  | Money.Invalid_decimal m -> Error (field_error field m)
   | Invalid_argument m -> Error (field_error field m)
   | Failure m -> Error (field_error field m)
   | Calendar.Invalid_date m ->
       Error (field_error field ("invalid date: " ^ m))
+
+let parse_holding index j =
+  let base = Printf.sprintf "holdings[%d]" index in
+  let check_decimal key =
+    try
+      (match Yojson.Basic.Util.member key j with
+      | `String s -> ignore (Money.decimal_of_string s)
+      | _ -> ());
+      Ok ()
+    with Money.Invalid_decimal m -> Error (field_error (base ^ "." ^ key) m)
+  in
+  let* () = check_decimal "quantity" in
+  let* () = check_decimal "market_value_local" in
+  let* () = check_decimal "price" in
+  with_field base (fun () -> Holdings.row_of_yojson j)
+
+let parse_holdings = function
+  | `List items ->
+      let rec go i acc = function
+        | [] -> Ok (List.rev acc)
+        | item :: rest ->
+            let* row = parse_holding i item in
+            go (i + 1) (row :: acc) rest
+      in
+      go 0 [] items
+  | _ -> Error (field_error "holdings" "expected array")
 
 let require fields key =
   match List.assoc_opt key fields with
@@ -81,11 +108,7 @@ let parse_run_request body =
       let* base_currency = require_string fields "base_currency" in
       let* holdings =
         let* v = require fields "holdings" in
-        match v with
-        | `List _ ->
-            with_field "holdings" (fun () ->
-                Holdings.holdings_of_yojson v)
-        | _ -> Error (field_error "holdings" "expected array")
+        parse_holdings v
       in
       let* instruments =
         let* v = require fields "instruments" in
@@ -159,8 +182,11 @@ let submit svc body =
         (function
           | Run.Engine_config_error m ->
               Errors.respond (field_error "config" m)
-          | exn ->
-              Errors.respond (field_error "" (Printexc.to_string exn)))
+          | exn -> Errors.respond (Errors.internal (Printexc.to_string exn)))
+
+let catch_internal f =
+  Lwt.catch f (fun exn ->
+      Errors.respond (Errors.internal (Printexc.to_string exn)))
 
 let handle_runs svc meth path req body =
   let open Lwt.Infix in
@@ -168,45 +194,48 @@ let handle_runs svc meth path req body =
   | `POST, [ "runs" ] -> Some (submit svc body)
   | `GET, [ "runs" ] ->
       Some
-        (Service.list svc >>= fun jobs ->
-         json_response
-           (`List (List.map (Job.to_yojson ~with_rows:false) jobs)))
+        (catch_internal (fun () ->
+             Service.list svc >>= fun jobs ->
+             json_response
+               (`List (List.map (Job.to_yojson ~with_rows:false) jobs))))
   | `GET, [ "runs"; id ] ->
       Some
-        (Service.get svc id >>= function
-         | None ->
-             Errors.respond
-               (Errors.not_found ~field:"id" ("no such run: " ^ id))
-         | Some job -> json_response (Job.to_yojson job))
-  | `GET, [ "runs"; id; "pnl" ] ->
-      Some
-        (Service.get svc id >>= function
-         | None ->
-             Errors.respond
-               (Errors.not_found ~field:"id" ("no such run: " ^ id))
-         | Some job -> (
-             let uri = Cohttp.Request.uri req in
-             match Uri.get_query_param uri "h" with
+        (catch_internal (fun () ->
+             Service.get svc id >>= function
              | None ->
                  Errors.respond
-                   (field_error "h" "missing query param h (e.g. ?h=h1)")
-             | Some h -> (
-                 match List.assoc_opt h job.Job.pnl with
+                   (Errors.not_found ~field:"id" ("no such run: " ^ id))
+             | Some job -> json_response (Job.to_yojson job)))
+  | `GET, [ "runs"; id; "pnl" ] ->
+      Some
+        (catch_internal (fun () ->
+             Service.get svc id >>= function
+             | None ->
+                 Errors.respond
+                   (Errors.not_found ~field:"id" ("no such run: " ^ id))
+             | Some job -> (
+                 let uri = Cohttp.Request.uri req in
+                 match Uri.get_query_param uri "h" with
                  | None ->
                      Errors.respond
-                       (Errors.not_found ~field:"h"
-                          ("no pnl for horizon " ^ h))
-                 | Some a ->
-                     json_response
-                       (`Assoc
-                         [
-                           ("horizon", `String h);
-                           ( "pnl",
-                             `List
-                               (List.map
-                                  (fun x -> `Float x)
-                                  (Array.to_list a)) );
-                         ]))))
+                       (field_error "h" "missing query param h (e.g. ?h=h1)")
+                 | Some h -> (
+                     match List.assoc_opt h job.Job.pnl with
+                     | None ->
+                         Errors.respond
+                           (Errors.not_found ~field:"h"
+                              ("no pnl for horizon " ^ h))
+                     | Some a ->
+                         json_response
+                           (`Assoc
+                              [
+                                ("horizon", `String h);
+                                ( "pnl",
+                                  `List
+                                    (List.map
+                                       (fun x -> `Float x)
+                                       (Array.to_list a)) );
+                              ])))))
   | `DELETE, [ "runs"; id ] ->
       Some
         (Lwt.catch
@@ -217,14 +246,10 @@ let handle_runs svc meth path req body =
              | Not_found ->
                  Errors.respond
                    (Errors.not_found ~field:"id" ("no such run: " ^ id))
-             | exn ->
-                 Errors.respond
-                   (field_error "" (Printexc.to_string exn))))
+             | exn -> Errors.respond (Errors.internal (Printexc.to_string exn))))
   | _ -> None
 
 module type Route = sig
-  val name : string
-
   val handle :
     Service.t ->
     Cohttp.Code.meth ->
@@ -235,7 +260,6 @@ module type Route = sig
 end
 
 module Runs : Route = struct
-  let name = "runs"
   let handle = handle_runs
 end
 
