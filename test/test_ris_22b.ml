@@ -318,6 +318,16 @@ let test_drop_leading_values () =
   let base =
     Factors.spec_of "D" "test" (Factors.Diff_series "SPRD:S") Factors.Diff
   in
+  (match Factors.spec_to_yojson { base with drop_leading = 1 } with
+  | `Assoc fields ->
+      Alcotest.check
+        (Alcotest.option Alcotest.int)
+        "json-lag-key" (Some 1)
+        (List.assoc_opt "lag" fields
+        |> Option.map (function `Int i -> i | _ -> -1));
+      Alcotest.check Alcotest.bool "json-no-drop-leading-key" false
+        (List.mem_assoc "drop_leading" fields)
+  | _ -> Alcotest.fail "spec_to_yojson not an object");
   let _, col = Factors.build_one panel base in
   Alcotest.check (Alcotest.float 1e-12) "base-0" 0.002 col.(0);
   Alcotest.check (Alcotest.float 1e-12) "base-1" 0.003 col.(1);

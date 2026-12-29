@@ -521,7 +521,8 @@ let spec_to_yojson (spec : factor_spec) =
       ("construct", construct_to_yojson spec.construct);
       ("return_type", `String (ret_type_to_string spec.ret_type));
       ("calendar", `String (calendar_to_string spec.calendar));
-      ("drop_leading", `Int spec.drop_leading);
+      (* Keep the "lag" wire key for spec_hash / spec_version = "v1" compatibility; lib/api/pg.ml stores md5(spec_json) under v1 with ON CONFLICT DO NOTHING. *)
+      ("lag", `Int spec.drop_leading);
       ("zscore", `Bool spec.zscore);
     ]
 
