@@ -436,7 +436,8 @@ let test_unknown_factor_fails () =
           in
           match job.Risk_api.Job.status with
           | Risk_api.Job.Failed msg ->
-              Alcotest.check Alcotest.bool "names config.stress_macro" true
+              (* Engine scenario-application errors pass through unchanged. *)
+              Alcotest.check Alcotest.bool "no config.stress_macro prefix" false
                 (contains msg "config.stress_macro");
               Alcotest.check Alcotest.bool "names factor" true
                 (contains msg "NO_SUCH_FACTOR")
@@ -521,12 +522,134 @@ let test_future_data_relative_to_as_of () =
           in
           match job.Risk_api.Job.status with
           | Risk_api.Job.Failed msg ->
-              Alcotest.check Alcotest.bool "names config.stress_macro" true
-                (contains msg "config.stress_macro")
+              Alcotest.check Alcotest.bool "no config.stress_macro prefix" false
+                (contains msg "config.stress_macro");
+              Alcotest.check Alcotest.bool "names historical date" true
+                (contains msg "historical date")
           | s ->
               Alcotest.failf "expected failed, got %s"
                 (Risk_api.Job.string_of_status s)))
   | None -> Alcotest.skip ()
+
+(* --- RIS-26 review fixes --- *)
+
+let test_index_currency_mapping () =
+  let check sid expected =
+    let meta = Risk_api.Macro_loader.meta_of_series_id sid in
+    Alcotest.check Alcotest.string sid expected meta.Stress_panel.currency
+  in
+  check "IDX:SXXP" "EUR";
+  check "IDX:TOPIX" "JPY";
+  check "IDX:FTSE" "GBP";
+  check "IDX:HSI" "HKD";
+  check "IDX:SPX" "USD";
+  check "IDX:DJIA" "USD"
+
+let test_iso_date_vintage_selection () =
+  let mk ~vintage ~date ~level : Risk_api.Macro_loader.factor_row =
+    {
+      factor_id = "IDX:SPX";
+      spec_version = "v2";
+      data_vintage = vintage;
+      date = Calendar.of_string date;
+      level = Some level;
+      ret = None;
+    }
+  in
+  let rows =
+    [
+      mk ~vintage:"2024-01-01" ~date:"2023-12-29" ~level:100.;
+      mk ~vintage:"2024-01-10" ~date:"2024-01-09" ~level:110.;
+      mk ~vintage:"2024-01-20" ~date:"2024-01-12" ~level:120.;
+    ]
+  in
+  let pick as_of =
+    let p =
+      Risk_api.Macro_loader.panel_of_rows ~as_of:(Calendar.of_string as_of) rows
+    in
+    let r = List.hd p.Stress_panel.rows in
+    (p.Stress_panel.vintage, r.Stress_panel.value)
+  in
+  let check label as_of expected =
+    Alcotest.check
+      (Alcotest.pair Alcotest.string (Alcotest.float 1e-12))
+      label expected (pick as_of)
+  in
+  check "latest before as_of" "2024-01-05" ("2024-01-01", 100.);
+  check "vintage equal to as_of included" "2024-01-10" ("2024-01-10", 110.);
+  (* The later 2024-01-20 vintage has a visible row date (2024-01-12), but its
+     vintage label is after as_of and must still be excluded. *)
+  check "later vintage excluded" "2024-01-15" ("2024-01-10", 110.);
+  check "latest after window" "2024-01-20" ("2024-01-20", 120.);
+  check "strictly before next vintage" "2024-01-09" ("2024-01-01", 100.)
+
+let dummy_macro : Run.macro_stress =
+  {
+    model =
+      {
+        Stress_model.orth =
+          {
+            Orthogonalize.ids = [||];
+            means = [||];
+            sds_x = [||];
+            v = [||];
+            r = [||];
+            z = [||];
+          };
+        lambda = 1.;
+        fits = [];
+      };
+    factor_panel = { Factors.ids = [||]; dates = [||]; values = [||] };
+    specs = [];
+    hierarchy_version = "H1";
+    data_vintage = "test";
+    cv_scheme = "test";
+  }
+
+let run_with_macro ~macro_loader ~macro_runner config =
+  let as_of = Calendar.of_string "2024-08-22" in
+  let inputs = Risk_api.Job.placeholder_inputs as_of "EUR" in
+  let svc =
+    Risk_api.Service.make ~macro_loader
+      (Risk_api.Service.of_mem (Risk_api.Store.Mem.make ()))
+  in
+  Lwt_main.run
+    (let open Lwt.Infix in
+     Risk_api.Service.submit ~macro_runner svc ~inputs ~config >>= fun job ->
+     Risk_api.Service.await ~timeout_s:30. svc job.Risk_api.Job.id)
+
+let test_error_prefix_only_for_macro_errors () =
+  let config =
+    { Config.default with Config.stress_macro = [ macro_scenario () ] }
+  in
+  let engine_job =
+    run_with_macro config
+      ~macro_loader:(fun _ _ -> Lwt.return (Some dummy_macro))
+      ~macro_runner:(fun _ _ ~macro_stress:_ ~should_cancel:_ ->
+        raise (Run.Engine_config_error "unrelated engine boom"))
+  in
+  (match engine_job.Risk_api.Job.status with
+  | Risk_api.Job.Failed msg ->
+      Alcotest.check Alcotest.bool "engine error preserved" true
+        (contains msg "unrelated engine boom");
+      Alcotest.check Alcotest.bool "no config.stress_macro prefix" false
+        (contains msg "config.stress_macro")
+  | s ->
+      Alcotest.failf "expected failed, got %s" (Risk_api.Job.string_of_status s));
+  let loader_job =
+    run_with_macro config
+      ~macro_loader:(fun _ _ -> Lwt.fail (Failure "loader exploded"))
+      ~macro_runner:(fun _ _ ~macro_stress:_ ~should_cancel:_ ->
+        Alcotest.fail "macro runner should not run when loading fails")
+  in
+  match loader_job.Risk_api.Job.status with
+  | Risk_api.Job.Failed msg ->
+      Alcotest.check Alcotest.bool "macro prefix retained" true
+        (contains msg "config.stress_macro");
+      Alcotest.check Alcotest.bool "loader detail retained" true
+        (contains msg "loader exploded")
+  | s ->
+      Alcotest.failf "expected failed, got %s" (Risk_api.Job.string_of_status s)
 
 (* --- Postgres round-trip (gated on RISK_AI_PG_URL) --- *)
 
@@ -794,6 +917,15 @@ let () =
           Alcotest.test_case "unknown-factor" `Quick test_unknown_factor_fails;
           Alcotest.test_case "future-data" `Quick
             test_future_data_relative_to_as_of;
+          Alcotest.test_case "error-prefix-only-macro" `Quick
+            test_error_prefix_only_for_macro_errors;
+        ] );
+      ( "loader",
+        [
+          Alcotest.test_case "index-currency-mapping" `Quick
+            test_index_currency_mapping;
+          Alcotest.test_case "iso-date-vintage-selection" `Quick
+            test_iso_date_vintage_selection;
         ] );
       ("postgres", [ Alcotest.test_case "round-trip" `Quick test_pg_round_trip ]);
     ]

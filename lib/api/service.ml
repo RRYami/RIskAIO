@@ -21,19 +21,16 @@ type macro_runner =
   should_cancel:(unit -> bool) option ->
   Run.engine_result
 
-let default_runner inputs config ~should_cancel =
-  Run.run_engine inputs config ~should_cancel ()
-
 let default_macro_runner inputs config ~macro_stress ~should_cancel =
   Run.run_engine inputs config ~macro_stress ~should_cancel ()
 
-(** First-class store (implemented by [Store.Mem] and [Pg]). *)
 type store = {
   create : Job.t -> unit Lwt.t;
   update : Job.t -> unit Lwt.t;
   get : string -> Job.t option Lwt.t;
   list : unit -> Job.t list Lwt.t;
 }
+(** First-class store (implemented by [Store.Mem] and [Pg]). *)
 
 let of_mem (m : Store.Mem.t) =
   {
@@ -77,7 +74,8 @@ let next_id svc =
   Lwt_mutex.with_lock svc.mu (fun () ->
       svc.seq <- svc.seq + 1;
       Lwt.return
-        (Printf.sprintf "run-%010.0f-%04d" (Unix.gettimeofday () *. 1000.)
+        (Printf.sprintf "run-%010.0f-%04d"
+           (Unix.gettimeofday () *. 1000.)
            svc.seq))
 
 let flag_of svc id =
@@ -129,11 +127,6 @@ let run_job svc macro_loader (job : Job.t) run_fn =
           job.Job.finished <- Some (Unix.gettimeofday ());
           svc.store.update job
       | exn ->
-          let exn =
-            if job.Job.config.Config.stress_macro <> [] then
-              Macro_loader.wrap_error exn
-            else exn
-          in
           job.Job.status <- Job.Failed (Printexc.to_string exn);
           job.Job.finished <- Some (Unix.gettimeofday ());
           svc.store.update job)
@@ -195,12 +188,12 @@ let cancel svc id =
   let open Lwt.Infix in
   svc.store.get id >>= function
   | None -> Lwt.fail Not_found
-  | Some job ->
+  | Some job -> (
       if not (Job.is_terminal job.Job.status) then
         Atomic.set (flag_of svc id) true;
-      svc.store.get id >>= (function
-        | None -> Lwt.fail Not_found
-        | Some j -> Lwt.return j)
+      svc.store.get id >>= function
+      | None -> Lwt.fail Not_found
+      | Some j -> Lwt.return j)
 
 (** Poll until the job is terminal (or [timeout_s] elapses). Waits for the final
     store write completion when the job is live so callers polling a
