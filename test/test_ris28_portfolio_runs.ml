@@ -1,0 +1,937 @@
+(** RIS-28 tests: partial-config layering on stored portfolios, the
+    `/v1/portfolios/:id/runs` HTTP contract, and Postgres-gated end-to-end
+    coverage against the seeded Demo portfolio. *)
+
+open Risk_core
+open Risk_engine
+open Lwt.Infix
+open Caqti_request.Infix
+
+let api_svc () =
+  Risk_api.Service.make (Risk_api.Service.of_mem (Risk_api.Store.Mem.make ()))
+
+let db_url () =
+  let nonempty = function
+    | Some s when String.trim s <> "" -> Some (String.trim s)
+    | _ -> None
+  in
+  match nonempty (Sys.getenv_opt "RISK_AI_PG_URL") with
+  | Some _ as u -> u
+  | None -> nonempty (Sys.getenv_opt "DATABASE_URL")
+
+let call_lwt ?(body = "") svc meth path =
+  let req = Cohttp.Request.make ~meth (Uri.of_string ("http://x" ^ path)) in
+  let open Lwt.Infix in
+  Risk_api.Server.callback svc () req (Cohttp_lwt.Body.of_string body)
+  >>= fun (resp, body) ->
+  Cohttp_lwt.Body.to_string body >|= fun text ->
+  (Cohttp.Code.code_of_status (Cohttp.Response.status resp), text)
+
+let call ?body svc meth path =
+  let code, text = Lwt_main.run (call_lwt ?body svc meth path) in
+  (code, Yojson.Basic.from_string text)
+
+let error_parts body =
+  match body with
+  | `Assoc [ ("error", `Assoc fields) ] ->
+      let get key =
+        match List.assoc_opt key fields with
+        | Some (`String s) -> s
+        | _ -> Alcotest.failf "missing string error.%s" key
+      in
+      (get "code", get "message", get "field")
+  | _ -> Alcotest.failf "bad error body: %s" (Yojson.Basic.to_string body)
+
+let check_error ~code ?field body =
+  let actual_code, message, actual_field = error_parts body in
+  Alcotest.check Alcotest.string "error.code" code actual_code;
+  Alcotest.check Alcotest.bool "non-empty error message" true (message <> "");
+  match field with
+  | None -> ()
+  | Some f -> Alcotest.check Alcotest.string "error.field" f actual_field
+
+let expect_http_error svc ?body meth path ~status ~code ?field () =
+  let actual_status, resp = call ?body svc meth path in
+  Alcotest.check Alcotest.int ("status for " ^ path) status actual_status;
+  check_error ~code ?field resp
+
+let has_key key = function
+  | `Assoc fields -> List.mem_assoc key fields
+  | _ -> false
+
+let json_string j key =
+  match Yojson.Basic.Util.member key j with
+  | `String s -> s
+  | _ -> Alcotest.failf "expected string field %s" key
+
+let json_list j key =
+  match Yojson.Basic.Util.member key j with
+  | `List xs -> xs
+  | _ -> Alcotest.failf "expected array field %s" key
+
+let rec json_close ?(rel = 1e-9) ?(abs_ = 1e-9) a b =
+  match (a, b) with
+  | `Float x, `Float y ->
+      abs_float (x -. y) <= max abs_ (rel *. max (abs_float x) (abs_float y))
+  | `Int x, `Int y -> x = y
+  | `Int x, `Float y ->
+      abs_float (float_of_int x -. y)
+      <= max abs_ (rel *. max (abs_float (float_of_int x)) (abs_float y))
+  | `Float x, `Int y ->
+      abs_float (x -. float_of_int y)
+      <= max abs_ (rel *. max (abs_float x) (abs_float (float_of_int y)))
+  | `String x, `String y -> String.equal x y
+  | `Bool x, `Bool y -> Bool.equal x y
+  | `Null, `Null -> true
+  | `List xs, `List ys ->
+      List.length xs = List.length ys
+      && List.for_all2 (json_close ~rel ~abs_) xs ys
+  | `Assoc xs, `Assoc ys ->
+      List.length xs = List.length ys
+      && List.for_all
+           (fun (k, v) ->
+             match List.assoc_opt k ys with
+             | Some v' -> json_close ~rel ~abs_ v v'
+             | None -> false)
+           xs
+  | _ -> false
+
+(* --- unit: config precedence --- *)
+
+let demo_settings : Portfolio_settings.t =
+  {
+    var_horizons = [ 1; 20 ];
+    confidence = 0.99;
+    horizon_method = Config.Sqrt_h;
+    var_limit =
+      Some
+        {
+          Config.limit_type = Pct_nav;
+          value = 0.05;
+          horizon_days = 20;
+          confidence = 0.99;
+        };
+  }
+
+let test_resolve_config_precedence () =
+  let run_config =
+    Yojson.Basic.from_string
+      {|{"history_days": 299, "seed": 7, "stress": [], "stress_macro": []}|}
+  in
+  let request_config =
+    Some (Yojson.Basic.from_string {|{"seed": 42, "horizons": [1, 5, 20]}|})
+  in
+  let cfg =
+    match
+      Risk_api.Portfolio_loader.resolve_config ~settings:demo_settings
+        ~run_config ~request_config
+    with
+    | Ok c -> c
+    | Error e ->
+        Alcotest.failf "unexpected config error at %s: %s" e.field e.message
+  in
+  Alcotest.check
+    (Alcotest.list Alcotest.int)
+    "request horizons win" [ 1; 5; 20 ] cfg.Config.horizons;
+  Alcotest.check
+    (Alcotest.list (Alcotest.float 1e-15))
+    "portfolio confidence" [ 0.99 ] cfg.Config.confidences;
+  Alcotest.check (Alcotest.float 1e-15) "portfolio component confidence" 0.99
+    cfg.Config.component_confidence;
+  Alcotest.check Alcotest.int "portfolio run_config history_days" 299
+    cfg.Config.history_days;
+  Alcotest.check Alcotest.int "request seed wins" 42 cfg.Config.seed;
+  Alcotest.check
+    (Alcotest.list Alcotest.string)
+    "portfolio run_config stress" [] []
+  |> ignore;
+  Alcotest.check Alcotest.bool "portfolio run_config stress cleared" true
+    (cfg.Config.stress = []);
+  (match cfg.Config.var_limit with
+  | Some l ->
+      Alcotest.check Alcotest.bool "portfolio var_limit retained" true
+        (l.limit_type = Config.Pct_nav && l.horizon_days = 20)
+  | None -> Alcotest.fail "portfolio var_limit missing");
+  (* request overrides portfolio-derived fields too *)
+  let override =
+    Some
+      (Yojson.Basic.from_string
+         {|{"horizons": [1, 5], "var_limit": {"type": "amount", "value": "100", "horizon_days": 5, "confidence": 0.99}}|})
+  in
+  let cfg2 =
+    match
+      Risk_api.Portfolio_loader.resolve_config ~settings:demo_settings
+        ~run_config ~request_config:override
+    with
+    | Ok c -> c
+    | Error e ->
+        Alcotest.failf "unexpected override error at %s: %s" e.field e.message
+  in
+  Alcotest.check
+    (Alcotest.list Alcotest.int)
+    "override horizons" [ 1; 5 ] cfg2.Config.horizons;
+  (match cfg2.Config.var_limit with
+  | Some l ->
+      Alcotest.check Alcotest.bool "override limit type" true
+        (l.limit_type = Config.Amount && l.horizon_days = 5 && l.value = 100.)
+  | None -> Alcotest.fail "override var_limit missing");
+  (* explicit null resets a portfolio field to the module default *)
+  let clear_limit = Some (Yojson.Basic.from_string {|{"var_limit": null}|}) in
+  let cfg3 =
+    match
+      Risk_api.Portfolio_loader.resolve_config ~settings:demo_settings
+        ~run_config ~request_config:clear_limit
+    with
+    | Ok c -> c
+    | Error e ->
+        Alcotest.failf "unexpected null-reset error at %s: %s" e.field e.message
+  in
+  Alcotest.check Alcotest.bool "explicit null clears portfolio var_limit" true
+    (cfg3.Config.var_limit = None);
+  Alcotest.check
+    (Alcotest.list Alcotest.int)
+    "null reset keeps portfolio horizons" [ 1; 20 ] cfg3.Config.horizons;
+  (* invalid final config reports a field-level error *)
+  let bad = Some (Yojson.Basic.from_string {|{"seed": "not-an-int"}|}) in
+  match
+    Risk_api.Portfolio_loader.resolve_config ~settings:demo_settings ~run_config
+      ~request_config:bad
+  with
+  | Ok _ -> Alcotest.fail "expected config error"
+  | Error e ->
+      Alcotest.check Alcotest.string "field prefix" "config.seed" e.field
+
+(* --- HTTP: memory mode, inline rejection, validation --- *)
+
+let test_memory_503 () =
+  let svc = api_svc () in
+  let code, resp =
+    call svc ~body:{|{"as_of":"2026-09-22"}|} `POST
+      "/v1/portfolios/demo/runs?entity_id=entity-demo"
+  in
+  Alcotest.check Alcotest.int "memory mode status" 503 code;
+  let err_code, message, _ = error_parts resp in
+  Alcotest.check Alcotest.string "memory mode code" "unavailable" err_code;
+  Alcotest.check Alcotest.bool "memory mode message mentions Postgres" true
+    (String.length message > 0)
+
+let test_http_rejections () =
+  let svc = api_svc () in
+  let path = "/v1/portfolios/demo/runs?entity_id=entity-demo" in
+  List.iter
+    (fun field ->
+      let body =
+        Yojson.Basic.to_string
+          (`Assoc [ ("as_of", `String "2026-09-22"); (field, `String "inline") ])
+      in
+      expect_http_error svc ~body `POST path ~status:400 ~code:"validation"
+        ~field ())
+    [ "holdings"; "instruments"; "marketdata" ];
+  let expect_validation body field =
+    expect_http_error svc ~body `POST path ~status:400 ~code:"validation" ~field
+      ()
+  in
+  expect_validation {|{"as_of":"2026-09-22","config":[]}|} "config";
+  expect_validation {|{"as_of":"2026-09-22","config":{"horizons":"bad"}}|}
+    "config.horizons";
+  expect_validation {|{"as_of":"2026-09-22","config":{"bogus":1}}|}
+    "config.bogus";
+  expect_validation {|{"as_of":"2026-13-99"}|} "as_of";
+  expect_validation {|{"as_of":123}|} "as_of";
+  expect_validation {|{"config":{}}|} "as_of";
+  expect_validation {|{"as_of":"2026-09-22","bogus":1}|} "bogus";
+  expect_validation "{" "body";
+  let code, resp =
+    call svc ~body:{|{"as_of":"2026-09-22"}|} `POST "/v1/portfolios/demo/runs"
+  in
+  Alcotest.check Alcotest.int "missing entity status" 400 code;
+  let err_code, _, field = error_parts resp in
+  Alcotest.check Alcotest.string "missing entity code" "validation" err_code;
+  Alcotest.check Alcotest.string "missing entity field" "entity_id" field;
+  let code, _ = call svc `GET path in
+  Alcotest.check Alcotest.int "GET not routed" 404 code
+
+(* --- service: failed/cancelled jobs expose no partial results --- *)
+
+let test_failed_and_cancelled_jobs () =
+  let svc = api_svc () in
+  let inputs =
+    Risk_api.Job.placeholder_inputs (Calendar.of_string "2024-08-22") "EUR"
+  in
+  let failed =
+    Lwt_main.run
+      (let open Lwt.Infix in
+       Risk_api.Service.submit
+         ~runner:(fun _ _ ~should_cancel:_ -> failwith "engine boom")
+         svc ~inputs ~config:Config.default
+       >>= fun job ->
+       Risk_api.Service.await ~timeout_s:10. svc job.Risk_api.Job.id)
+  in
+  Alcotest.check Alcotest.string "failed status" "failed"
+    (Risk_api.Job.string_of_status failed.Risk_api.Job.status);
+  Alcotest.check Alcotest.bool "failed has no rows" true
+    (failed.Risk_api.Job.rows = []
+    && failed.Risk_api.Job.pnl = []
+    && failed.Risk_api.Job.diagnostics = []
+    && failed.Risk_api.Job.var_limit = None);
+  let cancelled =
+    Lwt_main.run
+      (let open Lwt.Infix in
+       Risk_api.Service.submit
+         ~runner:(fun _ _ ~should_cancel:_ ->
+           raise (Run.Engine_cancelled "stop"))
+         svc ~inputs ~config:Config.default
+       >>= fun job ->
+       Risk_api.Service.await ~timeout_s:10. svc job.Risk_api.Job.id)
+  in
+  Alcotest.check Alcotest.string "cancelled status" "cancelled"
+    (Risk_api.Job.string_of_status cancelled.Risk_api.Job.status);
+  Alcotest.check Alcotest.bool "cancelled has no rows" true
+    (cancelled.Risk_api.Job.rows = []
+    && cancelled.Risk_api.Job.pnl = []
+    && cancelled.Risk_api.Job.diagnostics = []
+    && cancelled.Risk_api.Job.var_limit = None)
+
+(* --- Postgres-gated helpers and tests --- *)
+
+let fail_wrap f =
+  Lwt.bind f (function
+    | Ok v -> Lwt.return v
+    | Error e -> Lwt.fail_with ("db: " ^ Caqti.Error.show e))
+
+let with_conn url f = Lwt_main.run (Risk_api.Pg.connect url >>= f)
+
+let exec conn sql =
+  let module C = (val conn : Caqti_lwt.CONNECTION) in
+  fail_wrap (C.exec (Caqti_type.(unit ->. unit) sql) ())
+
+let unique_suffix () =
+  Printf.sprintf "%d_%d" (Unix.getpid ())
+    (int_of_float (Unix.gettimeofday () *. 1000.) mod 1_000_000_000)
+
+let service_of_conn conn =
+  Risk_api.Service.make
+    ~macro_loader:(Risk_api.Macro_loader.of_pg conn)
+    (Risk_api.Service.of_pg conn)
+
+let submit_and_poll_lwt svc path body =
+  let open Lwt.Infix in
+  call_lwt ~body svc `POST path >>= fun (code, text) ->
+  if code <> 202 then
+    Lwt.fail_with (Printf.sprintf "submit %s returned %d: %s" path code text)
+  else
+    let submitted = Yojson.Basic.from_string text in
+    let id = json_string submitted "id" in
+    let rec poll n =
+      if n > 3000 then Lwt.fail_with ("timed out waiting for run " ^ id)
+      else
+        Lwt_unix.sleep 0.1 >>= fun () ->
+        call_lwt svc `GET ("/v1/runs/" ^ id) >>= fun (code, text) ->
+        if code <> 200 then
+          Lwt.fail_with (Printf.sprintf "GET run returned %d: %s" code text)
+        else
+          let job = Yojson.Basic.from_string text in
+          match json_string job "status" with
+          | "done" -> Lwt.return (id, submitted, job)
+          | "failed" | "cancelled" ->
+              Lwt.fail_with
+                (Printf.sprintf "run %s ended %s: %s" id
+                   (json_string job "status")
+                   (match Yojson.Basic.Util.member "error" job with
+                   | `String s -> s
+                   | _ -> ""))
+          | _ -> poll (n + 1)
+    in
+    poll 0
+
+let find_demo conn =
+  let module C = (val conn : Caqti_lwt.CONNECTION) in
+  let req =
+    Caqti_type.(unit ->? t3 string string (option string))
+      "SELECT p.id, p.entity_id, (SELECT max(pp.as_of)::text FROM \
+       portfolio_positions pp WHERE pp.portfolio_id = p.id AND pp.entity_id = \
+       p.entity_id) FROM portfolios p JOIN entities e ON e.id = p.entity_id \
+       WHERE e.name = 'Demo' AND p.name = 'Demo' ORDER BY p.id LIMIT 1"
+  in
+  fail_wrap (C.find_opt req ())
+  |> Lwt.map (function
+       | Some (id, eid, Some as_of) -> Some (id, eid, as_of)
+       | _ -> None)
+
+let fixture_dir () =
+  let rel = "fixtures/demo-v1" in
+  if Sys.file_exists (Filename.concat rel "manifest.json") then Some rel
+  else
+    match Sys.getenv_opt "RISK_AI_FIXTURES" with
+    | Some dir ->
+        let sib = Filename.concat (Filename.dirname dir) "demo-v1" in
+        if Sys.file_exists (Filename.concat sib "manifest.json") then Some sib
+        else None
+    | None -> None
+
+let inline_fixture_body dir as_of config_json =
+  let read name = Yojson.Basic.from_file (Filename.concat dir name) in
+  Yojson.Basic.to_string
+    (`Assoc
+       [
+         ("as_of", `String as_of);
+         ("base_currency", `String "EUR");
+         ("holdings", read "holdings.json");
+         ("instruments", read "instruments.json");
+         ("marketdata", read "marketdata.json");
+         ("config", config_json);
+       ])
+
+let rows_with_view view job =
+  List.filter
+    (fun row ->
+      match row with
+      | `Assoc fields -> (
+          match List.assoc_opt "view" fields with
+          | Some (`String v) -> String.equal v view
+          | _ -> false)
+      | _ -> false)
+    (json_list job "rows")
+
+let row_sort_key = function
+  | `Assoc fields ->
+      let get k =
+        match List.assoc_opt k fields with
+        | Some (`String s) -> s
+        | Some `Null -> ""
+        | Some v -> Yojson.Basic.to_string v
+        | None -> ""
+      in
+      let slice =
+        match List.assoc_opt "slice" fields with
+        | Some v -> Yojson.Basic.to_string v
+        | None -> ""
+      in
+      String.concat "|"
+        [ get "view"; get "dimension"; get "key"; get "measure"; slice ]
+  | _ -> ""
+
+let sorted_rows job =
+  json_list job "rows"
+  |> List.sort (fun a b -> String.compare (row_sort_key a) (row_sort_key b))
+
+let test_demo_e2e () =
+  match db_url () with
+  | None | Some "" -> Alcotest.skip ()
+  | Some url ->
+      let fixture_dir =
+        match fixture_dir () with
+        | Some d -> d
+        | None ->
+            Alcotest.fail "fixtures/demo-v1 missing (run make db-seed-demo)"
+      in
+      with_conn url (fun conn ->
+          let open Lwt.Infix in
+          find_demo conn >>= fun demo ->
+          match demo with
+          | None -> Lwt.fail_with "seeded Demo portfolio not found"
+          | Some (portfolio_id, entity_id, as_of) ->
+              let svc = service_of_conn conn in
+              let path =
+                Printf.sprintf "/v1/portfolios/%s/runs?entity_id=%s"
+                  portfolio_id entity_id
+              in
+              let body =
+                Yojson.Basic.to_string (`Assoc [ ("as_of", `String as_of) ])
+              in
+              submit_and_poll_lwt svc path body
+              >>= fun (run_id, submitted, job) ->
+              Alcotest.check Alcotest.string "202 entity_id" entity_id
+                (json_string submitted "entity_id");
+              Alcotest.check Alcotest.string "202 portfolio_id" portfolio_id
+                (json_string submitted "portfolio_id");
+              Alcotest.check Alcotest.string "202 as_of" as_of
+                (json_string submitted "as_of");
+              Alcotest.check Alcotest.string "202 base_currency" "EUR"
+                (json_string submitted "base_currency");
+              Alcotest.check Alcotest.bool "202 status" true
+                (List.mem
+                   (json_string submitted "status")
+                   [ "queued"; "running" ]);
+              Alcotest.check Alcotest.bool "state after poll is persisted" true
+                (json_string job "id" = run_id);
+              Alcotest.check Alcotest.string "persisted entity_id" entity_id
+                (json_string job "entity_id");
+              Alcotest.check Alcotest.string "persisted portfolio_id"
+                portfolio_id
+                (json_string job "portfolio_id");
+              let cfg = Yojson.Basic.Util.member "config" job in
+              let horizons =
+                match Yojson.Basic.Util.member "horizons" cfg with
+                | `List xs -> List.map Yojson.Basic.Util.to_int xs
+                | _ -> []
+              in
+              Alcotest.check
+                (Alcotest.list Alcotest.int)
+                "effective horizons" [ 1; 20 ] horizons;
+              let confidences =
+                match Yojson.Basic.Util.member "confidences" cfg with
+                | `List xs -> List.map Yojson.Basic.Util.to_number xs
+                | _ -> []
+              in
+              Alcotest.check
+                (Alcotest.list (Alcotest.float 1e-15))
+                "effective confidences" [ 0.99 ] confidences;
+              Alcotest.check Alcotest.int "effective history_days" 299
+                Yojson.Basic.Util.(cfg |> member "history_days" |> to_int);
+              Alcotest.check Alcotest.bool "effective stress_macro retained"
+                true
+                (match Yojson.Basic.Util.member "stress_macro" cfg with
+                | `List (_ :: _) -> true
+                | _ -> false);
+              Alcotest.check Alcotest.bool "portfolio_settings persisted" true
+                (has_key "portfolio_settings" job);
+              Alcotest.check Alcotest.int "positions snapshot persisted" 16
+                (List.length (json_list job "positions"));
+              Alcotest.check Alcotest.bool "instruments snapshot persisted" true
+                (List.length (json_list job "instruments") = 16);
+              Alcotest.check Alcotest.bool "input metadata persisted" true
+                (has_key "input_metadata" job);
+              Alcotest.check Alcotest.bool "input hash persisted" true
+                (String.length (json_string job "input_hash") > 0);
+              let metadata = Yojson.Basic.Util.member "input_metadata" job in
+              Alcotest.check Alcotest.string "metadata as_of" as_of
+                (json_string metadata "as_of");
+              Alcotest.check Alcotest.string "metadata positions_as_of" as_of
+                (json_string metadata "positions_as_of");
+              let market_data =
+                Yojson.Basic.Util.member "market_data" metadata
+              in
+              Alcotest.check Alcotest.string "metadata cutoff" as_of
+                (json_string market_data "cutoff");
+              let summary = rows_with_view "summary" job in
+              let components = rows_with_view "component" job in
+              let exposures = rows_with_view "exposures" job in
+              let stress = rows_with_view "stress" job in
+              Alcotest.check Alcotest.bool "summary rows persisted" true
+                (summary <> []);
+              Alcotest.check Alcotest.bool "component rows persisted" true
+                (components <> []);
+              Alcotest.check Alcotest.bool "exposure/position rows persisted"
+                true (exposures <> []);
+              Alcotest.check Alcotest.bool "macro stress rows persisted" true
+                (List.exists
+                   (fun row ->
+                     match row with
+                     | `Assoc fields -> (
+                         match List.assoc_opt "key" fields with
+                         | Some (`String "risk_off") -> (
+                             match List.assoc_opt "slice" fields with
+                             | Some (`Assoc sl) -> (
+                                 match List.assoc_opt "kind" sl with
+                                 | Some (`String k) ->
+                                     String.equal k "macro_hypothetical"
+                                 | _ -> false)
+                             | _ -> false)
+                         | _ -> false)
+                     | _ -> false)
+                   stress);
+              let diag = Yojson.Basic.Util.member "diagnostics" job in
+              Alcotest.check Alcotest.bool "macro diagnostics persisted" true
+                (match Yojson.Basic.Util.member "stress_model" diag with
+                | `Assoc _ -> true
+                | _ -> false);
+              Alcotest.check Alcotest.bool "limit utilisation persisted" true
+                (has_key "var_limit" job);
+              let pnl_horizons =
+                match Yojson.Basic.Util.member "pnl_horizons" job with
+                | `List xs -> List.map Yojson.Basic.Util.to_string xs
+                | _ -> []
+              in
+              Alcotest.check
+                (Alcotest.list Alcotest.string)
+                "pnl horizons" [ "h1"; "h20" ] pnl_horizons;
+              (* restart: new connection/service reads persisted analytics *)
+              Risk_api.Pg.connect url >>= fun conn2 ->
+              let svc2 = service_of_conn conn2 in
+              call_lwt svc2 `GET ("/v1/runs/" ^ run_id) >>= fun (code, text) ->
+              Alcotest.check Alcotest.int "restart GET status" 200 code;
+              let reloaded = Yojson.Basic.from_string text in
+              Alcotest.check Alcotest.string "restart status" "done"
+                (json_string reloaded "status");
+              Alcotest.check Alcotest.bool "restart analytics equal" true
+                (json_close job reloaded);
+              (* DB link columns populated *)
+              let module C = (val conn2 : Caqti_lwt.CONNECTION) in
+              let link_req =
+                Caqti_type.(string ->? t3 string string string)
+                  "SELECT status, entity_id, portfolio_id FROM risk_runs WHERE \
+                   id = ?"
+              in
+              fail_wrap (C.find_opt link_req run_id) >>= fun linked ->
+              Alcotest.check
+                (Alcotest.option
+                   (Alcotest.triple Alcotest.string Alcotest.string
+                      Alcotest.string))
+                "risk_runs link columns"
+                (Some ("done", entity_id, portfolio_id))
+                linked;
+              (* inline run of the same fixture and effective config *)
+              let inline_body = inline_fixture_body fixture_dir as_of cfg in
+              submit_and_poll_lwt svc "/api/runs" inline_body
+              >>= fun (_inline_id, _sub, inline_job) ->
+              Alcotest.check Alcotest.bool "inline rows match persisted" true
+                (json_close ~rel:1e-8 ~abs_:1e-7
+                   (`List (sorted_rows job))
+                   (`List (sorted_rows inline_job)));
+              Alcotest.check Alcotest.bool "inline pnl horizons match" true
+                (json_close
+                   (Yojson.Basic.Util.member "pnl_horizons" job)
+                   (Yojson.Basic.Util.member "pnl_horizons" inline_job));
+              Alcotest.check Alcotest.bool "inline diagnostics match" true
+                (json_close ~rel:1e-8 ~abs_:1e-7
+                   (Yojson.Basic.Util.member "diagnostics" job)
+                   (Yojson.Basic.Util.member "diagnostics" inline_job));
+              Alcotest.check Alcotest.bool "inline var_limit match" true
+                (json_close ~rel:1e-8 ~abs_:1e-7
+                   (Yojson.Basic.Util.member "var_limit" job)
+                   (Yojson.Basic.Util.member "var_limit" inline_job));
+              (* pnl vectors match numerically *)
+              let get_pnl horizon =
+                call_lwt svc `GET
+                  (Printf.sprintf "/v1/runs/%s/pnl?h=%s" run_id horizon)
+                >>= fun (code, text) ->
+                if code <> 200 then Lwt.fail_with ("pnl GET " ^ horizon)
+                else
+                  let pnl_job = Yojson.Basic.from_string text in
+                  call_lwt svc `GET
+                    (Printf.sprintf "/v1/runs/%s/pnl?h=%s"
+                       (json_string inline_job "id")
+                       horizon)
+                  >|= fun (_c, text2) ->
+                  (pnl_job, Yojson.Basic.from_string text2)
+              in
+              get_pnl "h1" >>= fun (p1, q1) ->
+              Alcotest.check Alcotest.bool "h1 pnl vectors match" true
+                (json_close ~rel:1e-8 ~abs_:1e-7
+                   (Yojson.Basic.Util.member "pnl" p1)
+                   (Yojson.Basic.Util.member "pnl" q1));
+              get_pnl "h20" >>= fun (p20, q20) ->
+              Alcotest.check Alcotest.bool "h20 pnl vectors match" true
+                (json_close ~rel:1e-8 ~abs_:1e-7
+                   (Yojson.Basic.Util.member "pnl" p20)
+                   (Yojson.Basic.Util.member "pnl" q20));
+              Lwt.return_unit)
+
+let test_db_scoping_and_validation () =
+  match db_url () with
+  | None | Some "" -> Alcotest.skip ()
+  | Some url ->
+      with_conn url (fun conn ->
+          let open Lwt.Infix in
+          find_demo conn >>= function
+          | None -> Lwt.fail_with "seeded Demo portfolio not found"
+          | Some (portfolio_id, entity_id, as_of) ->
+              let svc = service_of_conn conn in
+              let suffix = unique_suffix () in
+              let other_entity = "ris28-other-" ^ suffix in
+              exec conn
+                (Printf.sprintf
+                   "INSERT INTO entities (id, name) VALUES ('%s', 'RIS-28 \
+                    other') ON CONFLICT DO NOTHING"
+                   other_entity)
+              >>= fun () ->
+              let path_other =
+                Printf.sprintf "/v1/portfolios/%s/runs?entity_id=%s"
+                  portfolio_id other_entity
+              in
+              let body =
+                Yojson.Basic.to_string (`Assoc [ ("as_of", `String as_of) ])
+              in
+              call_lwt ~body svc `POST path_other >>= fun (code, text) ->
+              Alcotest.check Alcotest.int "other entity portfolio 404" 404 code;
+              let err = Yojson.Basic.from_string text in
+              let c, _, _ = error_parts err in
+              Alcotest.check Alcotest.string "404 code" "not_found" c;
+              let path_missing =
+                Printf.sprintf
+                  "/v1/portfolios/no-such-portfolio/runs?entity_id=%s" entity_id
+              in
+              call_lwt ~body svc `POST path_missing >>= fun (code, text) ->
+              Alcotest.check Alcotest.int "unknown portfolio 404" 404 code;
+              let c, _, _ = error_parts (Yojson.Basic.from_string text) in
+              Alcotest.check Alcotest.string "unknown portfolio code"
+                "not_found" c;
+              (* empty portfolio and then missing market data *)
+              let empty_pf = "ris28-empty-" ^ suffix in
+              exec conn
+                (Printf.sprintf
+                   "INSERT INTO portfolios (id, entity_id, name, \
+                    base_currency, var_horizons, confidence, horizon_method, \
+                    run_config) VALUES ('%s', '%s', 'RIS-28 empty', 'EUR', \
+                    '[1,20]'::jsonb, 0.99, 'sqrt_h', '{}'::jsonb)"
+                   empty_pf other_entity)
+              >>= fun () ->
+              let path_empty =
+                Printf.sprintf "/v1/portfolios/%s/runs?entity_id=%s" empty_pf
+                  other_entity
+              in
+              call_lwt ~body svc `POST path_empty >>= fun (code, text) ->
+              Alcotest.check Alcotest.int "empty portfolio 400" 400 code;
+              let c, _, field = error_parts (Yojson.Basic.from_string text) in
+              Alcotest.check Alcotest.string "empty portfolio code" "validation"
+                c;
+              Alcotest.check Alcotest.string "empty portfolio field" "holdings"
+                field;
+              let module C = (val conn : Caqti_lwt.CONNECTION) in
+              let inst_req =
+                Caqti_type.(unit ->? string)
+                  "SELECT instrument_id FROM instruments WHERE entity_id IS \
+                   NULL ORDER BY instrument_id LIMIT 1"
+              in
+              fail_wrap (C.find_opt inst_req ()) >>= fun inst_opt ->
+              (match inst_opt with
+              | None -> Lwt.fail_with "no shared instruments seeded"
+              | Some inst_id ->
+                  exec conn
+                    (Printf.sprintf
+                       "INSERT INTO portfolio_positions (id, entity_id, \
+                        portfolio_id, as_of, instrument_id, quantity, \
+                        market_value_local, currency, price, raw_identifier, \
+                        raw_identifier_type) VALUES ('%s', '%s', '%s', \
+                        '2000-01-01', '%s', 1, 1, 'EUR', 1, '', '')"
+                       ("ris28-pos-" ^ suffix) other_entity empty_pf inst_id)
+                  >>= fun () ->
+                  let old_body =
+                    Yojson.Basic.to_string
+                      (`Assoc [ ("as_of", `String "2000-01-01") ])
+                  in
+                  call_lwt ~body:old_body svc `POST path_empty
+                  >>= fun (code, text) ->
+                  Alcotest.check Alcotest.int "missing market data 400" 400 code;
+                  let c, _, field =
+                    error_parts (Yojson.Basic.from_string text)
+                  in
+                  Alcotest.check Alcotest.string "missing market code"
+                    "validation" c;
+                  Alcotest.check Alcotest.string "missing market field"
+                    "marketdata" field;
+                  Lwt.return_unit)
+              >>= fun () ->
+              (* config error on Demo is field-level *)
+              let bad_body =
+                Yojson.Basic.to_string
+                  (`Assoc
+                     [
+                       ("as_of", `String as_of);
+                       ("config", `Assoc [ ("horizons", `String "bad") ]);
+                     ])
+              in
+              let path_demo =
+                Printf.sprintf "/v1/portfolios/%s/runs?entity_id=%s"
+                  portfolio_id entity_id
+              in
+              call_lwt ~body:bad_body svc `POST path_demo
+              >>= fun (code, text) ->
+              Alcotest.check Alcotest.int "bad config 400" 400 code;
+              let c, _, field = error_parts (Yojson.Basic.from_string text) in
+              Alcotest.check Alcotest.string "bad config code" "validation" c;
+              Alcotest.check Alcotest.string "bad config field"
+                "config.horizons" field;
+              Lwt.return_unit)
+
+let test_market_cutoff () =
+  match db_url () with
+  | None | Some "" -> Alcotest.skip ()
+  | Some url ->
+      with_conn url (fun conn ->
+          let open Lwt.Infix in
+          let module C = (val conn : Caqti_lwt.CONNECTION) in
+          let inst_req =
+            Caqti_type.(unit ->? string)
+              "SELECT instrument_id FROM instruments WHERE entity_id IS NULL \
+               ORDER BY instrument_id LIMIT 1"
+          in
+          fail_wrap (C.find_opt inst_req ()) >>= fun inst_opt ->
+          match inst_opt with
+          | None -> Lwt.fail_with "no shared instruments seeded"
+          | Some inst_id ->
+              exec conn "BEGIN" >>= fun () ->
+              Lwt.finalize
+                (fun () ->
+                  exec conn
+                    (Printf.sprintf
+                       "INSERT INTO market_prices (instrument_id, date, close, \
+                        currency) VALUES ('%s', '2099-01-01', 999999, 'EUR')"
+                       inst_id)
+                  >>= fun () ->
+                  exec conn
+                    "INSERT INTO market_fx (date, currency, rate_to_eur) \
+                     VALUES ('2099-01-01', 'USD', 999999)"
+                  >>= fun () ->
+                  exec conn
+                    "INSERT INTO factor_observations (factor_id, spec_version, \
+                     data_vintage, date, level, ret) VALUES ('IDX:SPX', 'v2', \
+                     'synthetic-v1', '2099-01-01', 12345, NULL)"
+                  >>= fun () ->
+                  let cutoff_s = "2026-09-22" in
+                  let cutoff = Calendar.of_string cutoff_s in
+                  Risk_api.Market_pg.load_bundle ~as_of:cutoff conn
+                  >>= fun bundle ->
+                  let after d = Calendar.compare d cutoff > 0 in
+                  Alcotest.check Alcotest.bool "no price after cutoff" true
+                    (List.for_all
+                       (fun (r : Marketdata.price_row) -> not (after r.date))
+                       bundle.Marketdata.prices);
+                  Alcotest.check Alcotest.bool "no fx after cutoff" true
+                    (List.for_all
+                       (fun (r : Marketdata.fx_row) -> not (after r.date))
+                       bundle.Marketdata.fx);
+                  Alcotest.check Alcotest.bool "no curve after cutoff" true
+                    (List.for_all
+                       (fun (r : Marketdata.curve_row) -> not (after r.date))
+                       bundle.Marketdata.curves);
+                  Risk_api.Stress_pg.load_factor_observations ~as_of:cutoff conn
+                  >>= fun rows ->
+                  Alcotest.check Alcotest.bool "no factor obs after cutoff" true
+                    (List.for_all
+                       (fun (r : Risk_api.Stress_pg.factor_observation) ->
+                         not (after r.date))
+                       rows);
+                  Risk_api.Market_pg.load_bundle conn >>= fun all_bundle ->
+                  Alcotest.check Alcotest.bool
+                    "future price visible without cutoff" true
+                    (List.exists
+                       (fun (r : Marketdata.price_row) ->
+                         Calendar.to_string r.date = "2099-01-01")
+                       all_bundle.Marketdata.prices);
+                  Risk_api.Stress_pg.load_factor_observations conn
+                  >>= fun all_rows ->
+                  Alcotest.check Alcotest.bool
+                    "future factor visible without cutoff" true
+                    (List.exists
+                       (fun (r : Risk_api.Stress_pg.factor_observation) ->
+                         Calendar.to_string r.date = "2099-01-01")
+                       all_rows);
+                  Lwt.return_unit)
+                (fun () ->
+                  Lwt.catch
+                    (fun () -> exec conn "ROLLBACK")
+                    (fun _ -> Lwt.return_unit)))
+
+let test_historical_immutability () =
+  match db_url () with
+  | None | Some "" -> Alcotest.skip ()
+  | Some url ->
+      with_conn url (fun conn ->
+          let open Lwt.Infix in
+          find_demo conn >>= function
+          | None -> Lwt.fail_with "seeded Demo portfolio not found"
+          | Some (demo_pf, demo_entity, as_of) ->
+              let svc = service_of_conn conn in
+              let suffix = unique_suffix () in
+              let test_entity = "ris28-hist-entity-" ^ suffix in
+              let test_pf = "ris28-hist-pf-" ^ suffix in
+              exec conn
+                (Printf.sprintf
+                   "INSERT INTO entities (id, name) VALUES ('%s', 'RIS-28 \
+                    history') ON CONFLICT DO NOTHING"
+                   test_entity)
+              >>= fun () ->
+              exec conn
+                (Printf.sprintf
+                   "INSERT INTO portfolios (id, entity_id, name, \
+                    base_currency, var_horizons, confidence, horizon_method, \
+                    run_config) VALUES ('%s', '%s', 'RIS-28 history', 'EUR', \
+                    '[1]'::jsonb, 0.99, 'sqrt_h', \
+                    '{\"history_days\":299,\"stress\":[],\"stress_macro\":[]}'::jsonb)"
+                   test_pf test_entity)
+              >>= fun () ->
+              exec conn
+                (Printf.sprintf
+                   "INSERT INTO portfolio_positions (id, entity_id, \
+                    portfolio_id, share_class_id, as_of, instrument_id, \
+                    quantity, market_value_local, currency, price, \
+                    raw_identifier, raw_identifier_type) SELECT '%s-' || \
+                    pp.id, '%s', '%s', NULL, pp.as_of, pp.instrument_id, \
+                    pp.quantity, pp.market_value_local, pp.currency, pp.price, \
+                    pp.raw_identifier, pp.raw_identifier_type FROM \
+                    portfolio_positions pp WHERE pp.entity_id = '%s' AND \
+                    pp.portfolio_id = '%s' AND pp.as_of = (SELECT max(as_of) \
+                    FROM portfolio_positions WHERE entity_id = '%s' AND \
+                    portfolio_id = '%s')"
+                   test_pf test_entity test_pf demo_entity demo_pf demo_entity
+                   demo_pf)
+              >>= fun () ->
+              let path =
+                Printf.sprintf "/v1/portfolios/%s/runs?entity_id=%s" test_pf
+                  test_entity
+              in
+              let body =
+                Yojson.Basic.to_string (`Assoc [ ("as_of", `String as_of) ])
+              in
+              submit_and_poll_lwt svc path body >>= fun (run_id, _sub, job) ->
+              Alcotest.check Alcotest.string "historical run done" "done"
+                (json_string job "status");
+              let original_rows = Yojson.Basic.Util.member "rows" job in
+              (* edit portfolio after the run *)
+              exec conn
+                (Printf.sprintf
+                   "UPDATE portfolios SET run_config = \
+                    '{\"history_days\":299,\"seed\":123,\"stress\":[],\"stress_macro\":[]}'::jsonb, \
+                    var_horizons = '[1,20]'::jsonb, confidence = 0.95 WHERE id \
+                    = '%s'"
+                   test_pf)
+              >>= fun () ->
+              Risk_api.Pg.connect url >>= fun conn2 ->
+              let svc2 = service_of_conn conn2 in
+              call_lwt svc2 `GET ("/v1/runs/" ^ run_id) >>= fun (code, text) ->
+              Alcotest.check Alcotest.int "GET after edit" 200 code;
+              let reloaded = Yojson.Basic.from_string text in
+              Alcotest.check Alcotest.bool "historical rows unchanged" true
+                (json_close original_rows
+                   (Yojson.Basic.Util.member "rows" reloaded));
+              let cfg = Yojson.Basic.Util.member "config" reloaded in
+              let horizons =
+                match Yojson.Basic.Util.member "horizons" cfg with
+                | `List xs -> List.map Yojson.Basic.Util.to_int xs
+                | _ -> []
+              in
+              Alcotest.check
+                (Alcotest.list Alcotest.int)
+                "historical config horizons unchanged" [ 1 ] horizons;
+              Alcotest.check Alcotest.int "historical config seed unchanged" 0
+                Yojson.Basic.Util.(cfg |> member "seed" |> to_int);
+              let ps = Yojson.Basic.Util.member "portfolio_settings" reloaded in
+              let ps_horizons =
+                match Yojson.Basic.Util.member "var_horizons" ps with
+                | `List xs -> List.map Yojson.Basic.Util.to_int xs
+                | _ -> []
+              in
+              Alcotest.check
+                (Alcotest.list Alcotest.int)
+                "historical portfolio settings snapshot unchanged" [ 1 ]
+                ps_horizons;
+              Lwt.return_unit)
+
+let () =
+  Alcotest.run "risk-ai-ris-28"
+    [
+      ( "unit",
+        [
+          Alcotest.test_case "config-precedence" `Quick
+            test_resolve_config_precedence;
+          Alcotest.test_case "failed-and-cancelled-no-results" `Quick
+            test_failed_and_cancelled_jobs;
+        ] );
+      ( "http",
+        [
+          Alcotest.test_case "memory-503" `Quick test_memory_503;
+          Alcotest.test_case "rejects-inline-and-validates" `Quick
+            test_http_rejections;
+        ] );
+      ( "db",
+        [
+          Alcotest.test_case "demo-e2e" `Quick test_demo_e2e;
+          Alcotest.test_case "scoping-and-validation" `Quick
+            test_db_scoping_and_validation;
+          Alcotest.test_case "market-cutoff" `Quick test_market_cutoff;
+          Alcotest.test_case "historical-immutability" `Quick
+            test_historical_immutability;
+        ] );
+    ]

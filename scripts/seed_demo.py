@@ -258,6 +258,7 @@ def build_seed_sql() -> tuple[str, dict[str, list[Any]]]:
     holdings_fixture = json.loads((FIXTURE_DIR / "holdings.json").read_text())
     marketdata = json.loads((FIXTURE_DIR / "marketdata.json").read_text())
     manifest = json.loads((FIXTURE_DIR / "manifest.json").read_text())
+    fixture_config = json.loads((FIXTURE_DIR / "config.json").read_text())
     as_of = str(manifest["as_of"])
 
     panel_meta, panel_rows, data_vintage = load_raw_panel(PANEL_DIR)
@@ -270,7 +271,10 @@ def build_seed_sql() -> tuple[str, dict[str, list[Any]]]:
         "horizon_days": 20,
         "confidence": 0.99,
     }
-    run_config = {"stress_macro": DEMO_STRESS_MACRO}
+    run_config = {
+        "history_days": fixture_config["history_days"],
+        "stress_macro": DEMO_STRESS_MACRO,
+    }
     portfolio_rows = [
         [
             PORTFOLIO_ID,

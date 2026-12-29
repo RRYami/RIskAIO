@@ -37,9 +37,11 @@ let migrate_index_sql =
   ]
 
 let upsert_sql =
-  "INSERT INTO risk_runs (id, status, updated, payload) VALUES (?, ?, ?, \
-   ?::jsonb) ON CONFLICT (id) DO UPDATE SET status = EXCLUDED.status, \
-   updated = EXCLUDED.updated, payload = EXCLUDED.payload"
+  "INSERT INTO risk_runs (id, status, updated, payload, entity_id, \
+   portfolio_id) VALUES (?, ?, ?, ?::jsonb, ?, ?) ON CONFLICT (id) DO UPDATE \
+   SET status = EXCLUDED.status, updated = EXCLUDED.updated, payload = \
+   EXCLUDED.payload, entity_id = EXCLUDED.entity_id, portfolio_id = \
+   EXCLUDED.portfolio_id"
 
 let find_sql = "SELECT payload FROM risk_runs WHERE id = ?"
 let list_sql = "SELECT payload FROM risk_runs ORDER BY updated DESC LIMIT 200"
@@ -51,6 +53,22 @@ let fail_wrap f =
 
 type t = Caqti_lwt.connection
 
+(* A single Caqti connection rejects overlapping operations. The worker shares
+   one connection between HTTP handlers, run-store writes, portfolio/market
+   loading and macro loading, so serialize every connection user on a per-
+   connection mutex. *)
+let locks : (t * Lwt_mutex.t) list ref = ref []
+
+let lock_of conn =
+  match List.find_opt (fun (c, _) -> c == conn) !locks with
+  | Some (_, mu) -> mu
+  | None ->
+      let mu = Lwt_mutex.create () in
+      locks := (conn, mu) :: !locks;
+      mu
+
+let with_lock conn f = Lwt_mutex.with_lock (lock_of conn) f
+
 let connect url = fail_wrap (Caqti_lwt_unix.connect (Uri.of_string url))
 
 open Caqti_request.Infix
@@ -58,7 +76,9 @@ open Caqti_request.Infix
 let migrate_req = Caqti_type.(unit ->. unit) migrate_sql
 
 let upsert_req =
-  Caqti_type.(t4 string string float string ->. unit) upsert_sql
+  Caqti_type.(
+    t6 string string float string (option string) (option string) ->. unit)
+    upsert_sql
 
 let find_req = Caqti_type.(string ->? string) find_sql
 let list_req = Caqti_type.(unit ->* string) list_sql
@@ -252,17 +272,23 @@ let persist_stress (conn : t) run_id sm =
       Lwt.return ())
 
 let save (conn : t) (j : Job.t) =
-  let module C = (val conn : Caqti_lwt.CONNECTION) in
-  let payload_json = Job.payload_to_yojson j in
-  let payload = Yojson.Basic.to_string payload_json in
-  let updated = Unix.gettimeofday () in
-  fail_wrap
-    (C.exec upsert_req
-       (j.Job.id, Job.string_of_status j.Job.status, updated, payload))
-  >>= fun () ->
-  (match stress_model_of_payload payload_json with
-   | None -> Lwt.return ()
-   | Some sm -> persist_stress conn j.Job.id sm)
+  with_lock conn (fun () ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      let payload_json = Job.payload_to_yojson j in
+      let payload = Yojson.Basic.to_string payload_json in
+      let updated = Unix.gettimeofday () in
+      fail_wrap
+        (C.exec upsert_req
+           ( j.Job.id,
+             Job.string_of_status j.Job.status,
+             updated,
+             payload,
+             j.Job.entity_id,
+             j.Job.portfolio_id ))
+      >>= fun () ->
+      match stress_model_of_payload payload_json with
+      | None -> Lwt.return ()
+      | Some sm -> persist_stress conn j.Job.id sm)
 
 let of_payload s =
   try Some (Job.payload_of_yojson (Yojson.Basic.from_string s))
@@ -272,11 +298,13 @@ let create conn j = save conn j
 let update conn j = save conn j
 
 let get (conn : t) id =
-  let module C = (val conn : Caqti_lwt.CONNECTION) in
-  fail_wrap (C.find_opt find_req id)
-  |> Lwt.map (fun opt -> Option.bind opt of_payload)
+  with_lock conn (fun () ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      fail_wrap (C.find_opt find_req id)
+      |> Lwt.map (fun opt -> Option.bind opt of_payload))
 
 let list (conn : t) =
-  let module C = (val conn : Caqti_lwt.CONNECTION) in
-  fail_wrap (C.collect_list list_req ())
-  |> Lwt.map (List.filter_map of_payload)
+  with_lock conn (fun () ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      fail_wrap (C.collect_list list_req ())
+      |> Lwt.map (List.filter_map of_payload))

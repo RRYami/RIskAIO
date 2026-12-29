@@ -27,9 +27,10 @@ let scenario_shocks_req =
      unit FROM stress_scenario_shock ORDER BY scenario_id, version, factor_id"
 
 let load_scenario_rows (conn : Pg.t) =
-  let module C = (val conn : Caqti_lwt.CONNECTION) in
-  fail_wrap (C.collect_list scenario_defs_req ()) >>= fun def_rows ->
-  fail_wrap (C.collect_list scenario_shocks_req ()) >>= fun shock_rows ->
+  Pg.with_lock conn (fun () ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      fail_wrap (C.collect_list scenario_defs_req ()) >>= fun def_rows ->
+      fail_wrap (C.collect_list scenario_shocks_req ()) >>= fun shock_rows ->
   let defs =
     List.map
       (fun (scenario_id, version, label, narrative, kind, horizon_days, status)
@@ -57,7 +58,7 @@ let load_scenario_rows (conn : Pg.t) =
           })
       shock_rows
   in
-  Lwt.return (defs, shocks)
+  Lwt.return (defs, shocks))
 
 let load_scenarios ?(specs = []) ?(include_drafts = false) (conn : Pg.t) =
   load_scenario_rows conn >>= fun (defs, shocks) ->
@@ -77,25 +78,34 @@ type factor_observation = {
 
 let factor_observations_req =
   Caqti_type.(
-    unit ->* t6 string string string string (option float) (option float))
+    string ->* t6 string string string string (option float) (option float))
     "SELECT factor_id, spec_version, data_vintage, date::text, level, ret FROM \
-     v_factor_observations ORDER BY data_vintage, date, factor_id"
+     v_factor_observations WHERE date <= ?::date ORDER BY data_vintage, date, \
+     factor_id"
 
-(** All persisted factor observations. Vintage/as-of selection is pure and lives
-    in {!Macro_loader.panel_of_rows}. *)
-let load_factor_observations (conn : Pg.t) =
-  let module C = (val conn : Caqti_lwt.CONNECTION) in
-  fail_wrap (C.collect_list factor_observations_req ())
-  |> Lwt.map (fun rows ->
-         List.map
-           (fun (factor_id, spec_version, data_vintage, date_s, level, ret) ->
-             let date =
-               try Risk_core.Calendar.of_string date_s
-               with Risk_core.Calendar.Invalid_date msg ->
-                 failwith
-                   (Printf.sprintf
-                      "stress_pg: invalid factor_observations date %S (%s)"
-                      date_s msg)
-             in
-             { factor_id; spec_version; data_vintage; date; level; ret })
-           rows)
+(** Persisted factor observations visible on or before [as_of] (all rows when
+    omitted). Vintage/as-of selection is pure and lives in
+    {!Macro_loader.panel_of_rows}. *)
+let load_factor_observations ?as_of (conn : Pg.t) =
+  Pg.with_lock conn (fun () ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      let cutoff =
+        match as_of with
+        | Some d -> Risk_core.Calendar.to_string d
+        | None -> "9999-12-31"
+      in
+      fail_wrap (C.collect_list factor_observations_req cutoff)
+      |> Lwt.map (fun rows ->
+             List.map
+               (fun (factor_id, spec_version, data_vintage, date_s, level, ret)
+                    ->
+                 let date =
+                   try Risk_core.Calendar.of_string date_s
+                   with Risk_core.Calendar.Invalid_date msg ->
+                     failwith
+                       (Printf.sprintf
+                          "stress_pg: invalid factor_observations date %S (%s)"
+                          date_s msg)
+                 in
+                 { factor_id; spec_version; data_vintage; date; level; ret })
+               rows))
