@@ -2,7 +2,7 @@ SWITCH ?= 5.3.0
 DUNE := opam exec --switch=$(SWITCH) -- dune
 
 .PHONY: switch deps build test test-unit fixtures fixtures-gold parity api fmt clean stress-panel \
-	db-up db-migrate db-reset db-down data-sync data-test dagster-dev e2e-smoke
+	db-up db-migrate db-seed-demo db-reset db-down data-sync data-test dagster-dev e2e-smoke
 
 switch: # one-time: create the OCaml 5.3.0 opam switch
 	opam switch create $(SWITCH) ocaml-base-compiler.5.3.0
@@ -56,8 +56,11 @@ clean:
 db-up: # start Postgres + TimescaleDB; first boot applies db/*.sql
 	docker compose up -d --wait
 
-db-migrate: # idempotent apply of schema/runs/stress/bronze/timescale SQL
+db-migrate: # idempotent apply of schema/runs/stress/portfolios/bronze/timescale SQL
 	bash db/migrate.sh
+
+db-seed-demo: # idempotently seed Demo entity/portfolio, fixture market data and factor inputs
+	python3 scripts/seed_demo.py
 
 db-reset: # drop the named volume and recreate a fresh migrated database
 	docker compose down -v

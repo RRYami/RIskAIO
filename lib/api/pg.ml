@@ -6,12 +6,35 @@
 open Lwt.Infix
 
 let migrate_sql =
-  "CREATE TABLE IF NOT EXISTS risk_runs (id TEXT PRIMARY KEY, status TEXT \
-   NOT NULL, updated DOUBLE PRECISION NOT NULL, payload JSONB NOT NULL)"
+  "CREATE TABLE IF NOT EXISTS risk_runs (id TEXT PRIMARY KEY, status TEXT NOT \
+   NULL, updated DOUBLE PRECISION NOT NULL, payload JSONB NOT NULL, entity_id \
+   TEXT, portfolio_id TEXT)"
+
+(* RIS-23: keep pre-existing risk_runs tables consistent with db/runs.sql.
+   The composite FK lives in db/portfolios.sql because the portfolios table is
+   not created by the API worker startup path; the CHECK and indexes do not
+   depend on portfolios and are created here too. *)
+let migrate_column_sql =
+  [
+    "ALTER TABLE risk_runs ADD COLUMN IF NOT EXISTS entity_id TEXT";
+    "ALTER TABLE risk_runs ADD COLUMN IF NOT EXISTS portfolio_id TEXT";
+    "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = \
+     'risk_runs'::regclass AND conname = \
+     'risk_runs_entity_portfolio_pair_chk') THEN ALTER TABLE risk_runs ADD \
+     CONSTRAINT risk_runs_entity_portfolio_pair_chk CHECK ((entity_id IS NULL) \
+     = (portfolio_id IS NULL)); END IF; END $$";
+  ]
 
 let migrate_index_sql =
-  "CREATE INDEX IF NOT EXISTS risk_runs_updated_idx ON risk_runs \
-   (updated DESC)"
+  [
+    "CREATE INDEX IF NOT EXISTS risk_runs_updated_idx ON risk_runs (updated \
+     DESC)";
+    "CREATE INDEX IF NOT EXISTS risk_runs_entity_idx ON risk_runs (entity_id)";
+    "CREATE INDEX IF NOT EXISTS risk_runs_portfolio_idx ON risk_runs \
+     (portfolio_id)";
+    "CREATE INDEX IF NOT EXISTS risk_runs_entity_portfolio_updated_idx ON \
+     risk_runs (entity_id, portfolio_id, updated DESC)";
+  ]
 
 let upsert_sql =
   "INSERT INTO risk_runs (id, status, updated, payload) VALUES (?, ?, ?, \
@@ -33,8 +56,6 @@ let connect url = fail_wrap (Caqti_lwt_unix.connect (Uri.of_string url))
 open Caqti_request.Infix
 
 let migrate_req = Caqti_type.(unit ->. unit) migrate_sql
-
-let migrate_index_req = Caqti_type.(unit ->. unit) migrate_index_sql
 
 let upsert_req =
   Caqti_type.(t4 string string float string ->. unit) upsert_sql
@@ -79,16 +100,15 @@ let stress_ddl =
 
 let migrate (conn : t) =
   let module C = (val conn : Caqti_lwt.CONNECTION) in
-  fail_wrap
-    (C.exec migrate_req () >>= function
-     | Error _ as e -> Lwt.return e
-     | Ok () -> C.exec migrate_index_req ())
-  >>= fun () ->
+  fail_wrap (C.exec migrate_req ()) >>= fun () ->
+  (* Columns and the pair CHECK must run before the indexes: on an existing
+     pre-RIS-23 risk_runs table the entity_id/portfolio_id indexes fail if
+     created before the columns exist. *)
   Lwt_list.iter_s
     (fun sql ->
       let req = Caqti_type.(unit ->. unit) sql in
       fail_wrap (C.exec req ()))
-    stress_ddl
+    (migrate_column_sql @ migrate_index_sql @ stress_ddl)
 
 (** Extract the [stress_model] diagnostics object from a run payload, if the
     run carried macro stress. Pure; exported for tests. *)

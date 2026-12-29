@@ -41,7 +41,9 @@ lib/engine/   config, stats, options, market, pricing, run, backtest,
 lib/db/       Postgres read contract: v_* views → Marketdata.bundle (no DB driver)
 lib/api/      REST worker: jobs, memory/Postgres stores, service, HTTP routes
 db/           schema.sql (market contract), runs.sql (run archive),
-              stress.sql (factor/model registry), bronze.sql, timescale.sql
+              stress.sql (factor/model registry), portfolios.sql (entities,
+              portfolios, share classes, positions, instruments), bronze.sql,
+              timescale.sql
 data/         uv Python package: Dagster, sources.yaml, extractor protocol
 docs/         stress-panel-contract.md, stress-testing.md,
               data-architecture.md
@@ -50,7 +52,8 @@ bin/          risk-ai (check | parity), perf, surface (calibrate|recanon|run),
               stress-validate — playground, non-production),
               api (REST worker — production path),
               db_smoke (live v_* views end-to-end smoke)
-scripts/      e2e_smoke.sh (migrate → Dagster fixture ingest + dbt → OCaml DB smoke)
+scripts/      e2e_smoke.sh (migrate → Dagster fixture ingest + dbt → OCaml DB smoke);
+              seed_demo.py (idempotent Demo entity/portfolio + fixture market/factor seed)
 test/         alcotest suites: unit goldens, scipy cross-check, validator
               injections, CRR-vs-BAW-vs-BS2002 shootout, end-to-end bootstrap
 python/       export_fixtures.py — synthetic fixture generator (stdlib);
@@ -66,8 +69,16 @@ Plan/         design specs (stress testing, factors, PCA IV shocks)
 make data-sync     # uv sync in data/
 make data-test     # ruff, sqlfluff, dbt parse, pytest, Dagster validate
 make dagster-dev   # http://127.0.0.1:3000
+make db-seed-demo  # idempotent Demo entity/portfolio + Gold-fixture market/factor seed
 make e2e-smoke     # live DB: migrate → Dagster fixture ingest + dbt → OCaml v_* smoke
 ```
+
+`make db-seed-demo` (`scripts/seed_demo.py`) writes the Demo entity, portfolio,
+EUR share class, 16 fixture positions and shared instruments through the same
+tables a client import uses, along with the six `market_*` sets (Gold curve
+identities, no SWAP aliases) and persisted `factor_definition` /
+`factor_observations` rows for macro stress. Re-running never duplicates rows
+or overwrites edited/conflicting data; conflicts are reported as warnings.
 
 `make e2e-smoke` (or `bash scripts/e2e_smoke.sh`) needs TimescaleDB running
 (`make db-up`) plus the `data/` and OCaml dependencies. It applies

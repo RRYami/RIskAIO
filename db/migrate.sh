@@ -23,6 +23,7 @@ SQL_FILES=(
   schema.sql
   runs.sql
   stress.sql
+  portfolios.sql
   bronze.sql
   timescale.sql
 )

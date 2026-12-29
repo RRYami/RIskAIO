@@ -212,8 +212,10 @@ make db-migrate               # re-apply; every statement is idempotent
 
 Default URL: `postgresql://riskai:riskai@127.0.0.1:5432/riskai`.
 `make db-reset` drops the named volume and migrates a fresh instance.
-Migration order is `schema.sql`, `runs.sql`, `stress.sql`, `bronze.sql`,
-`timescale.sql` (`db/migrate.sh`). Details: [`db/README.md`](../db/README.md).
+Migration order is `schema.sql`, `runs.sql`, `stress.sql`, `portfolios.sql`,
+`bronze.sql`, `timescale.sql` (`db/migrate.sh`). `make db-seed-demo` seeds the
+Demo entity/portfolio, fixture market data and persisted factor inputs.
+Details: [`db/README.md`](../db/README.md).
 
 ## 8. Local data-platform commands
 
