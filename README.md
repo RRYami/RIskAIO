@@ -213,7 +213,7 @@ instruments: entity_id IS NULL = shared; non-NULL = entity-private
 - **`portfolio_positions`**: dated snapshots keyed by `(portfolio_id, as_of, instrument_id, share_class_id)` (nulls not distinct), with `entity_id`, `quantity NUMERIC`, `market_value_local NUMERIC`, `currency`, nullable `price NUMERIC`, `raw_identifier`, `raw_identifier_type`. Money columns stay `NUMERIC` and are selected as `::text` for exact decimal parsing. Triggers enforce that a position may reference only a shared instrument or one owned by its own entity, and guard instrument deletes/ownership changes against orphaning positions.
 - **`risk_runs`**: `id`, `status`, `updated`, `payload JSONB`, nullable `entity_id`, nullable `portfolio_id`. A check enforces both-or-neither links; the composite FK references `portfolios(entity_id, id)`. Legacy rows with both links NULL remain readable. The current `/runs` endpoint accepts inline holdings and writes run rows without entity/portfolio links; stored-portfolio runs are RIS-28.
 
-**Entity scoping and auth:** the MVP has **no authentication**. Auth is deferred to RIS-49 (post-MVP, unplanned). Entity scoping is enforced in the database schema and is the intended scoping boundary for all client data; the current inline-holdings run endpoints do not yet expose entity lookup or stored-portfolio execution (RIS-28–30).
+**Entity scoping and auth:** the MVP has **no authentication**. Auth is deferred to RIS-49 (post-MVP, unplanned). Entity scoping is enforced in the database schema and is the intended scoping boundary for all client data; the `/v1` discovery, stored-portfolio run, result-read, history, and cancellation routes check the optional `entity_id` query parameter and return `404` on a mismatch. The legacy inline-holdings `/api/runs` endpoints remain unscoped.
 
 ### Market/read contract and storage
 
@@ -235,18 +235,36 @@ TimescaleDB converts `raw.fred_observations`, `raw.ecb_observations`, `raw.datab
 
 ## HTTP API reference
 
-The server exposes both `/api/runs*` and `/v1/runs*`. The `/v1` dispatcher in `lib/api/routes_v1.ml` strips the leading `v1` segment and routes to the same handlers and request parser as `/api/runs*`; both prefixes are available. There is no authentication.
+The server exposes legacy `/api/runs*` and the `/v1` API. The `/v1` dispatcher in `lib/api/routes_v1.ml` strips the leading `v1` segment and dispatches across the registered v1 route modules; it shares the run-request parser and legacy run submission/listing endpoints with `/api/runs*`, while discovery, persisted result reads, history, and v1 cancellation are `/v1`-only. There is no authentication.
 
 | Method and path | Behavior |
 |---|---|
 | `GET /health` | liveness: `{"status":"ok","service":"risk-ai-api"}` |
 | `POST /api/runs` or `POST /v1/runs` | validate request/config, enqueue run, return `202` with job summary (no `rows`) |
 | `GET /api/runs` or `GET /v1/runs` | list job summaries (no `rows`); memory store sorts newest-created first, Postgres returns up to 200 ordered by `updated DESC` |
-| `GET /api/runs/:id` or `GET /v1/runs/:id` | full job JSON including `rows`, `pnl_horizons`, diagnostics, and `var_limit` when present |
-| `GET /api/runs/:id/pnl?h=h1` or `/v1/runs/:id/pnl?h=h1` | `{"horizon":"h1","pnl":[...]}` for the requested horizon key (`h` + days, e.g. `h1`, `h10`, `h20`) |
+| `GET /api/runs/:id` | full legacy job JSON including `rows`, `portfolio_settings`, snapshots, `pnl_horizons`, diagnostics, and `var_limit` when present |
+| `GET /v1/runs/:id?entity_id=...` | structured persisted run summary (`id`, `entity_id`, `portfolio_id`, `status`, `as_of`, `base_currency`, `created`, `finished`, `error`, `config`, `diagnostics`, `pnl_horizons`); returned with `200` in every state; no generic `rows` |
+| `GET /v1/runs/:id/var?entity_id=...` | persisted NAV, VaR/ES per confidence and horizon (with `var_pct_nav`/`es_pct_nav`), `horizon_method`, `var_limit`, and optional `ucits` from the stored run; `nav` and `base_currency` are top-level |
+| `GET /v1/runs/:id/component-var?entity_id=...&dimension=position&horizon=20` | persisted component VaR/ES items (with `var_pct_nav`/`es_pct_nav`) for one dimension and horizon (`next_cursor: null`) |
+| `GET /v1/runs/:id/exposures?entity_id=...&instrument_id=...` | persisted exposure items grouped by dimension/key with `measures` and per-curve/tenor `key_rates` (`[{curve,tenor,value}]`); optional instrument filter (`next_cursor: null`) |
+| `GET /api/runs/:id/pnl?h=h1` | legacy flat `{"horizon":"h1","pnl":[...]}` for the requested horizon key (`h` + days, e.g. `h1`, `h10`, `h20`) |
+| `GET /v1/runs/:id/pnl?entity_id=...&h=h20` | persisted P&L metadata and `series` (`horizon_days`, `n_scenarios`, `pnl`, VaR/ES `markers`); omit `h` for all persisted horizons; unknown/empty `h` returns `400` validation; P&L series contain no scenario labels because none are persisted |
+| `GET /v1/runs/:id/stress?entity_id=...` | persisted hypothetical, historical, worst-window and macro stress items grouped by scenario (`id`, `kind`, `label`, `horizon_days`, `start`, `end`, `pnl`, `pnl_pct_nav`, `macro`), `base_currency`, plus `stress_model` diagnostics or `null` |
+| `GET /v1/portfolios/:id/runs?entity_id=...` | portfolio run history ordered by `created` descending (`items` with `id`, `status`, `as_of`, `created`, `finished`, nullable `error`, `pnl_horizons`; `next_cursor: null`); uses indexed portfolio/entity columns and excludes heavy result rows/diagnostics; `503` in memory mode |
+| `POST /v1/runs/:id/cancel?entity_id=...` | entity-scoped cooperative cancellation: active run returns `202 {id,status,cancel_requested:true}`; terminal run returns `200` unchanged with `cancel_requested:false` |
 | `DELETE /api/runs/:id` or `DELETE /v1/runs/:id` | request cooperative cancellation and return current job summary (no `rows`); no-op flag for terminal jobs |
+| `GET /v1/entities` | discover entities: `{"items":[{"id","name"}]}` |
+| `GET /v1/entities/:entity_id/portfolios` | list an entity's active portfolios: `{"items":[{"id","entity_id","name","strategy","base_currency","positions_count"}]}` |
+| `GET /v1/portfolios/:id?entity_id=...` | portfolio settings, share classes, and latest position snapshot; `entity_id` is optional and derived from the portfolio, mismatch returns `404` |
+| `POST /v1/portfolios/:id/runs?entity_id=...` | run a stored portfolio as of a date with server-side portfolio/market data; body `{"as_of":"YYYY-MM-DD","config":{...}}`; `202` job summary (Postgres mode; `503` in memory mode) |
 
 Job status values are `queued`, `running`, `done`, `cancelled`, and `failed`. A job summary has `id`, `status`, `as_of`, `base_currency`, `created`, `finished`, `error`, `diagnostics`, `pnl_horizons`, and optional `var_limit`; the full job adds `rows`. Asynchronous engine failures after submission appear as `status: "failed"` with `error` set, not as an HTTP error response.
+
+The `/v1/runs/:id*` result routes read only the persisted run payload and never rerun the engine. The run summary (`GET /v1/runs/:id`) returns `200` in every state (`queued`, `running`, `failed`, `cancelled`, `done`). Derived result reads (`/var`, `/component-var`, `/exposures`, `/stress`, `/pnl`) return `200` only for `done` runs; non-`done` runs return `409` with `error.code = "run_<status>"` (`run_queued`, `run_running`, `run_failed`, `run_cancelled`). Unknown runs and reads under another entity return `404`; invalid filters (unknown `dimension`, non-positive/not-computed `horizon`, unknown/empty P&L `h`, empty `instrument_id`, explicitly empty `entity_id=`) return `400` validation errors. The `entity_id` query parameter is optional on run routes and defaults to the run's stored entity; a mismatch returns `404`. Exposure `measures` aggregate additive measures across share-class duplicates of the same instrument, while per-instrument analytics (`ytm`, durations, `convexity`) keep the instrument-level value once. Key-rate DV01 rows are returned separately as `key_rates` items `{curve, tenor, value}` instead of being collapsed into one `krd01` number.
+
+### Numeric conventions
+
+Input money remains exact decimal strings: holding and position fields such as `quantity`, `market_value_local`, and `price` are JSON strings at request/response boundaries (and SQL `NUMERIC` is selected `::text`). Result analytics served by `/v1/runs/:id/var`, `/v1/runs/:id/component-var`, and `/v1/runs/:id/exposures` are JSON numbers, with explicit currency (`base_currency` on the summary, `value_currency` / `currency` on items) so consumers never infer a unit from formatting. `var_pct_nav` and `es_pct_nav` are fractions of NAV, not percentages: `0.0123` means `1.23%`. They are computed only from the persisted `var`/`es` values divided by the persisted `nav` (never recomputed); when `nav` is missing or `0`, both fields are `null`. `var_limit.value` in portfolio settings is returned as stored.
 
 ### Request body and partial config
 
@@ -276,7 +294,7 @@ All HTTP errors have the same shape:
 {"error":{"code":"validation","message":"...","field":"config.history_days"}}
 ```
 
-`code` is `validation` (`400`), `not_found` (`404`), or `internal` (`500`). `field` is always present and is `""` when not tied to a field (for example an unknown route or internal error). Example invalid request:
+`code` is `validation` (`400`), `not_found` (`404`), `run_<status>` (`409` for `/var`, `/component-var`, `/exposures`, `/stress`, and `/pnl` reads of non-done runs), `unavailable` (`503` for Postgres-only routes in memory mode), or `internal` (`500`). `field` is always present and is `""` when not tied to a field (for example an unknown route or internal error). Example invalid request:
 
 ```bash
 curl -sS -X POST http://localhost:8080/v1/runs \
@@ -325,6 +343,13 @@ curl -sS http://localhost:8080/v1/runs/RUN_ID
 curl -sS 'http://localhost:8080/v1/runs/RUN_ID/pnl?h=h1'
 curl -sS http://localhost:8080/api/runs
 curl -sS -X DELETE http://localhost:8080/v1/runs/RUN_ID
+# RIS-30 endpoints: stress tables, all/one P&L horizons, history, cancellation.
+# Replace ENTITY_ID / PORTFOLIO_ID / RUN_ID with values from discovery/run.
+curl -sS 'http://localhost:8080/v1/runs/RUN_ID/stress?entity_id=ENTITY_ID'
+curl -sS 'http://localhost:8080/v1/runs/RUN_ID/pnl?entity_id=ENTITY_ID'
+curl -sS 'http://localhost:8080/v1/runs/RUN_ID/pnl?entity_id=ENTITY_ID&h=h20'
+curl -sS 'http://localhost:8080/v1/portfolios/PORTFOLIO_ID/runs?entity_id=ENTITY_ID'
+curl -sS -X POST 'http://localhost:8080/v1/runs/RUN_ID/cancel?entity_id=ENTITY_ID'
 
 # CORS preflight example (when the origin is allowed)
 curl -sS -X OPTIONS http://localhost:8080/v1/runs \
@@ -332,6 +357,68 @@ curl -sS -X OPTIONS http://localhost:8080/v1/runs \
   -H 'Access-Control-Request-Method: POST'
 # 204 with Access-Control-Allow-Origin: http://localhost:5173
 ```
+
+Full Demo flow: migrate → seed → discover Demo → start run → read results.
+
+```bash
+# 1. Migrate the schema and seed the Demo entity/portfolio, 16 positions,
+#    market data, and macro factor observations (needs psql + Postgres).
+export DATABASE_URL=postgresql://riskai:riskai@127.0.0.1:5432/riskai
+make db-migrate
+make db-seed-demo
+AS_OF=$(python3 -c 'import json; print(json.load(open("fixtures/demo-v1/manifest.json"))["as_of"])')
+
+# 2. Start the API against the seeded database (separate terminal; the worker
+#    reads --db-url, not DATABASE_URL).
+opam exec -- dune exec bin/api.exe -- --port 8080 --db-url "$DATABASE_URL"
+
+# 3. Discover the Demo entity and portfolio.
+curl -sS http://localhost:8080/v1/entities
+ENTITY_ID=$(curl -sS http://localhost:8080/v1/entities \
+  | python3 -c 'import json,sys; print(next(x["id"] for x in json.load(sys.stdin)["items"] if x["name"]=="Demo"))')
+curl -sS "http://localhost:8080/v1/entities/$ENTITY_ID/portfolios"
+PORTFOLIO_ID=$(curl -sS "http://localhost:8080/v1/entities/$ENTITY_ID/portfolios" \
+  | python3 -c 'import json,sys; print(next(x["id"] for x in json.load(sys.stdin)["items"] if x["name"]=="Demo"))')
+curl -sS "http://localhost:8080/v1/portfolios/$PORTFOLIO_ID?entity_id=$ENTITY_ID"
+
+# 4. Start a stored-portfolio run as of the seeded snapshot date (server-side
+#    holdings + market data; entity_id is optional and derived from the
+#    portfolio). Poll the v1 run summary until status is done; stop if the run
+#    ends failed or cancelled (GET /v1/runs/:id is 200 in every state).
+RUN_ID=$(curl -sS -X POST \
+  "http://localhost:8080/v1/portfolios/$PORTFOLIO_ID/runs?entity_id=$ENTITY_ID" \
+  -H 'content-type: application/json' -d "{\"as_of\":\"$AS_OF\"}" \
+  | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+# 202 {"id":"run-...","status":"queued",...}
+while :; do
+  STATUS=$(curl -sS "http://localhost:8080/v1/runs/$RUN_ID?entity_id=$ENTITY_ID" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
+  case "$STATUS" in
+    done) break ;;
+    failed|cancelled)
+      echo "run $RUN_ID ended $STATUS" >&2
+      exit 1 ;;
+  esac
+  sleep 1
+done
+
+# 5. Read persisted results. The run summary is 200 in every state; while
+#    queued/running (or if failed/cancelled) the derived /v1 result routes
+#    (/var, /component-var, /exposures, /stress, /pnl) return 409
+#    {"error":{"code":"run_running",...}}.
+curl -sS "http://localhost:8080/v1/runs/$RUN_ID?entity_id=$ENTITY_ID"
+curl -sS "http://localhost:8080/v1/runs/$RUN_ID/var?entity_id=$ENTITY_ID"
+curl -sS "http://localhost:8080/v1/runs/$RUN_ID/component-var?entity_id=$ENTITY_ID&dimension=position&horizon=20"
+curl -sS "http://localhost:8080/v1/runs/$RUN_ID/exposures?entity_id=$ENTITY_ID"
+curl -sS "http://localhost:8080/v1/runs/$RUN_ID/stress?entity_id=$ENTITY_ID"
+curl -sS "http://localhost:8080/v1/runs/$RUN_ID/pnl?entity_id=$ENTITY_ID"
+curl -sS "http://localhost:8080/v1/runs/$RUN_ID/pnl?entity_id=$ENTITY_ID&h=h20"
+curl -sS "http://localhost:8080/v1/portfolios/$PORTFOLIO_ID/runs?entity_id=$ENTITY_ID"
+# Terminal run: 200 unchanged with cancel_requested=false.
+curl -sS -X POST "http://localhost:8080/v1/runs/$RUN_ID/cancel?entity_id=$ENTITY_ID"
+```
+
+The `stress` response includes `base_currency` and groups persisted `view: "stress"` rows by scenario: standard hypothetical, named historical-window and worst-window rows plus macro scenarios (`kind` names start with `macro_`, `macro: true`, with the persisted label), and returns `diagnostics.stress_model` as `stress_model` (or `null`). The `/v1/runs/:id/pnl` response includes `run_id`, `as_of`, `base_currency`, `method`, `horizon_method`, and `series` keyed by persisted horizon (`horizon_days`, `n_scenarios`, the persisted `pnl` vector, and VaR/ES `markers`); unknown or empty `h` is `400` validation. P&L series contain no scenario labels because scenario labels are not persisted in the run payload. The portfolio history endpoint filters directly on indexed `entity_id`/`portfolio_id` columns (not the global `LIMIT 200` listing), orders by creation time descending, exposes a nullable `error` per item, and omits heavy `rows`/`diagnostics` by default. `POST /v1/runs/:id/cancel` is scoped by entity; active runs return `202 {id,status,cancel_requested:true}` and terminal runs return `200` unchanged with `cancel_requested:false`.
 
 To drive a real run from the generated fixture files, assemble the request body from `fixtures/mini-v1/` (the inline empty-book body above is for illustrating the request shape). The generated fixture has 299 daily returns (`history_days: 299`), while `Config.default.history_days` is 500, so pass it explicitly:
 
@@ -420,7 +507,7 @@ curl -sS -X POST http://localhost:8080/v1/runs \
 `config.horizons` is a non-empty list of unique positive integers (default `[1, 10, 20]`). One run computes VaR, ES, component VaR/ES, and a P&L vector per horizon. `config.horizon_method` is `sqrt_h` (default) or `overlapping`; `overlapping` uses summed consecutive historical 1-day returns and fails loudly when history is shorter than the requested horizon.
 
 - `job.rows` contains `view: "summary"` rows for `measure: "nav"` (empty slice), `measure: "var"`, and `measure: "es"` (slice fields `method`, `confidence`, and `horizon_days`). A UCITS summary row `ucits_var_pct_nav` is emitted when confidence `0.99` and horizon `20` are in the computed set.
-- `job.pnl_horizons` lists the stored horizon keys, e.g. `["h1","h10","h20"]`. Fetch each vector with `GET /runs/:id/pnl?h=h1` (the persisted payload stores the arrays under `pnl`).
+- `job.pnl_horizons` lists the stored horizon keys, e.g. `["h1","h10","h20"]`. Fetch each vector with `GET /v1/runs/:id/pnl?h=h1` (the vector is under `series.h1.pnl`; the legacy `/api/runs/:id/pnl?h=h1` returns the flat `{"horizon":"h1","pnl":[...]}` shape).
 - With `config.var_limit` set, results include a top-level `var_limit` object with `type`, `value`, `limit_amount`, `currency`, `horizon_days`, `confidence`, `var`, `utilisation`, `remaining`, and `breach`. A summary row with `measure: "var_limit_utilisation"` is also emitted; its `value` is utilisation and its slice carries `type`, `value`, `limit_amount`, `currency`, `var`, `remaining`, and `breach` plus the summary fields.
 
 `config.var_limit` shape:
@@ -478,6 +565,7 @@ Suites in `test/dune`: `test_all`, `test_p3`, `test_p4`, `test_p5`, the `test_ri
 - **DB-gated OCaml tests**:
   - `test/test_ris_26.ml` Postgres round-trip test is gated on **`RISK_AI_PG_URL`** and also needs fixture + stress-panel data. It creates a scratch schema, round-trips a macro-stress run, and reloads it.
   - `test/test_ris23_portfolio_seed.ml` live seeded-DB checks are gated on **`DATABASE_URL`** (run `make db-seed-demo` and `make stress-panel` first; the raw macro check reads the synthetic panel and expects the seeded rows).
+  - `test/test_ris28_portfolio_runs.ml`, `test/test_ris29_results_read.ml`, and `test/test_ris30_stress_pnl.ml` accept either `RISK_AI_PG_URL` or `DATABASE_URL`; each creates a unique scratch schema, migrates it, seeds the Demo data with `scripts/seed_demo.py --schema <name>`, and drops the schema on exit (including the RIS-30 full Demo flow, stress/P&L/history/cancellation coverage, and >200-run history isolation).
 
 Run both DB-gated suites after a migrated/seeded database:
 
@@ -523,12 +611,6 @@ DUNE_CMD="opam exec -- dune" bash scripts/e2e_smoke.sh
 
 ## Roadmap
 
-Wave A of the **RIskAIO API v1 plan** is partially implemented on this branch: RIS-23 (entity/portfolio/share-class/position schema + Demo seed), RIS-24 (partial run configs + field-level errors + `/v1` dispatch), RIS-25 (CORS), RIS-26 (macro stress execution in API runs), and RIS-27 (multi-horizon VaR + limit utilisation).
+Wave A of the **RIskAIO API v1 plan** is implemented: RIS-23 (entity/portfolio/share-class/position schema + Demo seed), RIS-24 (partial run configs + field-level errors + `/v1` dispatch), RIS-25 (CORS), RIS-26 (macro stress execution in API runs), RIS-27 (multi-horizon VaR + limit utilisation), RIS-28 (stored-portfolio runs with server-side market data), RIS-29 (discovery and persisted VaR/components/exposures), and RIS-30 (stress tables, P&L vectors, portfolio run history, and scoped cancellation).
 
-Next are **RIS-28–RIS-30**:
-
-- **RIS-28** — run a stored portfolio as of a date using server-side market data;
-- **RIS-29** — read Demo portfolio discovery data, VaR, components, and exposures;
-- **RIS-30** — read stress results, P&L vectors, and portfolio run history.
-
-After Wave A are **Wave B** (entity/portfolio/share-class CRUD, CSV/JSON holdings import, default run configuration/schema/currencies, market curves, close history, OHLCV, factor catalog/time series, instrument search/details, scenario library/named scenarios) and **Wave C** (standardised errors, pagination/filtering, response formatting, FX/vol/credit/dividend data, reproducible reruns/cancellation responses, factor exposures/attribution, queueing/idempotency/progress, readiness/logging/compression, OpenAPI/docs). Auth (RIS-49) is post-MVP and unplanned. See the API v1 plan for issue keys, dependencies, and merge order.
+Next are **Wave B** (entity/portfolio/share-class CRUD, CSV/JSON holdings import, default run configuration/schema/currencies, market curves, close history, OHLCV, factor catalog/time series, instrument search/details, scenario library/named scenarios) and **Wave C** (standardised errors, pagination/filtering, response formatting, FX/vol/credit/dividend data, reproducible reruns/cancellation responses, factor exposures/attribution, queueing/idempotency/progress, readiness/logging/compression, OpenAPI/docs). Auth (RIS-49) is post-MVP and unplanned. See the API v1 plan for issue keys, dependencies, and merge order.

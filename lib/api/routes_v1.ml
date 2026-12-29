@@ -265,7 +265,7 @@ end
 
 (** Module-registration convention: add new route modules to this list. *)
 let routes : (module Route) list =
-  [ (module Runs); (module Routes_portfolios) ]
+  [ (module Routes_v1_results); (module Runs); (module Routes_portfolios) ]
 
 (** Dispatch a path already stripped of the leading ["v1"] segment. *)
 let dispatch svc meth path req body =
