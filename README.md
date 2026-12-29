@@ -111,6 +111,28 @@ config, surf_fits?}` — the file-fixture shapes, so any parity fixture doubles
 as a request body. Results (rows, per-horizon P&L, diagnostics) persist as one
 JSONB document per run; market inputs are snapshotted by the caller.
 
+When `config.stress_macro` is non-empty, the worker loads the macro panel from
+Postgres `v_factor_observations` (selecting a vintage available at the run's
+`as_of`), fits the macro stress model server-side, emits `view:"stress"` rows
+for each requested scenario, and persists `diagnostics.stress_model` plus the
+normalized stress-model tables. Missing macro data, fit failures, unknown
+factors, or future-dated scenarios fail the run with an error naming
+`config.stress_macro`. Runs with empty `stress_macro` are unchanged.
+
+`config.horizons` is a non-empty list of unique positive horizons; one run
+emits VaR, ES, component VaR/ES and a P&L vector (`pnl_horizons`) for each
+under the configured `horizon_method` (`sqrt_h` default, or `overlapping`,
+which fails loudly if history is too short). An optional `config.var_limit`
+uses the RIS-23 portfolio shape `{type:"amount"|"pct_nav", value, horizon_days,
+confidence}`; its horizon/confidence must be in the computed set. When set,
+results include `var_limit` and a summary `var_limit_utilisation` row with
+positive-loss VaR, `limit_amount`, `utilisation = var / limit_amount`,
+`remaining = limit_amount - var`, and `breach = var > limit_amount` (equality
+is not a breach). `pct_nav` requires positive NAV and fails otherwise. With no
+limit, limit utilisation is absent. `Portfolio_settings.to_config` is the pure
+adapter from RIS-23 portfolio fields (`var_horizons`, `confidence`,
+`horizon_method`, `var_limit`) to engine config.
+
 `config` is optional and partial: supplied fields merge over the JSON form of
 `Config.default` (`config: {}` and an omitted config both mean the default).
 Explicit values are preserved; arrays replace the default array (so `stress:

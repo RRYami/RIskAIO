@@ -102,6 +102,27 @@ let horizon_method_of_string = function
   | "overlapping" -> Overlapping
   | s -> invalid_arg ("unknown horizon_method: " ^ s)
 
+(** Portfolio VaR limit (RIS-27; field names follow the RIS-23 portfolio
+    settings schema). [value] is the limit amount in base currency for [Amount],
+    or a fraction of NAV for [Pct_nav]. *)
+type var_limit_type = Amount | Pct_nav
+
+let var_limit_type_to_string = function
+  | Amount -> "amount"
+  | Pct_nav -> "pct_nav"
+
+let var_limit_type_of_string = function
+  | "amount" -> Amount
+  | "pct_nav" -> Pct_nav
+  | s -> invalid_arg ("unknown var_limit type: " ^ s)
+
+type var_limit = {
+  limit_type : var_limit_type;
+  value : float;
+  horizon_days : int;
+  confidence : float;
+}
+
 type run_config = {
   method_ : method_;
   confidences : float list;
@@ -119,6 +140,7 @@ type run_config = {
   seed : int;
   component_confidence : float;
   ucits_limit : float;
+  var_limit : var_limit option;  (** RIS-27 portfolio VaR limit *)
   stress : stress_scenario list;
   stress_macro : Stress.scenario list;
   historical_windows : historical_window list;
@@ -149,6 +171,7 @@ let default =
     seed = 0;
     component_confidence = 0.99;
     ucits_limit = 0.20;
+    var_limit = None;
     stress = starter_library;
     stress_macro = [];
     historical_windows = [];
@@ -163,9 +186,36 @@ let default =
 
 let kind c = match c.backtest with None -> "risk" | Some _ -> "backtest"
 
+type field_error = { field : string; message : string }
 (** Structured validation/config parsing error. [field] is a path relative to
     the config object, e.g. ["confidences[1]"] or ["stress[0].horizon_days"]. *)
-type field_error = { field : string; message : string }
+
+(** RIS-27: horizons must be a non-empty list of unique positive integers. *)
+let validate_horizons horizons =
+  if horizons = [] then invalid_arg "horizons must be a non-empty list";
+  if List.exists (fun h -> h < 1) horizons then
+    invalid_arg "horizons must be >= 1 day";
+  if List.length (List.sort_uniq Int.compare horizons) <> List.length horizons
+  then invalid_arg "horizons must be unique positive integers"
+
+let validate_var_limit c =
+  match c.var_limit with
+  | None -> ()
+  | Some l ->
+      if not (Float.is_finite l.value && l.value > 0.) then
+        invalid_arg "var_limit.value must be > 0";
+      if l.horizon_days < 1 then
+        invalid_arg "var_limit.horizon_days must be >= 1";
+      if not (0.5 < l.confidence && l.confidence < 1.0) then
+        invalid_arg "var_limit.confidence must be in (0.5, 1)";
+      if not (List.mem l.horizon_days c.horizons) then
+        invalid_arg "var_limit.horizon_days must be included in horizons";
+      if
+        not
+          (List.exists
+             (fun a -> abs_float (a -. l.confidence) < 1e-12)
+             c.confidences)
+      then invalid_arg "var_limit.confidence must be included in confidences"
 
 let ( let* ) = Result.bind
 
@@ -194,8 +244,7 @@ let validate_with_fields c =
     | Some b ->
         if b.days < 2 then err "backtest.days" "backtest days must be >= 2"
         else if not (0.5 < b.confidence && b.confidence < 1.0) then
-          err "backtest.confidence"
-            "backtest confidence must be in (0.5, 1)"
+          err "backtest.confidence" "backtest confidence must be in (0.5, 1)"
         else Ok ()
   in
   let* () =
@@ -210,18 +259,45 @@ let validate_with_fields c =
         match first_invalid (fun x -> not (0.5 < x && x < 1.0)) xs with
         | None -> Ok ()
         | Some i ->
-            err (Printf.sprintf "confidences[%d]" i)
+            err
+              (Printf.sprintf "confidences[%d]" i)
               "confidences must be in (0.5, 1)")
   in
   let* () =
     match c.horizons with
-    | [] -> err "horizons" "horizons must be >= 1 day"
+    | [] -> err "horizons" "horizons must be a non-empty list"
     | xs -> (
         match first_invalid (fun h -> h < 1) xs with
-        | None -> Ok ()
+        | None -> (
+            match first_duplicate xs with
+            | Some _ ->
+                err "horizons" "horizons must be unique positive integers"
+            | None -> Ok ())
         | Some i ->
-            err (Printf.sprintf "horizons[%d]" i)
-              "horizons must be >= 1 day")
+            err (Printf.sprintf "horizons[%d]" i) "horizons must be >= 1 day")
+  in
+  let* () =
+    match c.var_limit with
+    | None -> Ok ()
+    | Some l ->
+        if not (Float.is_finite l.value && l.value > 0.) then
+          err "var_limit.value" "var_limit.value must be > 0"
+        else if l.horizon_days < 1 then
+          err "var_limit.horizon_days" "var_limit.horizon_days must be >= 1"
+        else if not (0.5 < l.confidence && l.confidence < 1.0) then
+          err "var_limit.confidence" "var_limit.confidence must be in (0.5, 1)"
+        else if not (List.mem l.horizon_days c.horizons) then
+          err "var_limit.horizon_days"
+            "var_limit.horizon_days must be included in horizons"
+        else if
+          not
+            (List.exists
+               (fun a -> abs_float (a -. l.confidence) < 1e-12)
+               c.confidences)
+        then
+          err "var_limit.confidence"
+            "var_limit.confidence must be included in confidences"
+        else Ok ()
   in
   let* () =
     if c.curve_pcs < 0 || c.curve_pcs > 12 then
@@ -242,9 +318,7 @@ let validate_with_fields c =
   in
   let* () =
     match
-      first_invalid
-        (fun (s : stress_scenario) -> s.horizon_days < 0)
-        c.stress
+      first_invalid (fun (s : stress_scenario) -> s.horizon_days < 0) c.stress
     with
     | Some i ->
         err
@@ -408,6 +482,29 @@ let window_of_yojson j =
       (match j |> member "horizon_days" with `Null -> 1 | v -> to_int v);
   }
 
+let number_of_json = function
+  | `Float x -> x
+  | `Int i -> float_of_int i
+  | `String s -> float_of_string s
+  | _ -> invalid_arg "expected number or decimal string"
+
+let var_limit_to_yojson (l : var_limit) =
+  `Assoc
+    [
+      ("type", `String (var_limit_type_to_string l.limit_type));
+      ("value", `Float l.value);
+      ("horizon_days", `Int l.horizon_days);
+      ("confidence", `Float l.confidence);
+    ]
+
+let var_limit_of_yojson j =
+  {
+    limit_type = j |> member "type" |> to_string |> var_limit_type_of_string;
+    value = j |> member "value" |> number_of_json;
+    horizon_days = j |> member "horizon_days" |> to_int;
+    confidence = j |> member "confidence" |> number_of_json;
+  }
+
 let to_yojson c =
   let backtest =
     match c.backtest with
@@ -425,6 +522,12 @@ let to_yojson c =
     match c.horizon_method with
     | Sqrt_h -> []
     | m -> [ ("horizon_method", `String (horizon_method_to_string m)) ]
+  in
+  (* RIS-27: omit var_limit when absent so default config JSON/hash is stable. *)
+  let var_limit =
+    match c.var_limit with
+    | None -> []
+    | Some l -> [ ("var_limit", var_limit_to_yojson l) ]
   in
   `Assoc
     ([
@@ -466,7 +569,7 @@ let to_yojson c =
        ("vol_pcs", `Int c.vol_pcs);
        ("vol_universe", `List (List.map (fun s -> `String s) c.vol_universe));
      ]
-    @ horizon_method @ backtest)
+    @ horizon_method @ var_limit @ backtest)
 
 let of_yojson j =
   let method_ =
@@ -523,6 +626,10 @@ let of_yojson j =
     seed = j |> member "seed" |> to_int;
     component_confidence = j |> member "component_confidence" |> to_number;
     ucits_limit = j |> member "ucits_limit" |> to_number;
+    var_limit =
+      (match j |> member "var_limit" with
+      | `Null -> None
+      | v -> Some (var_limit_of_yojson v));
     stress = j |> member "stress" |> to_list |> List.map scenario_of_yojson;
     stress_macro =
       (match j |> member "stress_macro" with
@@ -560,10 +667,7 @@ let of_yojson j =
    to the config object; callers such as the API prefix it with ["config"]. *)
 
 let cfg_error field message = Error { field; message }
-
-let cfg_path parent child =
-  if parent = "" then child else parent ^ "." ^ child
-
+let cfg_path parent child = if parent = "" then child else parent ^ "." ^ child
 let cfg_index path i = Printf.sprintf "%s[%d]" path i
 
 let cfg_object path = function
@@ -582,6 +686,15 @@ let cfg_number path = function
   | `Int i -> Ok (float_of_int i)
   | `Float f -> Ok f
   | _ -> cfg_error path "expected number"
+
+let cfg_decimal_number path = function
+  | `Int i -> Ok (float_of_int i)
+  | `Float f -> Ok f
+  | `String s -> (
+      try Ok (float_of_string s)
+      with Failure _ | Invalid_argument _ ->
+        cfg_error path "expected number or decimal string")
+  | _ -> cfg_error path "expected number or decimal string"
 
 let cfg_int path = function
   | `Int i -> Ok i
@@ -620,21 +733,24 @@ let cfg_weighting path (v : Yojson.Basic.t) : (weighting, field_error) result =
   | `String s -> cfg_error path ("unknown weighting: " ^ s)
   | _ -> cfg_error path "expected string"
 
-let cfg_covariance path (v : Yojson.Basic.t) : (covariance, field_error) result =
+let cfg_covariance path (v : Yojson.Basic.t) : (covariance, field_error) result
+    =
   match v with
   | `String "ewma" -> Ok Ewma
   | `String "sample" -> Ok Sample
   | `String s -> cfg_error path ("unknown covariance: " ^ s)
   | _ -> cfg_error path "expected string"
 
-let cfg_distribution path (v : Yojson.Basic.t) : (distribution, field_error) result =
+let cfg_distribution path (v : Yojson.Basic.t) :
+    (distribution, field_error) result =
   match v with
   | `String "gaussian" -> Ok Gaussian
   | `String "student_t" -> Ok Student_t
   | `String s -> cfg_error path ("unknown distribution: " ^ s)
   | _ -> cfg_error path "expected string"
 
-let cfg_horizon_method path (v : Yojson.Basic.t) : (horizon_method, field_error) result =
+let cfg_horizon_method path (v : Yojson.Basic.t) :
+    (horizon_method, field_error) result =
   match v with
   | `String "sqrt_h" -> Ok Sqrt_h
   | `String "overlapping" -> Ok Overlapping
@@ -664,8 +780,7 @@ let cfg_shock path j : (shock, field_error) result =
     | `String "fx" -> Ok Fx
     | `String "rates" -> Ok Rates
     | `String "vol" -> Ok Vol
-    | `String s ->
-        cfg_error (cfg_path path "kind") ("unknown shock kind: " ^ s)
+    | `String s -> cfg_error (cfg_path path "kind") ("unknown shock kind: " ^ s)
     | _ -> cfg_error (cfg_path path "kind") "expected string"
   in
   let* size = cfg_number (cfg_path path "size") (cfg_get fields "size") in
@@ -721,9 +836,7 @@ let cfg_window path j : (historical_window, field_error) result =
 
 let cfg_macro_shock path j =
   let* fields = cfg_object path j in
-  let* () =
-    cfg_check_keys path [ "factor_id"; "value"; "unit" ] fields
-  in
+  let* () = cfg_check_keys path [ "factor_id"; "value"; "unit" ] fields in
   let* factor_id =
     cfg_string (cfg_path path "factor_id") (cfg_get fields "factor_id")
   in
@@ -745,8 +858,7 @@ let cfg_macro_scenario path j : (Stress.scenario, field_error) result =
     | `String "hypothetical" -> Ok Stress.Hypothetical
     | `String "historical" -> Ok Stress.Historical
     | `String s ->
-        cfg_error (cfg_path path "kind")
-          ("stress: unknown scenario kind " ^ s)
+        cfg_error (cfg_path path "kind") ("stress: unknown scenario kind " ^ s)
     | _ -> cfg_error (cfg_path path "kind") "expected string"
   in
   let* horizon_days =
@@ -766,8 +878,7 @@ let cfg_macro_scenario path j : (Stress.scenario, field_error) result =
         let* b = cfg_date (cfg_index (cfg_path path "window") 1) b in
         Ok (Some (a, b))
     | `List _ ->
-        cfg_error (cfg_path path "window")
-          "expected [start, end] date strings"
+        cfg_error (cfg_path path "window") "expected [start, end] date strings"
     | _ -> cfg_error (cfg_path path "window") "expected array or null"
   in
   Ok { Stress.id; label; kind; horizon_days; shocks; window }
@@ -780,6 +891,32 @@ let cfg_backtest path j : (backtest_config, field_error) result =
     cfg_number (cfg_path path "confidence") (cfg_get fields "confidence")
   in
   Ok { days; confidence }
+
+let cfg_var_limit path j : (var_limit, field_error) result =
+  let* fields = cfg_object path j in
+  let* () =
+    cfg_check_keys path [ "type"; "value"; "horizon_days"; "confidence" ] fields
+  in
+  let* limit_type =
+    match cfg_get fields "type" with
+    | `String "amount" -> Ok Amount
+    | `String "pct_nav" -> Ok Pct_nav
+    | `String s ->
+        cfg_error (cfg_path path "type") ("unknown var_limit type: " ^ s)
+    | _ -> cfg_error (cfg_path path "type") "expected string"
+  in
+  let* value =
+    cfg_decimal_number (cfg_path path "value") (cfg_get fields "value")
+  in
+  let* horizon_days =
+    cfg_int (cfg_path path "horizon_days") (cfg_get fields "horizon_days")
+  in
+  let* confidence =
+    cfg_decimal_number
+      (cfg_path path "confidence")
+      (cfg_get fields "confidence")
+  in
+  Ok { limit_type; value; horizon_days; confidence }
 
 let cfg_config_keys =
   [
@@ -799,6 +936,7 @@ let cfg_config_keys =
     "seed";
     "component_confidence";
     "ucits_limit";
+    "var_limit";
     "stress";
     "stress_macro";
     "historical_windows";
@@ -838,12 +976,8 @@ let parse_run_config j =
       let* history_days =
         parse_or "history_days" cfg_int default.history_days
       in
-      let* weighting =
-        parse_or "weighting" cfg_weighting default.weighting
-      in
-      let* brw_lambda =
-        parse_or "brw_lambda" cfg_number default.brw_lambda
-      in
+      let* weighting = parse_or "weighting" cfg_weighting default.weighting in
+      let* brw_lambda = parse_or "brw_lambda" cfg_number default.brw_lambda in
       let* covariance =
         parse_or "covariance" cfg_covariance default.covariance
       in
@@ -855,16 +989,20 @@ let parse_run_config j =
         parse_or "distribution" cfg_distribution default.distribution
       in
       let* nu = parse_or "nu" cfg_number default.nu in
-      let* n_scenarios =
-        parse_or "n_scenarios" cfg_int default.n_scenarios
-      in
+      let* n_scenarios = parse_or "n_scenarios" cfg_int default.n_scenarios in
       let* seed = parse_or "seed" cfg_int default.seed in
       let* component_confidence =
-        parse_or "component_confidence" cfg_number
-          default.component_confidence
+        parse_or "component_confidence" cfg_number default.component_confidence
       in
       let* ucits_limit =
         parse_or "ucits_limit" cfg_number default.ucits_limit
+      in
+      let* var_limit =
+        match cfg_get fields "var_limit" with
+        | `Null -> Ok default.var_limit
+        | v ->
+            let* l = cfg_var_limit "var_limit" v in
+            Ok (Some l)
       in
       let* stress =
         parse_or "stress"
@@ -896,14 +1034,11 @@ let parse_run_config j =
             let* b = cfg_backtest "backtest" v in
             Ok (Some b)
       in
-      let* vol_model =
-        parse_or "vol_model" cfg_vol_model default.vol_model
-      in
+      let* vol_model = parse_or "vol_model" cfg_vol_model default.vol_model in
       let* vol_pcs = parse_or "vol_pcs" cfg_int default.vol_pcs in
       let* vol_universe =
         parse_or "vol_universe"
-          (fun p v ->
-            cfg_parse_array p (fun ip x -> cfg_string ip x) v)
+          (fun p v -> cfg_parse_array p (fun ip x -> cfg_string ip x) v)
           default.vol_universe
       in
       Ok
@@ -924,6 +1059,7 @@ let parse_run_config j =
           seed;
           component_confidence;
           ucits_limit;
+          var_limit;
           stress;
           stress_macro;
           historical_windows;

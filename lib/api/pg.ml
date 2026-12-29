@@ -156,8 +156,13 @@ let diag_req =
 (* Factor spec version for persisted definitions. Bumped to "v2" for RIS-21b,
    which switched the EQ_*/FX_*_BASKET/CMD_OIL specs to log returns, so stored
    definitions match what the engine runs. Betas and diagnostics carry the same
-   version to satisfy their (factor_id, spec_version) foreign keys. *)
+   version to satisfy their (factor_id, spec_version) foreign keys. RIS-26
+   executes macro stress in API runs through this same persistence path and
+   keeps the serialized spec shape (including the stable "lag" key), so the
+   persisted version stays "v2". Bump it here if the spec shape changes. *)
 let stress_spec_version = "v2"
+
+let spec_hash spec_json = "md5:" ^ Digest.to_hex (Digest.string spec_json)
 
 (** Best-effort normalized persistence of one stress model (plan D7): the
     JSONB payload remains the source of truth for reads; these inserts only
@@ -208,10 +213,8 @@ let persist_stress (conn : t) run_id sm =
      exec hierarchy_req (hv, hier_json, window_start, "") >>= fun () ->
      Lwt_list.iter_s
        (fun (fid, family, spec_json) ->
-         let hash =
-           "md5:" ^ Digest.to_hex (Digest.string spec_json)
-         in
-         exec spec_req (fid, stress_spec_version, family, spec_json, hash))
+         exec spec_req
+           (fid, stress_spec_version, family, spec_json, spec_hash spec_json))
        specs
      >>= fun () ->
      exec model_run_req
