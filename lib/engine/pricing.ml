@@ -296,18 +296,12 @@ let resolve_curve state ~role_label ~role ~ccy ~country ~rating ~key =
               (Curve_policy.format_missing ~role_label ~ccy ~candidates)
               key))
 
-(** Curve grid with legacy fallback: new ids are SWAP:<ccy>; old bundles key
-    curves by bare <ccy>. Bonds (GOV/ISSUER/RATING) have no fallback. *)
+(** Curve grid lookup by exact curve id. Bare ISO currency keys are normalised
+    to SWAP:<ccy> once at bundle load, so no per-site fallback is needed. *)
 let find_curve_grid state curve_id =
   match List.assoc_opt curve_id state.Market.curves with
   | Some g -> g
-  | None -> (
-      match String.split_on_char ':' curve_id with
-      | [ "SWAP"; ccy ] -> (
-          match List.assoc_opt ccy state.Market.curves with
-          | Some g -> g
-          | None -> raise (Spec_error ("no zero curve for " ^ curve_id)))
-      | _ -> raise (Spec_error ("no zero curve for " ^ curve_id)))
+  | None -> raise (Spec_error ("no zero curve for " ^ curve_id))
 
 let has_curve state curve_id =
   try
@@ -896,10 +890,7 @@ let make_pricer book state factors =
     List.map
       (fun (f : future_spec) ->
         let cid = f.discount_curve in
-        let cols =
-          try Market.ir factors cid
-          with Market.Market_data_error _ -> Market.ir factors f.currency
-        in
+        let cols = Market.ir factors cid in
         let grid = find_curve_grid state cid in
         let curve_row =
           Array.init (Array.length grid) (fun t ->
@@ -913,13 +904,7 @@ let make_pricer book state factors =
 
 (** Shocked zero curves over a row range: (hi-lo, 12) per curve_id. *)
 let shocked_curves pricer shocks ~lo ~n ~scale =
-  let cols_of cid =
-    try Market.ir pricer.factors cid
-    with Market.Market_data_error _ -> (
-      match String.split_on_char ':' cid with
-      | [ "SWAP"; ccy ] -> Market.ir pricer.factors ccy
-      | _ -> raise (Market.Market_data_error ("unknown factor IR:" ^ cid)))
-  in
+  let cols_of cid = Market.ir pricer.factors cid in
   List.map
     (fun cid ->
       let grid = find_curve_grid pricer.state cid in
@@ -1386,13 +1371,7 @@ let exposures pricer =
       [] pos_curves
     |> List.sort_uniq String.compare
   in
-  let ir_cols cid =
-    try Market.ir pricer.factors cid
-    with Market.Market_data_error _ -> (
-      match String.split_on_char ':' cid with
-      | [ "SWAP"; ccy ] -> Market.ir pricer.factors ccy
-      | _ -> raise (Market.Market_data_error ("unknown factor IR:" ^ cid)))
-  in
+  let ir_cols cid = Market.ir pricer.factors cid in
   let cols_by_curve = Array.of_list (List.map ir_cols used_curves) in
   let theta = Array.make n_pos 0. in
   let v1 = (values pricer zero ~horizon_days:1 ()).(0) in

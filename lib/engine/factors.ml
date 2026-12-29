@@ -44,8 +44,9 @@ type construct =
       pc_index : int;  (** 0 = level, 1 = slope, 2 = curvature (by eigenvalue) *)
     }
   | Diff_series of string
-  | Level_series of string
+  | Level_series of string  (** returns levels of the series, not returns/diffs *)
   | Ratio_series of { numerator : string; denominator : string }
+      (** returns levels: the ratio of the two series levels *)
 
 type factor_spec = {
   id : string;
@@ -53,7 +54,7 @@ type factor_spec = {
   construct : construct;
   ret_type : ret_type;  (** for Weighted; Curve_pc always diffs *)
   calendar : Stress_panel.calendar_policy;
-  lag : int;  (** >= 0; leading values dropped after construction *)
+  drop_leading : int;  (** >= 0; leading elements dropped after construction *)
   zscore : bool;
 }
 
@@ -64,7 +65,7 @@ let spec_of id family construct ret_type =
     construct;
     ret_type;
     calendar = Stress_panel.Intersection;
-    lag = 0;
+    drop_leading = 0;
     zscore = false;
   }
 
@@ -112,14 +113,17 @@ let zscore_vec v =
   let sd = sqrt var in
   Array.map (fun x -> (x -. mean) /. sd) v
 
-let apply_lag_z dates vec spec =
-  if spec.lag < 0 then err "factors: %s lag must be >= 0" spec.id;
+let drop_leading dates vec spec =
+  if spec.drop_leading < 0 then
+    err "factors: %s drop_leading must be >= 0" spec.id;
   let v = if spec.zscore then zscore_vec vec else vec in
-  if spec.lag >= Array.length v then
-    err "factors: %s lag %d consumes all %d values" spec.id spec.lag
-      (Array.length v);
-  let v' = Array.sub v spec.lag (Array.length v - spec.lag) in
-  let dates' = Array.sub dates spec.lag (Array.length v') in
+  if spec.drop_leading >= Array.length v then
+    err "factors: %s drop_leading %d consumes all %d values" spec.id
+      spec.drop_leading (Array.length v);
+  let v' =
+    Array.sub v spec.drop_leading (Array.length v - spec.drop_leading)
+  in
+  let dates' = Array.sub dates spec.drop_leading (Array.length v') in
   (dates', v')
 
 (** Parse the tenor token after the last [':'] of a series id (e.g.
@@ -210,7 +214,7 @@ let pc_sign ~pc_index ~tenor_order loading =
 let build_one (panel : Stress_panel.panel) (spec : factor_spec) =
   let aligned_of ids = Stress_panel.aligned panel ids ~policy:spec.calendar in
   let finish dates vec =
-    let dates', v' = apply_lag_z dates vec spec in
+    let dates', v' = drop_leading dates vec spec in
     (dates', v')
   in
   let change_dates dates = Array.sub dates 1 (Array.length dates - 1) in
@@ -276,9 +280,11 @@ let build_one (panel : Stress_panel.panel) (spec : factor_spec) =
       let col = Array.map (fun r -> r.(0)) (transform Diff levels) in
       finish (change_dates dates) col
   | Level_series sid ->
+      (* Returns levels (not returns/diffs). *)
       let dates, levels = aligned_of [ sid ] in
       finish dates (Array.map (fun r -> r.(0)) levels)
   | Ratio_series { numerator; denominator } ->
+      (* Returns levels: the ratio of the two series levels. *)
       let dates, levels = aligned_of [ numerator; denominator ] in
       let col =
         Array.map
@@ -519,7 +525,9 @@ let spec_to_yojson (spec : factor_spec) =
       ("construct", construct_to_yojson spec.construct);
       ("return_type", `String (ret_type_to_string spec.ret_type));
       ("calendar", `String (calendar_to_string spec.calendar));
-      ("lag", `Int spec.lag);
+      (* The "lag" wire key is kept stable for spec_hash compatibility of
+         persisted definitions (see stress_spec_version in lib/api/pg.ml). *)
+      ("lag", `Int spec.drop_leading);
       ("zscore", `Bool spec.zscore);
     ]
 

@@ -2375,7 +2375,7 @@ let test_fx_diff_ratio_lag_z () =
   Alcotest.check eps "r0" 0.5 col.(0);
   Alcotest.check eps9 "r3" (15. /. 45.) col.(3);
   let base = fx_spec "F1" (Factors.Diff_series "SPRD:S") Factors.Diff in
-  let _, col_lag = Factors.build_one p { base with lag = 1 } in
+  let _, col_lag = Factors.build_one p { base with drop_leading = 1 } in
   Alcotest.check Alcotest.int "lag-n" 2 (Array.length col_lag);
   Alcotest.check eps "lag0" 0.003 col_lag.(0);
   let _, col_z = Factors.build_one p { base with zscore = true } in

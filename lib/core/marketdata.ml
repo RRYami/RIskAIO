@@ -39,12 +39,21 @@ type curve_row = {
   date : Calendar.date;
   curve_id : string;
       (** e.g. GOV:DE:EUR, GOV:EA:EUR, GOV:EA_AAA:EUR, GOV:US:USD,
-          ISSUER:<issuer>:<ccy>, RATING:<rating>:<ccy>, legacy SWAP:EUR
-          (resolved by curve policy CP1; true identities only) *)
+          ISSUER:<issuer>:<ccy>, RATING:<rating>:<ccy>, SWAP:EUR
+          (resolved by curve policy CP1; true identities only). Bare ISO
+          currency keys are normalised to SWAP:<ccy> once at bundle load. *)
   tenor : string;
   tenor_years : float;
   zero_rate : float;
 }
+
+(** Normalise a bare ISO currency curve key to [SWAP:<ccy>] once at bundle
+    load. True curve identities (anything containing [':'], e.g. [GOV:EA:EUR]
+    and [GOV:EA_AAA:EUR]) are never rewritten or aliased. *)
+let normalise_curve_id curve_id =
+  if String.contains curve_id ':' then curve_id
+  else if Currencies.is_iso_currency (Some curve_id) then "SWAP:" ^ curve_id
+  else curve_id
 
 (** Raised by {!check_curve_grid} when a dated curve group violates the Q14
     contract. Callers map it to their own error type ([Invalid_argument] in
@@ -199,7 +208,7 @@ let curve_row_of_yojson j =
   in
   {
     date = j |> member "date" |> date_of_json;
-    curve_id;
+    curve_id = normalise_curve_id curve_id;
     tenor = j |> member "tenor" |> to_string;
     tenor_years = j |> member "tenor_years" |> to_number;
     zero_rate = j |> member "zero_rate" |> to_number;
