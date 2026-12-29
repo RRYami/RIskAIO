@@ -1414,6 +1414,9 @@ let test_demo_discovery_and_results () =
                       id entity_id;
                     Printf.sprintf "/v1/runs/%s/exposures?entity_id=%s" id
                       entity_id;
+                    Printf.sprintf "/v1/runs/%s/stress?entity_id=%s" id
+                      entity_id;
+                    Printf.sprintf "/v1/runs/%s/pnl?entity_id=%s" id entity_id;
                   ]
                 in
                 Lwt_list.iter_s

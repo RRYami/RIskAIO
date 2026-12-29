@@ -3,8 +3,8 @@
     All result routes read only the persisted [`Job.payload`] document from the
     configured store; they never invoke the engine. The run summary is returned
     for every status; derived result reads (`/var`, `/component-var`,
-    `/exposures`) return `409` with `code = "run_<status>"` until the run is
-    done. Unknown runs and cross-entity reads return `404`. *)
+    `/exposures`, `/stress`, `/pnl`) return `409` with `code = "run_<status>"`
+    until the run is done. Unknown runs and cross-entity reads return `404`. *)
 
 open Risk_core
 open Risk_engine
@@ -821,6 +821,347 @@ let handle_exposures svc id req =
           json_response
             (`Assoc [ ("items", `List items); ("next_cursor", `Null) ]))
 
+let starts_with ~prefix s =
+  let n = String.length prefix in
+  String.length s >= n && String.sub s 0 n = prefix
+
+let horizon_days_of_key key =
+  let len = String.length key in
+  if len > 1 && key.[0] = 'h' then
+    match int_of_string_opt (String.sub key 1 (len - 1)) with
+    | Some h -> h
+    | None -> 0
+  else 0
+
+let sort_horizons horizons =
+  List.sort
+    (fun a b ->
+      let ha = horizon_days_of_key a and hb = horizon_days_of_key b in
+      match Int.compare ha hb with 0 -> String.compare a b | n -> n)
+    horizons
+
+let json_of_option f = function None -> `Null | Some v -> f v
+
+let stress_group (r : row) =
+  let key = Option.value r.key ~default:"" in
+  let kind = Option.value (slice_string_opt r "kind") ~default:"" in
+  (key, kind)
+
+let macro_scenario_of_job (job : Job.t) id =
+  List.find_opt
+    (fun (sc : Stress.scenario) -> String.equal sc.Stress.id id)
+    job.Job.config.Config.stress_macro
+
+let stress_item_json (job : Job.t) ((id, kind), rs) =
+  let measure name = List.find_opt (fun r -> r.measure = name) rs in
+  let first_string key = List.find_map (fun r -> slice_string_opt r key) rs in
+  let first_int key = List.find_map (fun r -> slice_int_opt r key) rs in
+  let macro = starts_with ~prefix:"macro_" kind in
+  let macro_scenario = if macro then macro_scenario_of_job job id else None in
+  let label =
+    match first_string "label" with
+    | Some _ as label -> label
+    | None ->
+        Option.map
+          (fun (sc : Stress.scenario) -> sc.Stress.label)
+          macro_scenario
+  in
+  let window_field pick =
+    match first_string pick with
+    | Some _ as d -> d
+    | None -> (
+        match macro_scenario with
+        | None -> None
+        | Some (sc : Stress.scenario) -> (
+            match sc.Stress.window with
+            | None -> None
+            | Some (a, b) ->
+                Some (Calendar.to_string (if pick = "start" then a else b))))
+  in
+  let pnl = Option.map (fun r -> r.value) (measure "pnl") in
+  let pct = Option.map (fun r -> r.value) (measure "pnl_pct_nav") in
+  `Assoc
+    [
+      ("id", `String id);
+      ("kind", `String kind);
+      ("label", json_of_option (fun s -> `String s) label);
+      ( "horizon_days",
+        json_of_option (fun h -> `Int h) (first_int "horizon_days") );
+      ("start", json_of_option (fun s -> `String s) (window_field "start"));
+      ("end", json_of_option (fun s -> `String s) (window_field "end"));
+      ("pnl", json_of_option (fun v -> `Float v) pnl);
+      ("pnl_pct_nav", json_of_option (fun v -> `Float v) pct);
+      ("macro", `Bool macro);
+    ]
+
+let stress_items_json (job : Job.t) =
+  let stress_rows =
+    List.filter
+      (fun r ->
+        r.view = "stress" && (r.measure = "pnl" || r.measure = "pnl_pct_nav"))
+      (persisted_rows job)
+  in
+  let order = ref [] in
+  let groups = Hashtbl.create 16 in
+  List.iter
+    (fun r ->
+      let k = stress_group r in
+      match Hashtbl.find_opt groups k with
+      | None ->
+          order := k :: !order;
+          Hashtbl.replace groups k [ r ]
+      | Some rs -> Hashtbl.replace groups k (r :: rs))
+    stress_rows;
+  List.rev !order
+  |> List.map (fun k ->
+         stress_item_json job (k, List.rev (Hashtbl.find groups k)))
+
+let stress_model_json (job : Job.t) =
+  match List.assoc_opt "stress_model" job.Job.diagnostics with
+  | Some (`Assoc _ as sm) -> sm
+  | _ -> `Null
+
+let handle_stress svc id req =
+  with_done_run svc id req (fun job ->
+      json_response
+        (`Assoc
+           [
+             ("base_currency", `String job.Job.base_currency);
+             ("items", `List (stress_items_json job));
+             ("stress_model", stress_model_json job);
+           ]))
+
+let pnl_markers_json (rows : row list) horizon =
+  let matching measure =
+    List.filter
+      (fun r ->
+        r.view = "summary" && r.measure = measure
+        && slice_int_opt r "horizon_days" = Some horizon)
+      rows
+  in
+  let es_rows = matching "es" in
+  matching "var"
+  |> List.filter_map (fun vr ->
+         match slice_float_opt vr "confidence" with
+         | None -> None
+         | Some confidence ->
+             let es =
+               List.find_opt
+                 (fun r ->
+                   match slice_float_opt r "confidence" with
+                   | Some c -> abs_float (c -. confidence) < 1e-12
+                   | None -> false)
+                 es_rows
+             in
+             let json =
+               `Assoc
+                 [
+                   ("confidence", `Float confidence);
+                   ("var", `Float vr.value);
+                   ( "es",
+                     match es with Some r -> `Float r.value | None -> `Null );
+                 ]
+             in
+             Some (confidence, json))
+  |> List.sort (fun (a, _) (b, _) -> Float.compare a b)
+  |> List.map snd
+
+let method_string (job : Job.t) =
+  match job.Job.config.Config.method_ with
+  | Config.Historical -> "historical"
+  | Config.Montecarlo -> "montecarlo"
+
+let handle_pnl svc id req =
+  with_done_run svc id req (fun job ->
+      match query_filter req "h" with
+      | Some `Empty -> Errors.respond (field_error "h" "h must not be empty")
+      | filter -> (
+          let selected =
+            match filter with
+            | Some (`Value h) -> (
+                match List.assoc_opt h job.Job.pnl with
+                | Some a -> Ok [ (h, a) ]
+                | None ->
+                    Error
+                      (field_error "h"
+                         (Printf.sprintf "unknown horizon %s for run %s" h
+                            job.Job.id)))
+            | None -> Ok job.Job.pnl
+            | Some `Empty -> assert false
+          in
+          match selected with
+          | Error e -> Errors.respond e
+          | Ok entries ->
+              let rows = persisted_rows job in
+              let series =
+                List.map
+                  (fun (h, a) ->
+                    let horizon_days = horizon_days_of_key h in
+                    ( h,
+                      `Assoc
+                        [
+                          ("horizon_days", `Int horizon_days);
+                          ("n_scenarios", `Int (Array.length a));
+                          ( "pnl",
+                            `List
+                              (List.map (fun x -> `Float x) (Array.to_list a))
+                          );
+                          ("markers", `List (pnl_markers_json rows horizon_days));
+                        ] ))
+                  entries
+              in
+              json_response
+                (`Assoc
+                   [
+                     ("run_id", `String job.Job.id);
+                     ("as_of", `String (Calendar.to_string job.Job.as_of));
+                     ("base_currency", `String job.Job.base_currency);
+                     ("method", `String (method_string job));
+                     ( "horizon_method",
+                       `String
+                         (Config.horizon_method_to_string
+                            job.Job.config.Config.horizon_method) );
+                     ("series", `Assoc series);
+                   ])))
+
+let portfolio_entity_req =
+  Caqti_type.(string ->? string) "SELECT entity_id FROM portfolios WHERE id = ?"
+
+let portfolio_history_req =
+  Caqti_type.(
+    t2 string string
+    ->* t7 string string (option string) (option string) (option string)
+          (option string) string)
+    "SELECT id, COALESCE(payload->>'status', status), payload->>'as_of', \
+     payload->>'created', payload->>'finished', payload->>'error', CASE WHEN \
+     jsonb_typeof(payload->'pnl') = 'object' THEN COALESCE((SELECT \
+     jsonb_agg(k) FROM jsonb_object_keys(payload->'pnl') k), '[]'::jsonb) ELSE \
+     '[]'::jsonb END::text FROM risk_runs WHERE entity_id = ? AND portfolio_id \
+     = ? ORDER BY updated DESC"
+
+let q_portfolio_entity conn portfolio_id =
+  Pg.with_lock conn (fun () ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      fail_wrap (C.find_opt portfolio_entity_req portfolio_id))
+
+let q_portfolio_history conn ~entity_id ~portfolio_id =
+  Pg.with_lock conn (fun () ->
+      let module C = (val conn : Caqti_lwt.CONNECTION) in
+      fail_wrap (C.collect_list portfolio_history_req (entity_id, portfolio_id)))
+
+let parse_float_opt = function
+  | None -> None
+  | Some s -> ( try Some (float_of_string s) with Failure _ -> None)
+
+let parse_pnl_horizons s =
+  try
+    match Yojson.Basic.from_string s with
+    | `List xs ->
+        xs
+        |> List.filter_map (function `String h -> Some h | _ -> None)
+        |> sort_horizons
+    | _ -> []
+  with Yojson.Json_error _ -> []
+
+let history_item row =
+  let id, status, as_of_s, created_s, finished_s, error_s, pnl_s = row in
+  match (as_of_s, parse_float_opt created_s) with
+  | Some as_of, Some created ->
+      let json =
+        `Assoc
+          [
+            ("id", `String id);
+            ("status", `String status);
+            ("as_of", `String as_of);
+            ("created", `Float created);
+            ( "finished",
+              json_of_option (fun f -> `Float f) (parse_float_opt finished_s) );
+            ("error", json_of_option (fun s -> `String s) error_s);
+            ( "pnl_horizons",
+              `List (List.map (fun h -> `String h) (parse_pnl_horizons pnl_s))
+            );
+          ]
+      in
+      (created, id, json)
+  | _ ->
+      let json =
+        `Assoc
+          [
+            ("id", `String id);
+            ("status", `String "failed");
+            ("as_of", `String "1970-01-01");
+            ("created", `Float 0.);
+            ("finished", `Null);
+            ("error", `String "stored payload unreadable");
+            ("pnl_horizons", `List []);
+          ]
+      in
+      (0., id, json)
+
+let handle_portfolio_runs svc portfolio_id req =
+  match Service.pg_conn svc with
+  | None ->
+      Errors.respond
+        (unavailable
+           "portfolio run history requires Postgres mode; start the API with \
+            --db-url")
+  | Some conn -> (
+      q_portfolio_entity conn portfolio_id >>= function
+      | None ->
+          Errors.respond
+            (Errors.not_found ~field:"id"
+               ("no such portfolio: " ^ portfolio_id))
+      | Some entity_id -> (
+          match entity_of_request req with
+          | Error e -> Errors.respond e
+          | Ok requested_entity ->
+              let entity_matches =
+                match requested_entity with
+                | None -> true
+                | Some expected -> String.equal expected entity_id
+              in
+              if not entity_matches then
+                Errors.respond
+                  (Errors.not_found ~field:"id"
+                     ("no such portfolio: " ^ portfolio_id))
+              else
+                q_portfolio_history conn ~entity_id ~portfolio_id
+                >>= fun rows ->
+                let items =
+                  List.map history_item rows
+                  |> List.sort (fun (ca, ia, _) (cb, ib, _) ->
+                         match Float.compare cb ca with
+                         | 0 -> String.compare ia ib
+                         | n -> n)
+                  |> List.map (fun (_, _, json) -> json)
+                in
+                json_response
+                  (`Assoc [ ("items", `List items); ("next_cursor", `Null) ])))
+
+let cancel_json (job : Job.t) cancel_requested =
+  `Assoc
+    [
+      ("id", `String job.Job.id);
+      ("status", `String (Job.string_of_status job.Job.status));
+      ("cancel_requested", `Bool cancel_requested);
+    ]
+
+let handle_cancel svc id req =
+  Lwt.catch
+    (fun () ->
+      load_scoped_run svc id req >>= function
+      | Error e -> Errors.respond e
+      | Ok job ->
+          if Job.is_terminal job.Job.status then
+            json_response ~status:`OK (cancel_json job false)
+          else
+            Service.cancel svc id >>= fun cancelled ->
+            json_response ~status:`Accepted (cancel_json cancelled true))
+    (function
+      | Not_found ->
+          Errors.respond (Errors.not_found ~field:"id" ("no such run: " ^ id))
+      | exn -> Errors.respond (Errors.internal (Printexc.to_string exn)))
+
 let handle svc meth path req _body =
   try
     match (meth, path) with
@@ -847,5 +1188,14 @@ let handle svc meth path req _body =
     | `GET, [ "runs"; id; "component-var" ] ->
         Some (handle_component_var svc id req)
     | `GET, [ "runs"; id; "exposures" ] -> Some (handle_exposures svc id req)
+    | `GET, [ "runs"; id; "stress" ] -> Some (handle_stress svc id req)
+    | `GET, [ "runs"; id; "pnl" ] -> Some (handle_pnl svc id req)
+    | `GET, [ "portfolios"; portfolio_id; "runs" ] ->
+        Some
+          (Lwt.catch
+             (fun () -> handle_portfolio_runs svc portfolio_id req)
+             (fun exn ->
+               Errors.respond (Errors.internal (Printexc.to_string exn))))
+    | `POST, [ "runs"; id; "cancel" ] -> Some (handle_cancel svc id req)
     | _ -> None
   with exn -> Some (Errors.respond (Errors.internal (Printexc.to_string exn)))
