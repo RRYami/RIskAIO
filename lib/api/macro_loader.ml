@@ -40,8 +40,7 @@ let iso_date_opt s =
 
 let after s =
   let n = String.length s in
-  if n >= 8 && String.sub s 0 2 = "IDX:" then Some (String.sub s 4 (n - 4))
-  else None
+  if has_prefix "IDX:" s then Some (String.sub s 4 (n - 4)) else None
 
 (** Synthesised panel metadata for a persisted raw series id. The
     [factor_observations] table has no currency/unit columns; the series-id
@@ -295,10 +294,6 @@ let fit_panel (panel : Stress_panel.panel) (inputs : Run.engine_inputs)
       in
       Some (Macro_fit.to_run_macro fit)
     with exn -> raise (wrap_error exn)
-
-let panel_and_config_fit (panel : Stress_panel.panel)
-    (inputs : Run.engine_inputs) (config : Config.run_config) =
-  fit_panel panel inputs config
 
 type panel_source = as_of:Calendar.date -> Stress_panel.panel Lwt.t
 (** A Lwt panel source: [as_of] -> materialised macro panel. *)
