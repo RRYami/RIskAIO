@@ -243,10 +243,10 @@ The server exposes both `/api/runs*` and `/v1/runs*`. The `/v1` dispatcher in `l
 | `POST /api/runs` or `POST /v1/runs` | validate request/config, enqueue run, return `202` with job summary (no `rows`) |
 | `GET /api/runs` or `GET /v1/runs` | list job summaries (no `rows`); memory store sorts newest-created first, Postgres returns up to 200 ordered by `updated DESC` |
 | `GET /api/runs/:id` | full legacy job JSON including `rows`, `portfolio_settings`, snapshots, `pnl_horizons`, diagnostics, and `var_limit` when present |
-| `GET /v1/runs/:id?entity_id=...` | structured persisted run summary (`id`, `entity_id`, `portfolio_id`, `status`, `as_of`, `base_currency`, `created`, `finished`, `error`, `config`, `diagnostics`, `pnl_horizons`); no generic `rows` |
+| `GET /v1/runs/:id?entity_id=...` | structured persisted run summary (`id`, `entity_id`, `portfolio_id`, `status`, `as_of`, `base_currency`, `created`, `finished`, `error`, `config`, `diagnostics`, `pnl_horizons`); returned with `200` in every state; no generic `rows` |
 | `GET /v1/runs/:id/var?entity_id=...` | persisted NAV, VaR/ES per confidence and horizon (with `var_pct_nav`/`es_pct_nav`), `horizon_method`, `var_limit`, and optional `ucits` from the stored run; `nav` and `base_currency` are top-level |
 | `GET /v1/runs/:id/component-var?entity_id=...&dimension=position&horizon=20` | persisted component VaR/ES items (with `var_pct_nav`/`es_pct_nav`) for one dimension and horizon (`next_cursor: null`) |
-| `GET /v1/runs/:id/exposures?entity_id=...&instrument_id=...` | persisted exposure items grouped by dimension/key with `measures`; optional instrument filter (`next_cursor: null`) |
+| `GET /v1/runs/:id/exposures?entity_id=...&instrument_id=...` | persisted exposure items grouped by dimension/key with `measures` and per-curve/tenor `key_rates` (`[{curve,tenor,value}]`); optional instrument filter (`next_cursor: null`) |
 | `GET /api/runs/:id/pnl?h=h1` or `/v1/runs/:id/pnl?h=h1` | `{"horizon":"h1","pnl":[...]}` for the requested horizon key (`h` + days, e.g. `h1`, `h10`, `h20`) |
 | `DELETE /api/runs/:id` or `DELETE /v1/runs/:id` | request cooperative cancellation and return current job summary (no `rows`); no-op flag for terminal jobs |
 | `GET /v1/entities` | discover entities: `{"items":[{"id","name"}]}` |
@@ -256,7 +256,7 @@ The server exposes both `/api/runs*` and `/v1/runs*`. The `/v1` dispatcher in `l
 
 Job status values are `queued`, `running`, `done`, `cancelled`, and `failed`. A job summary has `id`, `status`, `as_of`, `base_currency`, `created`, `finished`, `error`, `diagnostics`, `pnl_horizons`, and optional `var_limit`; the full job adds `rows`. Asynchronous engine failures after submission appear as `status: "failed"` with `error` set, not as an HTTP error response.
 
-The `/v1/runs/:id*` result routes read only the persisted run payload and never rerun the engine. They return `200` only for `done` runs; non-`done` runs return `409` with `error.code = "run_<status>"` (`run_queued`, `run_running`, `run_failed`, `run_cancelled`). Unknown runs and reads under another entity return `404`; invalid filters (unknown `dimension`, non-positive/not-computed `horizon`, empty `instrument_id`) return `400` validation errors. The `entity_id` query parameter is optional on run routes and defaults to the run's stored entity; a mismatch returns `404`.
+The `/v1/runs/:id*` result routes read only the persisted run payload and never rerun the engine. The run summary (`GET /v1/runs/:id`) returns `200` in every state (`queued`, `running`, `failed`, `cancelled`, `done`). Derived result reads (`/var`, `/component-var`, `/exposures`) return `200` only for `done` runs; non-`done` runs return `409` with `error.code = "run_<status>"` (`run_queued`, `run_running`, `run_failed`, `run_cancelled`). Unknown runs and reads under another entity return `404`; invalid filters (unknown `dimension`, non-positive/not-computed `horizon`, empty `instrument_id`, explicitly empty `entity_id=`) return `400` validation errors. The `entity_id` query parameter is optional on run routes and defaults to the run's stored entity; a mismatch returns `404`. Exposure `measures` aggregate additive measures across share-class duplicates of the same instrument, while per-instrument analytics (`ytm`, durations, `convexity`) keep the instrument-level value once. Key-rate DV01 rows are returned separately as `key_rates` items `{curve, tenor, value}` instead of being collapsed into one `krd01` number.
 
 ### Numeric conventions
 
@@ -290,7 +290,7 @@ All HTTP errors have the same shape:
 {"error":{"code":"validation","message":"...","field":"config.history_days"}}
 ```
 
-`code` is `validation` (`400`), `not_found` (`404`), `run_<status>` (`409` for non-done result reads), `unavailable` (`503` for Postgres-only routes in memory mode), or `internal` (`500`). `field` is always present and is `""` when not tied to a field (for example an unknown route or internal error). Example invalid request:
+`code` is `validation` (`400`), `not_found` (`404`), `run_<status>` (`409` for `/var`, `/component-var`, and `/exposures` reads of non-done runs), `unavailable` (`503` for Postgres-only routes in memory mode), or `internal` (`500`). `field` is always present and is `""` when not tied to a field (for example an unknown route or internal error). Example invalid request:
 
 ```bash
 curl -sS -X POST http://localhost:8080/v1/runs \
@@ -362,8 +362,9 @@ curl -sS -X POST 'http://localhost:8080/v1/portfolios/PORTFOLIO_ID/runs?entity_i
   -d '{"as_of":"2026-09-22"}'
 # 202 {"id":"run-...","status":"queued",...}
 
-# Read persisted results after the run is done. While queued/running (or if
-# failed/cancelled) these return 409 {"error":{"code":"run_running",...}}.
+# The run summary is readable in every state (queued/running/failed/cancelled/
+# done). The derived result reads below return 409
+# {"error":{"code":"run_running",...}} until the run is done.
 curl -sS 'http://localhost:8080/v1/runs/RUN_ID?entity_id=ENTITY_ID'
 curl -sS 'http://localhost:8080/v1/runs/RUN_ID/var?entity_id=ENTITY_ID'
 curl -sS 'http://localhost:8080/v1/runs/RUN_ID/component-var?entity_id=ENTITY_ID&dimension=position&horizon=20'
