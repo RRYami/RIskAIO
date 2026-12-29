@@ -33,6 +33,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -181,39 +182,60 @@ def load_raw_panel(panel_dir: Path) -> tuple[list[dict[str, str]], list[dict[str
 # Fixture + stress panel generation and SQL staging.
 # ---------------------------------------------------------------------------
 
+def _install_tree(src_dir: Path, dst_dir: Path) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for path in sorted(src_dir.rglob("*")):
+        if path.is_file():
+            target = dst_dir / path.relative_to(src_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(path, target)
+
+
 def generate_inputs() -> None:
-    run = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "python" / "export_fixtures.py"),
-            "--out",
-            str(FIXTURE_DIR),
-            "--seed",
-            "42",
-            "--curve-profile",
-            "gold",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    print(run.stdout.strip())
-    run = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "python" / "gen_stress_panel.py"),
-            "--out",
-            str(PANEL_DIR),
-            "--seed",
-            "42",
-            "--days",
-            "750",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    print(run.stdout.strip())
+    fixtures_root = ROOT / "fixtures"
+    fixtures_root.mkdir(parents=True, exist_ok=True)
+    # Generate into a private staging dir and atomically replace each output
+    # file so concurrent test processes reading the shared fixtures never see
+    # a truncated file.
+    with tempfile.TemporaryDirectory(
+        prefix=".seed-fixtures-", dir=str(fixtures_root)
+    ) as tmp:
+        fixture_tmp = Path(tmp) / "demo-v1"
+        panel_tmp = Path(tmp) / "stress-synthetic-v1"
+        run = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "python" / "export_fixtures.py"),
+                "--out",
+                str(fixture_tmp),
+                "--seed",
+                "42",
+                "--curve-profile",
+                "gold",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        print(run.stdout.strip())
+        run = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "python" / "gen_stress_panel.py"),
+                "--out",
+                str(panel_tmp),
+                "--seed",
+                "42",
+                "--days",
+                "750",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        print(run.stdout.strip())
+        _install_tree(fixture_tmp, FIXTURE_DIR)
+        _install_tree(panel_tmp, PANEL_DIR)
 
 
 def copy_value(value: Any) -> str:

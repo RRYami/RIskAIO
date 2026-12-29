@@ -452,8 +452,6 @@ let fail_wrap f =
     | Ok v -> Lwt.return v
     | Error e -> Lwt.fail_with ("db: " ^ Caqti.Error.show e))
 
-let with_conn url f = Lwt_main.run (Risk_api.Pg.connect url >>= f)
-
 let exec conn sql =
   let module C = (val conn : Caqti_lwt.CONNECTION) in
   fail_wrap (C.exec (Caqti_type.(unit ->. unit) sql) ())
@@ -461,6 +459,44 @@ let exec conn sql =
 let unique_suffix () =
   Printf.sprintf "%d_%d" (Unix.getpid ())
     (int_of_float (Unix.gettimeofday () *. 1000.) mod 1_000_000_000)
+
+let env_with overrides =
+  let keys = List.map fst overrides in
+  let key_of kv =
+    match String.index_opt kv '=' with
+    | Some i -> String.sub kv 0 i
+    | None -> kv
+  in
+  let kept =
+    Array.to_list (Unix.environment ())
+    |> List.filter (fun kv -> not (List.mem (key_of kv) keys))
+  in
+  Array.of_list (kept @ List.map (fun (k, v) -> k ^ "=" ^ v) overrides)
+
+let read_file path =
+  let ic = open_in_bin path in
+  Fun.protect
+    ~finally:(fun () -> close_in_noerr ic)
+    (fun () ->
+      let n = in_channel_length ic in
+      really_input_string ic n)
+
+let run_capture ~env prog args =
+  let out = Filename.temp_file "ris28_cmd_" ".log" in
+  let fd = Unix.openfile out [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
+  let argv = Array.of_list (prog :: args) in
+  let pid = Unix.create_process_env prog argv env Unix.stdin fd fd in
+  Unix.close fd;
+  let _, status = Unix.waitpid [] pid in
+  let text = read_file out in
+  Sys.remove out;
+  match status with
+  | Unix.WEXITED 0 -> text
+  | Unix.WEXITED n -> Alcotest.failf "%s exited %d (output: %s)" prog n text
+  | Unix.WSIGNALED n ->
+      Alcotest.failf "%s killed by signal %d (output: %s)" prog n text
+  | Unix.WSTOPPED n ->
+      Alcotest.failf "%s stopped by signal %d (output: %s)" prog n text
 
 let service_of_conn conn =
   Risk_api.Service.make
@@ -511,7 +547,7 @@ let find_demo conn =
        | Some (id, eid, Some as_of) -> Some (id, eid, as_of)
        | _ -> None)
 
-let find_seed_script () =
+let repo_root () =
   let has_script d =
     Sys.file_exists (Filename.concat d "scripts/seed_demo.py")
   in
@@ -532,57 +568,119 @@ let find_seed_script () =
     else up (Filename.dirname d) (n - 1)
   in
   match from_fixtures with
-  | Some root -> Filename.concat root "scripts/seed_demo.py"
+  | Some root -> root
   | None -> (
       match up (Sys.getcwd ()) 4 with
-      | Some root -> Filename.concat root "scripts/seed_demo.py"
+      | Some root -> root
       | None -> Alcotest.fail "scripts/seed_demo.py not found")
 
-let read_file path =
-  let ic = open_in_bin path in
-  Fun.protect
-    ~finally:(fun () -> close_in_noerr ic)
-    (fun () ->
-      let n = in_channel_length ic in
-      really_input_string ic n)
+let find_seed_script () = Filename.concat (repo_root ()) "scripts/seed_demo.py"
 
-let run_seed_script ~url =
+let run_seed_script ~url ~schema =
   let script = find_seed_script () in
-  let out = Filename.temp_file "seed_demo_" ".log" in
-  let fd = Unix.openfile out [ Unix.O_WRONLY; Unix.O_TRUNC ] 0o600 in
-  let base_env =
-    Array.to_list (Unix.environment ())
-    |> List.filter (fun s ->
-           (not (String.starts_with ~prefix:"DATABASE_URL=" s))
-           && not (String.starts_with ~prefix:"RISK_AI_SEED_SKIP_GENERATE=" s))
-  in
   let env =
-    Array.of_list
-      (("DATABASE_URL=" ^ url) :: "RISK_AI_SEED_SKIP_GENERATE=1" :: base_env)
+    env_with
+      [
+        ("DATABASE_URL", url);
+        ("PGOPTIONS", "");
+        ("RISK_AI_SEED_SKIP_GENERATE", "1");
+      ]
   in
-  let pid =
-    Unix.create_process_env "python3" [| "python3"; script |] env Unix.stdin fd
-      fd
+  run_capture ~env "python3" [ script; "--schema"; schema ]
+
+let apply_schema_ddl ~root ~url ~schema =
+  let env =
+    env_with
+      [ ("PGOPTIONS", "-c search_path=" ^ schema); ("DATABASE_URL", url) ]
   in
-  Unix.close fd;
-  let _, status = Unix.waitpid [] pid in
-  let text = read_file out in
-  Sys.remove out;
-  Alcotest.check Alcotest.bool
-    ("seed_demo.py exit status (output: " ^ text ^ ")")
-    true (status = Unix.WEXITED 0);
-  text
+  let file rel = Filename.concat root rel in
+  let args =
+    [
+      "-X";
+      "-q";
+      "-v";
+      "ON_ERROR_STOP=1";
+      "-d";
+      url;
+      "-f";
+      file "db/schema.sql";
+      "-f";
+      file "db/runs.sql";
+      "-f";
+      file "db/stress.sql";
+      "-f";
+      file "db/portfolios.sql";
+    ]
+  in
+  ignore (run_capture ~env "psql" args)
+
+let seed_demo ~root ~url ~schema =
+  let env =
+    env_with
+      [
+        ("DATABASE_URL", url);
+        ("PGOPTIONS", "");
+        ("RISK_AI_SEED_SKIP_GENERATE", "0");
+      ]
+  in
+  let args =
+    [ Filename.concat root "scripts/seed_demo.py"; "--schema"; schema ]
+  in
+  ignore (run_capture ~env "python3" args)
+
+let schema_counter = ref 0
+
+let fresh_schema_name prefix =
+  incr schema_counter;
+  Printf.sprintf "%s_%d_%d_%d" prefix (Unix.getpid ())
+    (int_of_float (Unix.gettimeofday () *. 1000.) mod 1_000_000_000)
+    !schema_counter
+
+let with_isolated_schema url prefix
+    (f : Caqti_lwt.connection -> string -> 'a Lwt.t) =
+  let root = repo_root () in
+  let schema = fresh_schema_name prefix in
+  let qschema = "\"" ^ schema ^ "\"" in
+  let setup () =
+    apply_schema_ddl ~root ~url ~schema;
+    seed_demo ~root ~url ~schema
+  in
+  Lwt_main.run
+    ( Risk_api.Pg.connect url >>= fun conn ->
+      exec conn ("CREATE SCHEMA " ^ qschema) >>= fun () ->
+      Lwt.finalize
+        (fun () ->
+          try
+            setup ();
+            exec conn ("SET search_path TO " ^ qschema) >>= fun () ->
+            f conn schema
+          with exn -> Lwt.fail exn)
+        (fun () ->
+          exec conn "RESET search_path" >>= fun () ->
+          exec conn ("DROP SCHEMA IF EXISTS " ^ qschema ^ " CASCADE")) )
+
+let connect_schema url schema =
+  Risk_api.Pg.connect url >>= fun conn ->
+  exec conn ("SET search_path TO \"" ^ schema ^ "\"") >>= fun () ->
+  Lwt.return conn
 
 let fixture_dir () =
+  let candidate dir = Sys.file_exists (Filename.concat dir "manifest.json") in
   let rel = "fixtures/demo-v1" in
-  if Sys.file_exists (Filename.concat rel "manifest.json") then Some rel
+  if candidate rel then Some rel
   else
-    match Sys.getenv_opt "RISK_AI_FIXTURES" with
-    | Some dir ->
-        let sib = Filename.concat (Filename.dirname dir) "demo-v1" in
-        if Sys.file_exists (Filename.concat sib "manifest.json") then Some sib
-        else None
-    | None -> None
+    let from_env =
+      match Sys.getenv_opt "RISK_AI_FIXTURES" with
+      | Some dir ->
+          let sib = Filename.concat (Filename.dirname dir) "demo-v1" in
+          if candidate sib then Some sib else None
+      | None -> None
+    in
+    match from_env with
+    | Some _ as d -> d
+    | None ->
+        let root = Filename.concat (repo_root ()) "fixtures/demo-v1" in
+        if candidate root then Some root else None
 
 let inline_fixture_body dir as_of config_json =
   let read name = Yojson.Basic.from_file (Filename.concat dir name) in
@@ -634,14 +732,14 @@ let test_demo_e2e () =
   match db_url () with
   | None | Some "" -> Alcotest.skip ()
   | Some url ->
-      let fixture_dir =
-        match fixture_dir () with
-        | Some d -> d
-        | None ->
-            Alcotest.fail "fixtures/demo-v1 missing (run make db-seed-demo)"
-      in
-      with_conn url (fun conn ->
+      with_isolated_schema url "ris28_demo" (fun conn schema ->
           let open Lwt.Infix in
+          let fixture_dir =
+            match fixture_dir () with
+            | Some d -> d
+            | None ->
+                Alcotest.fail "fixtures/demo-v1 missing (run make db-seed-demo)"
+          in
           find_demo conn >>= fun demo ->
           match demo with
           | None -> Lwt.fail_with "seeded Demo portfolio not found"
@@ -768,7 +866,7 @@ let test_demo_e2e () =
                 (Alcotest.list Alcotest.string)
                 "pnl horizons" [ "h1"; "h20" ] pnl_horizons;
               (* restart: new connection/service reads persisted analytics *)
-              Risk_api.Pg.connect url >>= fun conn2 ->
+              connect_schema url schema >>= fun conn2 ->
               let svc2 = service_of_conn conn2 in
               call_lwt svc2 `GET ("/v1/runs/" ^ run_id) >>= fun (code, text) ->
               Alcotest.check Alcotest.int "restart GET status" 200 code;
@@ -843,7 +941,7 @@ let test_db_scoping_and_validation () =
   match db_url () with
   | None | Some "" -> Alcotest.skip ()
   | Some url ->
-      with_conn url (fun conn ->
+      with_isolated_schema url "ris28_scope" (fun conn _schema ->
           let open Lwt.Infix in
           find_demo conn >>= function
           | None -> Lwt.fail_with "seeded Demo portfolio not found"
@@ -969,7 +1067,7 @@ let test_market_cutoff () =
   match db_url () with
   | None | Some "" -> Alcotest.skip ()
   | Some url ->
-      with_conn url (fun conn ->
+      with_isolated_schema url "ris28_cutoff" (fun conn _schema ->
           let open Lwt.Infix in
           let module C = (val conn : Caqti_lwt.CONNECTION) in
           let inst_req =
@@ -1048,7 +1146,7 @@ let test_reseed_upgrade () =
   match db_url () with
   | None | Some "" -> Alcotest.skip ()
   | Some url ->
-      with_conn url (fun conn ->
+      with_isolated_schema url "ris28_reseed" (fun conn schema ->
           let open Lwt.Infix in
           find_demo conn >>= fun demo ->
           match demo with
@@ -1077,7 +1175,7 @@ let test_reseed_upgrade () =
                     | `Null -> false
                     | _ -> true)
               | None -> Alcotest.fail "Demo portfolio missing before reseed");
-              let output = run_seed_script ~url in
+              let output = run_seed_script ~url ~schema in
               Alcotest.check Alcotest.bool
                 "reseed upgrade not reported as conflict" false
                 (contains output "  - portfolios:");
@@ -1109,7 +1207,7 @@ let test_historical_immutability () =
   match db_url () with
   | None | Some "" -> Alcotest.skip ()
   | Some url ->
-      with_conn url (fun conn ->
+      with_isolated_schema url "ris28_hist" (fun conn schema ->
           let open Lwt.Infix in
           find_demo conn >>= function
           | None -> Lwt.fail_with "seeded Demo portfolio not found"
@@ -1169,7 +1267,7 @@ let test_historical_immutability () =
                     = '%s'"
                    test_pf)
               >>= fun () ->
-              Risk_api.Pg.connect url >>= fun conn2 ->
+              connect_schema url schema >>= fun conn2 ->
               let svc2 = service_of_conn conn2 in
               call_lwt svc2 `GET ("/v1/runs/" ^ run_id) >>= fun (code, text) ->
               Alcotest.check Alcotest.int "GET after edit" 200 code;
@@ -1204,7 +1302,7 @@ let test_bad_payload_listing () =
   match db_url () with
   | None | Some "" -> Alcotest.skip ()
   | Some url ->
-      with_conn url (fun conn ->
+      with_isolated_schema url "ris28_bad" (fun conn _schema ->
           let open Lwt.Infix in
           let svc = service_of_conn conn in
           let suffix = unique_suffix () in
@@ -1246,8 +1344,9 @@ let test_bad_payload_listing () =
             in
             exec conn
               (Printf.sprintf
-                 "INSERT INTO risk_runs (id, status, updated, payload%s) VALUES \
-                  ('%s', '%s', extract(epoch from now()), '%s'::jsonb%s)"
+                 "INSERT INTO risk_runs (id, status, updated, payload%s) \
+                  VALUES ('%s', '%s', extract(epoch from now()), \
+                  '%s'::jsonb%s)"
                  entity_cols id status
                  (Yojson.Basic.to_string payload)
                  entity_vals)
@@ -1276,14 +1375,17 @@ let test_bad_payload_listing () =
             (match find_in listed bad_id with
             | None -> Alcotest.failf "%s: bad run missing from listing" label
             | Some job ->
-                Alcotest.check Alcotest.string (label ^ " bad status")
-                  "failed" (json_string job "status");
+                Alcotest.check Alcotest.string (label ^ " bad status") "failed"
+                  (json_string job "status");
                 Alcotest.check Alcotest.string (label ^ " bad error")
                   "stored payload unreadable" (json_string job "error");
                 Alcotest.check Alcotest.string (label ^ " bad entity_id")
-                  entity_id (json_string job "entity_id");
-                Alcotest.check Alcotest.string (label ^ " bad portfolio_id")
-                  portfolio_id (json_string job "portfolio_id"));
+                  entity_id
+                  (json_string job "entity_id");
+                Alcotest.check Alcotest.string
+                  (label ^ " bad portfolio_id")
+                  portfolio_id
+                  (json_string job "portfolio_id"));
             Lwt.return_unit
           in
           exec conn "BEGIN" >>= fun () ->
@@ -1312,23 +1414,21 @@ let test_bad_payload_listing () =
                 (Printf.sprintf "/v1/portfolios/%s/runs?entity_id=%s"
                    portfolio_id entity_id)
               >>= fun (code, text) ->
-              if code = 200 then
+              if code = 200 then (
                 let listed =
                   match Yojson.Basic.from_string text with
                   | `List xs -> xs
-                  | _ ->
-                      Alcotest.fail "portfolio listing: expected run list"
+                  | _ -> Alcotest.fail "portfolio listing: expected run list"
                 in
-                (match find_in listed bad_id with
+                match find_in listed bad_id with
                 | None ->
                     Alcotest.fail "portfolio listing: bad run missing from list"
                 | Some job ->
                     Alcotest.check Alcotest.string
                       "portfolio listing bad status" "failed"
                       (json_string job "status");
-                    Alcotest.check Alcotest.string
-                      "portfolio listing bad error" "stored payload unreadable"
-                      (json_string job "error");
+                    Alcotest.check Alcotest.string "portfolio listing bad error"
+                      "stored payload unreadable" (json_string job "error");
                     Alcotest.check Alcotest.string
                       "portfolio listing bad entity_id" entity_id
                       (json_string job "entity_id");
