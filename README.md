@@ -235,7 +235,7 @@ TimescaleDB converts `raw.fred_observations`, `raw.ecb_observations`, `raw.datab
 
 ## HTTP API reference
 
-The server exposes both `/api/runs*` and `/v1/runs*`. The `/v1` dispatcher in `lib/api/routes_v1.ml` strips the leading `v1` segment and routes to the same handlers and request parser as `/api/runs*`; both prefixes are available. There is no authentication.
+The server exposes legacy `/api/runs*` and the `/v1` API. The `/v1` dispatcher in `lib/api/routes_v1.ml` strips the leading `v1` segment and dispatches across the registered v1 route modules; it shares the run-request parser and legacy run submission/listing endpoints with `/api/runs*`, while discovery, persisted result reads, history, and v1 cancellation are `/v1`-only. There is no authentication.
 
 | Method and path | Behavior |
 |---|---|
@@ -243,14 +243,14 @@ The server exposes both `/api/runs*` and `/v1/runs*`. The `/v1` dispatcher in `l
 | `POST /api/runs` or `POST /v1/runs` | validate request/config, enqueue run, return `202` with job summary (no `rows`) |
 | `GET /api/runs` or `GET /v1/runs` | list job summaries (no `rows`); memory store sorts newest-created first, Postgres returns up to 200 ordered by `updated DESC` |
 | `GET /api/runs/:id` | full legacy job JSON including `rows`, `portfolio_settings`, snapshots, `pnl_horizons`, diagnostics, and `var_limit` when present |
-| `GET /v1/runs/:id?entity_id=...` | structured persisted run summary (`id`, `entity_id`, `portfolio_id`, `status`, `as_of`, `base_currency`, `created`, `finished`, `error`, `config`, `diagnostics`, `pnl_horizons`); no generic `rows` |
+| `GET /v1/runs/:id?entity_id=...` | structured persisted run summary (`id`, `entity_id`, `portfolio_id`, `status`, `as_of`, `base_currency`, `created`, `finished`, `error`, `config`, `diagnostics`, `pnl_horizons`); returned with `200` in every state; no generic `rows` |
 | `GET /v1/runs/:id/var?entity_id=...` | persisted NAV, VaR/ES per confidence and horizon (with `var_pct_nav`/`es_pct_nav`), `horizon_method`, `var_limit`, and optional `ucits` from the stored run; `nav` and `base_currency` are top-level |
 | `GET /v1/runs/:id/component-var?entity_id=...&dimension=position&horizon=20` | persisted component VaR/ES items (with `var_pct_nav`/`es_pct_nav`) for one dimension and horizon (`next_cursor: null`) |
-| `GET /v1/runs/:id/exposures?entity_id=...&instrument_id=...` | persisted exposure items grouped by dimension/key with `measures`; optional instrument filter (`next_cursor: null`) |
-| `GET /api/runs/:id/pnl?h=h1` | legacy flat `{"horizon":"h1","pnl":[...]}` for the requested horizon key |
-| `GET /v1/runs/:id/pnl?entity_id=...&h=h20` | persisted P&L metadata and `series` (`horizon_days`, `n_scenarios`, `pnl`, VaR/ES `markers`); omit `h` for all persisted horizons; unknown/empty `h` returns `400` validation; scenario labels are returned only when persisted |
-| `GET /v1/runs/:id/stress?entity_id=...` | persisted hypothetical, historical, worst-window and macro stress items grouped by scenario (`id`, `kind`, `label`, `horizon_days`, `start`, `end`, `pnl`, `pnl_pct_nav`, `macro`) plus `stress_model` diagnostics or `null` |
-| `GET /v1/portfolios/:id/runs?entity_id=...` | portfolio run history ordered by `created` descending (`items` with `id`, `status`, `as_of`, `created`, `finished`, `pnl_horizons`; `next_cursor: null`); uses indexed portfolio/entity columns and excludes heavy result rows/diagnostics; `503` in memory mode |
+| `GET /v1/runs/:id/exposures?entity_id=...&instrument_id=...` | persisted exposure items grouped by dimension/key with `measures` and per-curve/tenor `key_rates` (`[{curve,tenor,value}]`); optional instrument filter (`next_cursor: null`) |
+| `GET /api/runs/:id/pnl?h=h1` | legacy flat `{"horizon":"h1","pnl":[...]}` for the requested horizon key (`h` + days, e.g. `h1`, `h10`, `h20`) |
+| `GET /v1/runs/:id/pnl?entity_id=...&h=h20` | persisted P&L metadata and `series` (`horizon_days`, `n_scenarios`, `pnl`, VaR/ES `markers`); omit `h` for all persisted horizons; unknown/empty `h` returns `400` validation; P&L series contain no scenario labels because none are persisted |
+| `GET /v1/runs/:id/stress?entity_id=...` | persisted hypothetical, historical, worst-window and macro stress items grouped by scenario (`id`, `kind`, `label`, `horizon_days`, `start`, `end`, `pnl`, `pnl_pct_nav`, `macro`), `base_currency`, plus `stress_model` diagnostics or `null` |
+| `GET /v1/portfolios/:id/runs?entity_id=...` | portfolio run history ordered by `created` descending (`items` with `id`, `status`, `as_of`, `created`, `finished`, nullable `error`, `pnl_horizons`; `next_cursor: null`); uses indexed portfolio/entity columns and excludes heavy result rows/diagnostics; `503` in memory mode |
 | `POST /v1/runs/:id/cancel?entity_id=...` | entity-scoped cooperative cancellation: active run returns `202 {id,status,cancel_requested:true}`; terminal run returns `200` unchanged with `cancel_requested:false` |
 | `DELETE /api/runs/:id` or `DELETE /v1/runs/:id` | request cooperative cancellation and return current job summary (no `rows`); no-op flag for terminal jobs |
 | `GET /v1/entities` | discover entities: `{"items":[{"id","name"}]}` |
@@ -260,7 +260,7 @@ The server exposes both `/api/runs*` and `/v1/runs*`. The `/v1` dispatcher in `l
 
 Job status values are `queued`, `running`, `done`, `cancelled`, and `failed`. A job summary has `id`, `status`, `as_of`, `base_currency`, `created`, `finished`, `error`, `diagnostics`, `pnl_horizons`, and optional `var_limit`; the full job adds `rows`. Asynchronous engine failures after submission appear as `status: "failed"` with `error` set, not as an HTTP error response.
 
-The `/v1/runs/:id*` result routes (`var`, `component-var`, `exposures`, `stress`, `pnl`) read only the persisted run payload and never rerun the engine. They return `200` only for `done` runs; non-`done` runs return `409` with `error.code = "run_<status>"` (`run_queued`, `run_running`, `run_failed`, `run_cancelled`). Unknown runs and reads under another entity return `404`; invalid filters (unknown `dimension`, non-positive/not-computed `horizon`, unknown/empty P&L `h`, empty `instrument_id`) return `400` validation errors. The `entity_id` query parameter is optional on run routes and defaults to the run's stored entity; a mismatch returns `404`.
+The `/v1/runs/:id*` result routes read only the persisted run payload and never rerun the engine. The run summary (`GET /v1/runs/:id`) returns `200` in every state (`queued`, `running`, `failed`, `cancelled`, `done`). Derived result reads (`/var`, `/component-var`, `/exposures`, `/stress`, `/pnl`) return `200` only for `done` runs; non-`done` runs return `409` with `error.code = "run_<status>"` (`run_queued`, `run_running`, `run_failed`, `run_cancelled`). Unknown runs and reads under another entity return `404`; invalid filters (unknown `dimension`, non-positive/not-computed `horizon`, unknown/empty P&L `h`, empty `instrument_id`, explicitly empty `entity_id=`) return `400` validation errors. The `entity_id` query parameter is optional on run routes and defaults to the run's stored entity; a mismatch returns `404`. Exposure `measures` aggregate additive measures across share-class duplicates of the same instrument, while per-instrument analytics (`ytm`, durations, `convexity`) keep the instrument-level value once. Key-rate DV01 rows are returned separately as `key_rates` items `{curve, tenor, value}` instead of being collapsed into one `krd01` number.
 
 ### Numeric conventions
 
@@ -294,7 +294,7 @@ All HTTP errors have the same shape:
 {"error":{"code":"validation","message":"...","field":"config.history_days"}}
 ```
 
-`code` is `validation` (`400`), `not_found` (`404`), `run_<status>` (`409` for non-done result reads), `unavailable` (`503` for Postgres-only routes in memory mode), or `internal` (`500`). `field` is always present and is `""` when not tied to a field (for example an unknown route or internal error). Example invalid request:
+`code` is `validation` (`400`), `not_found` (`404`), `run_<status>` (`409` for `/var`, `/component-var`, `/exposures`, `/stress`, and `/pnl` reads of non-done runs), `unavailable` (`503` for Postgres-only routes in memory mode), or `internal` (`500`). `field` is always present and is `""` when not tied to a field (for example an unknown route or internal error). Example invalid request:
 
 ```bash
 curl -sS -X POST http://localhost:8080/v1/runs \
@@ -383,19 +383,29 @@ curl -sS "http://localhost:8080/v1/portfolios/$PORTFOLIO_ID?entity_id=$ENTITY_ID
 
 # 4. Start a stored-portfolio run as of the seeded snapshot date (server-side
 #    holdings + market data; entity_id is optional and derived from the
-#    portfolio). Poll the legacy job endpoint until status is done.
+#    portfolio). Poll the v1 run summary until status is done; stop if the run
+#    ends failed or cancelled (GET /v1/runs/:id is 200 in every state).
 RUN_ID=$(curl -sS -X POST \
   "http://localhost:8080/v1/portfolios/$PORTFOLIO_ID/runs?entity_id=$ENTITY_ID" \
   -H 'content-type: application/json' -d "{\"as_of\":\"$AS_OF\"}" \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
 # 202 {"id":"run-...","status":"queued",...}
-while [ "$(curl -sS "http://localhost:8080/api/runs/$RUN_ID" \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')" != "done" ]; do
+while :; do
+  STATUS=$(curl -sS "http://localhost:8080/v1/runs/$RUN_ID?entity_id=$ENTITY_ID" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
+  case "$STATUS" in
+    done) break ;;
+    failed|cancelled)
+      echo "run $RUN_ID ended $STATUS" >&2
+      exit 1 ;;
+  esac
   sleep 1
 done
 
-# 5. Read persisted results. While queued/running (or if failed/cancelled) the
-#    /v1 result routes return 409 {"error":{"code":"run_running",...}}.
+# 5. Read persisted results. The run summary is 200 in every state; while
+#    queued/running (or if failed/cancelled) the derived /v1 result routes
+#    (/var, /component-var, /exposures, /stress, /pnl) return 409
+#    {"error":{"code":"run_running",...}}.
 curl -sS "http://localhost:8080/v1/runs/$RUN_ID?entity_id=$ENTITY_ID"
 curl -sS "http://localhost:8080/v1/runs/$RUN_ID/var?entity_id=$ENTITY_ID"
 curl -sS "http://localhost:8080/v1/runs/$RUN_ID/component-var?entity_id=$ENTITY_ID&dimension=position&horizon=20"
@@ -408,7 +418,7 @@ curl -sS "http://localhost:8080/v1/portfolios/$PORTFOLIO_ID/runs?entity_id=$ENTI
 curl -sS -X POST "http://localhost:8080/v1/runs/$RUN_ID/cancel?entity_id=$ENTITY_ID"
 ```
 
-The `stress` response groups persisted `view: "stress"` rows by scenario: standard hypothetical, named historical-window and worst-window rows plus macro scenarios (`kind` names start with `macro_`, `macro: true`, with the persisted label), and returns `diagnostics.stress_model` as `stress_model` (or `null`). The `/v1/runs/:id/pnl` response includes `run_id`, `as_of`, `base_currency`, `method`, `horizon_method`, and `series` keyed by persisted horizon (`horizon_days`, `n_scenarios`, the persisted `pnl` vector, and VaR/ES `markers`); unknown or empty `h` is `400` validation, and scenario labels are omitted unless actually persisted. The portfolio history endpoint filters directly on indexed `entity_id`/`portfolio_id` columns (not the global `LIMIT 200` listing), orders by creation time descending, and omits heavy `rows`/`diagnostics` by default. `POST /v1/runs/:id/cancel` is scoped by entity; active runs return `202 {id,status,cancel_requested:true}` and terminal runs return `200` unchanged with `cancel_requested:false`.
+The `stress` response includes `base_currency` and groups persisted `view: "stress"` rows by scenario: standard hypothetical, named historical-window and worst-window rows plus macro scenarios (`kind` names start with `macro_`, `macro: true`, with the persisted label), and returns `diagnostics.stress_model` as `stress_model` (or `null`). The `/v1/runs/:id/pnl` response includes `run_id`, `as_of`, `base_currency`, `method`, `horizon_method`, and `series` keyed by persisted horizon (`horizon_days`, `n_scenarios`, the persisted `pnl` vector, and VaR/ES `markers`); unknown or empty `h` is `400` validation. P&L series contain no scenario labels because scenario labels are not persisted in the run payload. The portfolio history endpoint filters directly on indexed `entity_id`/`portfolio_id` columns (not the global `LIMIT 200` listing), orders by creation time descending, exposes a nullable `error` per item, and omits heavy `rows`/`diagnostics` by default. `POST /v1/runs/:id/cancel` is scoped by entity; active runs return `202 {id,status,cancel_requested:true}` and terminal runs return `200` unchanged with `cancel_requested:false`.
 
 To drive a real run from the generated fixture files, assemble the request body from `fixtures/mini-v1/` (the inline empty-book body above is for illustrating the request shape). The generated fixture has 299 daily returns (`history_days: 299`), while `Config.default.history_days` is 500, so pass it explicitly:
 
@@ -497,7 +507,7 @@ curl -sS -X POST http://localhost:8080/v1/runs \
 `config.horizons` is a non-empty list of unique positive integers (default `[1, 10, 20]`). One run computes VaR, ES, component VaR/ES, and a P&L vector per horizon. `config.horizon_method` is `sqrt_h` (default) or `overlapping`; `overlapping` uses summed consecutive historical 1-day returns and fails loudly when history is shorter than the requested horizon.
 
 - `job.rows` contains `view: "summary"` rows for `measure: "nav"` (empty slice), `measure: "var"`, and `measure: "es"` (slice fields `method`, `confidence`, and `horizon_days`). A UCITS summary row `ucits_var_pct_nav` is emitted when confidence `0.99` and horizon `20` are in the computed set.
-- `job.pnl_horizons` lists the stored horizon keys, e.g. `["h1","h10","h20"]`. Fetch each vector with `GET /runs/:id/pnl?h=h1` (the persisted payload stores the arrays under `pnl`).
+- `job.pnl_horizons` lists the stored horizon keys, e.g. `["h1","h10","h20"]`. Fetch each vector with `GET /v1/runs/:id/pnl?h=h1` (the vector is under `series.h1.pnl`; the legacy `/api/runs/:id/pnl?h=h1` returns the flat `{"horizon":"h1","pnl":[...]}` shape).
 - With `config.var_limit` set, results include a top-level `var_limit` object with `type`, `value`, `limit_amount`, `currency`, `horizon_days`, `confidence`, `var`, `utilisation`, `remaining`, and `breach`. A summary row with `measure: "var_limit_utilisation"` is also emitted; its `value` is utilisation and its slice carries `type`, `value`, `limit_amount`, `currency`, `var`, `remaining`, and `breach` plus the summary fields.
 
 `config.var_limit` shape:

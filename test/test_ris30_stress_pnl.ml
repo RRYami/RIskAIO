@@ -370,6 +370,8 @@ let test_stubbed_stress_and_pnl () =
   let svc = Risk_api.Service.make (store_for job writes) in
   let code, stress = call svc `GET "/v1/runs/run-stub-30/stress" in
   Alcotest.check Alcotest.int "stub stress status" 200 code;
+  Alcotest.check Alcotest.string "stress base_currency" "EUR"
+    (json_string stress "base_currency");
   let items = json_list stress "items" in
   Alcotest.check Alcotest.int "stub stress grouped items" 4 (List.length items);
   let sc1 = stress_item items ~id:"SC1" ~kind:"hypothetical" in
@@ -813,6 +815,8 @@ let test_demo_e2e_results () =
               >>= fun (code, text) ->
               Alcotest.check Alcotest.int "stress status" 200 code;
               let stress = Yojson.Basic.from_string text in
+              Alcotest.check Alcotest.string "stress base_currency" "EUR"
+                (json_string stress "base_currency");
               let stress_items = json_list stress "items" in
               let stored_stress =
                 List.filter
@@ -1180,6 +1184,8 @@ let test_demo_e2e_results () =
               in
               Alcotest.check Alcotest.string "history run status" "done"
                 (json_string demo_run_item "status");
+              Alcotest.check Alcotest.bool "history run error null" true
+                (member "error" demo_run_item = `Null);
               Alcotest.check Alcotest.bool "history run pnl horizons" true
                 (json_list demo_run_item "pnl_horizons" <> []);
               Alcotest.check Alcotest.bool "history excludes rows" false
@@ -1215,7 +1221,8 @@ let test_history_isolation () =
                   '{}'::jsonb)"
                  id entity name)
           in
-          let insert_run id ~created ~updated ~pnl ~finished =
+          let insert_run ?(status = "done") ?(error = `Null) id ~created
+              ~updated ~pnl ~finished =
             let payload =
               `Assoc
                 [
@@ -1223,8 +1230,8 @@ let test_history_isolation () =
                   ("created", `Float created);
                   ( "finished",
                     match finished with None -> `Null | Some f -> `Float f );
-                  ("status", `String "done");
-                  ("error", `Null);
+                  ("status", `String status);
+                  ("error", error);
                   ("as_of", `String "2024-08-22");
                   ("base_currency", `String "EUR");
                   ("config", Config.to_yojson Config.default);
@@ -1239,7 +1246,7 @@ let test_history_isolation () =
             in
             fail_wrap
               (C.exec insert_run_req
-                 (id, "done", updated, payload, entity, target_pf))
+                 (id, status, updated, payload, entity, target_pf))
           in
           exec conn
             (Printf.sprintf
@@ -1262,7 +1269,8 @@ let test_history_isolation () =
               ]
             ~finished:(Some 301.)
           >>= fun () ->
-          insert_run ("ris30-c-" ^ suffix) ~created:200. ~updated:300. ~pnl:[]
+          insert_run ~status:"failed" ~error:(`String "boom")
+            ("ris30-c-" ^ suffix) ~created:200. ~updated:300. ~pnl:[]
             ~finished:None
           >>= fun () ->
           (* More than 200 newer runs in another portfolio. *)
@@ -1308,6 +1316,12 @@ let test_history_isolation () =
                (fun h -> match h with `String s -> s | _ -> "")
                (json_list b "pnl_horizons"));
           let c = List.nth items 1 in
+          Alcotest.check Alcotest.bool "history b error null" true
+            (member "error" b = `Null);
+          Alcotest.check Alcotest.string "history c status" "failed"
+            (json_string c "status");
+          Alcotest.check Alcotest.string "history c error" "boom"
+            (json_string c "error");
           Alcotest.check Alcotest.bool "history finished null" true
             (member "finished" c = `Null);
           Alcotest.check Alcotest.bool "history omits rows/diagnostics" true

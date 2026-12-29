@@ -433,6 +433,44 @@ let test_stubbed_engine_reads_do_not_recompute () =
     ~code:"not_found" ~field:"id" ()
   |> ignore;
   Alcotest.check Alcotest.int "missing read never writes" 0 !writes;
+  (let code, resp = call svc `GET "/v1/runs/run-stub-1?entity_id=" in
+   Alcotest.check Alcotest.int "empty entity_id status" 400 code;
+   check_error ~code:"validation" ~field:"entity_id" resp);
+  (let code, resp = call svc `GET "/v1/runs/run-stub-1/var?entity_id=" in
+   Alcotest.check Alcotest.int "empty entity_id var status" 400 code;
+   check_error ~code:"validation" ~field:"entity_id" resp);
+  (* Summary is readable in every state; derived result reads stay 409. *)
+  let check_summary_state label status expected_error =
+    let job = { job with Risk_api.Job.status; rows = []; pnl = [] } in
+    let store : Risk_api.Service.store =
+      {
+        create = (fun _ -> Lwt.fail_with "GET must not write to the store");
+        update = (fun _ -> Lwt.fail_with "GET must not write to the store");
+        get =
+          (fun id ->
+            Lwt.return (if id = job.Risk_api.Job.id then Some job else None));
+        list = (fun () -> Lwt.return [ job ]);
+      }
+    in
+    let svc = Risk_api.Service.make store in
+    let code, summary = call svc `GET "/v1/runs/run-stub-1" in
+    Alcotest.check Alcotest.int (label ^ " summary status") 200 code;
+    Alcotest.check Alcotest.string (label ^ " summary state")
+      (Risk_api.Job.string_of_status status)
+      (json_string summary "status");
+    Alcotest.check Alcotest.bool (label ^ " summary error") true
+      (member "error" summary
+      = match expected_error with None -> `Null | Some m -> `String m);
+    let code, err = call svc `GET "/v1/runs/run-stub-1/var" in
+    Alcotest.check Alcotest.int (label ^ " var status") 409 code;
+    check_error
+      ~code:("run_" ^ Risk_api.Job.string_of_status status)
+      ~field:"id" err
+  in
+  check_summary_state "queued" Risk_api.Job.Queued None;
+  check_summary_state "running" Risk_api.Job.Running None;
+  check_summary_state "failed" (Risk_api.Job.Failed "boom") (Some "boom");
+  check_summary_state "cancelled" Risk_api.Job.Cancelled None;
   let check_null_pcts label rows =
     let job = { job with Risk_api.Job.rows } in
     let store : Risk_api.Service.store =
@@ -500,6 +538,154 @@ let test_stubbed_engine_reads_do_not_recompute () =
            (row_string "view" row = "summary"
            && row_string "measure" row = "nav"))
        (job_rows job))
+
+let test_exposure_key_rates_and_non_additive_dedup () =
+  let base = stub_job () in
+  let extra =
+    [
+      (* Share-class duplicate of INST-B: additive measures sum, per-instrument
+         analytics keep the instrument-level value once. *)
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"market_value" ~value:50.
+        ~slice:[ ("type", `String "EQUITY") ]
+        ~value_currency:"EUR" ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"exposure" ~value:25.
+        ~slice:[ ("type", `String "EQUITY") ]
+        ~value_currency:"EUR" ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"ytm" ~value:0.041
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"ytm" ~value:0.041
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"mac_duration" ~value:4.5
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"mac_duration" ~value:4.5
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"mod_duration" ~value:4.2
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"mod_duration" ~value:4.2
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"mod_duration_ytm" ~value:4.
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"mod_duration_ytm" ~value:4.
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"convexity" ~value:20.
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"convexity" ~value:20.
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"convexity_eff" ~value:21.
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"convexity_eff" ~value:21.
+        ~slice:[ ("type", `String "CORP_BOND") ]
+        ();
+      (* Per-curve/per-tenor key rates, including duplicates that sum. *)
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"krd01" ~value:1.5
+        ~slice:
+          [
+            ("type", `String "CORP_BOND");
+            ("curve", `String "GOV:EA:EUR");
+            ("tenor", `String "2Y");
+          ]
+        ~value_currency:"EUR" ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"krd01" ~value:0.5
+        ~slice:
+          [
+            ("type", `String "CORP_BOND");
+            ("curve", `String "GOV:EA:EUR");
+            ("tenor", `String "2Y");
+          ]
+        ~value_currency:"EUR" ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"krd01" ~value:2.5
+        ~slice:
+          [
+            ("type", `String "CORP_BOND");
+            ("curve", `String "GOV:EA:EUR");
+            ("tenor", `String "10Y");
+          ]
+        ~value_currency:"EUR" ();
+      stub_row ~view:"exposures" ~dimension:"position" ~key:"INST-B"
+        ~measure:"krd01" ~value:0.25
+        ~slice:
+          [
+            ("type", `String "CORP_BOND");
+            ("curve", `String "GOV:US:USD");
+            ("tenor", `String "5Y");
+          ]
+        ~value_currency:"EUR" ();
+    ]
+  in
+  let job = { base with Risk_api.Job.rows = base.Risk_api.Job.rows @ extra } in
+  let store : Risk_api.Service.store =
+    {
+      create = (fun _ -> Lwt.fail_with "GET must not write to the store");
+      update = (fun _ -> Lwt.fail_with "GET must not write to the store");
+      get =
+        (fun id ->
+          Lwt.return (if id = job.Risk_api.Job.id then Some job else None));
+      list = (fun () -> Lwt.return [ job ]);
+    }
+  in
+  let svc = Risk_api.Service.make store in
+  let code, exposures =
+    call svc `GET "/v1/runs/run-stub-1/exposures?instrument_id=INST-B"
+  in
+  Alcotest.check Alcotest.int "dedup exposures status" 200 code;
+  let item = List.hd (json_list exposures "items") in
+  let measures = member "measures" item in
+  check_num "additive market_value summed" 150.
+    (json_number measures "market_value");
+  check_num "additive exposure summed" 125. (json_number measures "exposure");
+  check_num "ytm not summed" 0.041 (json_number measures "ytm");
+  check_num "mac_duration not summed" 4.5 (json_number measures "mac_duration");
+  check_num "mod_duration not summed" 4.2 (json_number measures "mod_duration");
+  check_num "mod_duration_ytm not summed" 4.
+    (json_number measures "mod_duration_ytm");
+  check_num "convexity not summed" 20. (json_number measures "convexity");
+  check_num "convexity_eff not summed" 21.
+    (json_number measures "convexity_eff");
+  Alcotest.check Alcotest.bool "krd01 not in measures" false
+    (has_key "krd01" measures);
+  let key_rates = json_list item "key_rates" in
+  Alcotest.check Alcotest.int "key_rates count" 3 (List.length key_rates);
+  let kr curve tenor =
+    match
+      List.find_opt
+        (fun kr ->
+          json_string kr "curve" = curve && json_string kr "tenor" = tenor)
+        key_rates
+    with
+    | Some kr -> json_number kr "value"
+    | None -> Alcotest.failf "missing key rate %s %s" curve tenor
+  in
+  check_num "krd EA 2Y sum" 2.0 (kr "GOV:EA:EUR" "2Y");
+  check_num "krd EA 10Y" 2.5 (kr "GOV:EA:EUR" "10Y");
+  check_num "krd US 5Y" 0.25 (kr "GOV:US:USD" "5Y")
 
 (* --- Postgres-gated helpers and Demo end-to-end --- *)
 
@@ -682,7 +868,7 @@ let submit_and_poll_lwt svc path body =
       if n > 3000 then Lwt.fail_with ("timed out waiting for run " ^ id)
       else
         Lwt_unix.sleep 0.1 >>= fun () ->
-        call_lwt svc `GET ("/api/runs/" ^ id) >>= fun (code, text) ->
+        call_lwt svc `GET ("/v1/runs/" ^ id) >>= fun (code, text) ->
         if code <> 200 then
           Lwt.fail_with (Printf.sprintf "GET run returned %d: %s" code text)
         else
@@ -1188,8 +1374,9 @@ let test_demo_discovery_and_results () =
               expect_not_found
                 (Printf.sprintf "/v1/runs/%s/exposures%s" run_id other_q)
               >>= fun () ->
-              (* Running/failed/cancelled/queued stored runs return 409 with
-                 the status in the error code. *)
+              (* Running/failed/cancelled/queued stored runs: the summary
+                 route returns 200 in every state; derived result routes
+                 return 409 with the status in the error code. *)
               let mk_status_job id status =
                 {
                   stored with
@@ -1206,15 +1393,30 @@ let test_demo_discovery_and_results () =
                 let id = Printf.sprintf "ris29-%s-%s" label suffix in
                 let job = mk_status_job id status in
                 Risk_api.Pg.create conn2 job >>= fun () ->
+                call_lwt svc2 `GET
+                  (Printf.sprintf "/v1/runs/%s?entity_id=%s" id entity_id)
+                >>= fun (code, text) ->
+                Alcotest.check Alcotest.int ("200 summary " ^ label) 200 code;
+                let summary = Yojson.Basic.from_string text in
+                Alcotest.check Alcotest.string
+                  ("summary status " ^ label)
+                  code_suffix
+                  (json_string summary "status");
+                Alcotest.check Alcotest.bool ("summary error " ^ label) true
+                  (match status with
+                  | Risk_api.Job.Failed m -> member "error" summary = `String m
+                  | _ -> member "error" summary = `Null);
                 let paths =
                   [
-                    Printf.sprintf "/v1/runs/%s?entity_id=%s" id entity_id;
                     Printf.sprintf "/v1/runs/%s/var?entity_id=%s" id entity_id;
                     Printf.sprintf
                       "/v1/runs/%s/component-var?entity_id=%s&dimension=position&horizon=20"
                       id entity_id;
                     Printf.sprintf "/v1/runs/%s/exposures?entity_id=%s" id
                       entity_id;
+                    Printf.sprintf "/v1/runs/%s/stress?entity_id=%s" id
+                      entity_id;
+                    Printf.sprintf "/v1/runs/%s/pnl?entity_id=%s" id entity_id;
                   ]
                 in
                 Lwt_list.iter_s
@@ -1240,6 +1442,8 @@ let () =
         [
           Alcotest.test_case "stubbed-engine-reads-do-not-recompute" `Quick
             test_stubbed_engine_reads_do_not_recompute;
+          Alcotest.test_case "exposure-key-rates-and-non-additive-dedup" `Quick
+            test_exposure_key_rates_and_non_additive_dedup;
         ] );
       ( "db",
         [

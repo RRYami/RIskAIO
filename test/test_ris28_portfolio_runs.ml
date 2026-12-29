@@ -518,18 +518,26 @@ let submit_and_poll_lwt svc path body =
       if n > 3000 then Lwt.fail_with ("timed out waiting for run " ^ id)
       else
         Lwt_unix.sleep 0.1 >>= fun () ->
-        call_lwt svc `GET ("/api/runs/" ^ id) >>= fun (code, text) ->
+        (* Polling uses the v1 run summary, which is readable in every state
+           (queued/running/failed/cancelled/done). *)
+        call_lwt svc `GET ("/v1/runs/" ^ id) >>= fun (code, text) ->
         if code <> 200 then
           Lwt.fail_with (Printf.sprintf "GET run returned %d: %s" code text)
         else
-          let job = Yojson.Basic.from_string text in
-          match json_string job "status" with
-          | "done" -> Lwt.return (id, submitted, job)
+          let summary = Yojson.Basic.from_string text in
+          match json_string summary "status" with
+          | "done" ->
+              (* The rest of this suite inspects the full persisted legacy job. *)
+              call_lwt svc `GET ("/api/runs/" ^ id) >>= fun (code, text) ->
+              if code <> 200 then
+                Lwt.fail_with
+                  (Printf.sprintf "GET full run returned %d: %s" code text)
+              else Lwt.return (id, submitted, Yojson.Basic.from_string text)
           | "failed" | "cancelled" ->
               Lwt.fail_with
                 (Printf.sprintf "run %s ended %s: %s" id
-                   (json_string job "status")
-                   (match Yojson.Basic.Util.member "error" job with
+                   (json_string summary "status")
+                   (match Yojson.Basic.Util.member "error" summary with
                    | `String s -> s
                    | _ -> ""))
           | _ -> poll (n + 1)
@@ -1438,7 +1446,9 @@ let test_bad_payload_listing () =
               | None -> Alcotest.fail "portfolio history: bad run missing"
               | Some job ->
                   Alcotest.check Alcotest.string "portfolio history bad status"
-                    "failed" (json_string job "status"));
+                    "failed" (json_string job "status");
+                  Alcotest.check Alcotest.string "portfolio history bad error"
+                    "stored payload unreadable" (json_string job "error"));
               call_lwt svc `GET ("/v1/runs/" ^ bad_id) >>= fun (code, text) ->
               Alcotest.check Alcotest.int "bad run GET status" 500 code;
               let err_code, _, _ =

@@ -1,9 +1,10 @@
 (** RIS-29 read routes: entity/portfolio discovery and persisted run results.
 
     All result routes read only the persisted [`Job.payload`] document from the
-    configured store; they never invoke the engine. Non-terminal and failed/
-    cancelled runs return `409` with `code = "run_<status>"`. Unknown runs and
-    cross-entity reads return `404`. *)
+    configured store; they never invoke the engine. The run summary is returned
+    for every status; derived result reads (`/var`, `/component-var`,
+    `/exposures`, `/stress`, `/pnl`) return `409` with `code = "run_<status>"`
+    until the run is done. Unknown runs and cross-entity reads return `404`. *)
 
 open Risk_core
 open Risk_engine
@@ -99,8 +100,12 @@ let slice_string_opt r key =
 
 let entity_of_request req =
   match Uri.get_query_param (Cohttp.Request.uri req) "entity_id" with
-  | Some s when String.trim s <> "" -> Some (String.trim s)
-  | _ -> None
+  | None -> Ok None
+  | Some s ->
+      let s = String.trim s in
+      if s = "" then
+        Error (field_error "entity_id" "entity_id must not be empty")
+      else Ok (Some s)
 
 let query_filter req key =
   match Uri.get_query_param (Cohttp.Request.uri req) key with
@@ -261,106 +266,113 @@ let handle_portfolio svc portfolio_id req =
             horizon_method,
             var_limit_s,
             run_config_s,
-            version ) ->
-          let requested_entity = entity_of_request req in
-          let entity_matches =
-            match requested_entity with
-            | None -> true
-            | Some expected -> String.equal expected entity_id
-          in
-          if not entity_matches then
-            Errors.respond
-              (Errors.not_found ~field:"id"
-                 ("no such portfolio: " ^ portfolio_id))
-          else
-            q_share_classes conn ~entity_id ~portfolio_id
-            >>= fun share_classes ->
-            q_positions conn ~entity_id ~portfolio_id >>= fun positions ->
-            let share_classes_json =
-              List.map
-                (fun (id, code, name, currency, distribution_policy, hedged) ->
-                  `Assoc
-                    [
-                      ("id", `String id);
-                      ("code", `String code);
-                      ("name", `String name);
-                      ("currency", `String currency);
-                      ("distribution_policy", `String distribution_policy);
-                      ("hedged", `Bool hedged);
-                    ])
-                share_classes
-            in
-            let positions_json =
-              List.map
-                (fun ( id,
-                       as_of,
-                       share_class_id,
-                       instrument_id,
-                       quantity,
-                       market_value_local,
-                       currency,
-                       price,
-                       raw_identifier,
-                       raw_identifier_type ) ->
-                  `Assoc
-                    [
-                      ("id", `String id);
-                      ("as_of", `String as_of);
-                      ( "share_class_id",
-                        match share_class_id with
-                        | None -> `Null
-                        | Some s -> `String s );
-                      ("instrument_id", `String instrument_id);
-                      ("quantity", `String quantity);
-                      ("market_value_local", `String market_value_local);
-                      ("currency", `String currency);
-                      ( "price",
-                        match price with None -> `Null | Some s -> `String s );
-                      ("raw_identifier", `String raw_identifier);
-                      ("raw_identifier_type", `String raw_identifier_type);
-                    ])
-                positions
-            in
-            let var_limit =
-              match var_limit_s with
-              | None -> `Null
-              | Some s -> Yojson.Basic.from_string s
-            in
-            json_response
-              (`Assoc
-                 [
-                   ("id", `String id);
-                   ("entity_id", `String entity_id);
-                   ("name", `String name);
-                   ("strategy", `String strategy);
-                   ("base_currency", `String base_currency);
-                   ("domicile", `String domicile);
-                   ("var_horizons", Yojson.Basic.from_string var_horizons_s);
-                   ("confidence", `Float confidence);
-                   ("horizon_method", `String horizon_method);
-                   ("var_limit", var_limit);
-                   ("run_config", Yojson.Basic.from_string run_config_s);
-                   ("share_classes", `List share_classes_json);
-                   ("positions", `List positions_json);
-                   ("version", `Int version);
-                 ]))
+            version ) -> (
+          match entity_of_request req with
+          | Error e -> Errors.respond e
+          | Ok requested_entity ->
+              let entity_matches =
+                match requested_entity with
+                | None -> true
+                | Some expected -> String.equal expected entity_id
+              in
+              if not entity_matches then
+                Errors.respond
+                  (Errors.not_found ~field:"id"
+                     ("no such portfolio: " ^ portfolio_id))
+              else
+                q_share_classes conn ~entity_id ~portfolio_id
+                >>= fun share_classes ->
+                q_positions conn ~entity_id ~portfolio_id >>= fun positions ->
+                let share_classes_json =
+                  List.map
+                    (fun (id, code, name, currency, distribution_policy, hedged)
+                       ->
+                      `Assoc
+                        [
+                          ("id", `String id);
+                          ("code", `String code);
+                          ("name", `String name);
+                          ("currency", `String currency);
+                          ("distribution_policy", `String distribution_policy);
+                          ("hedged", `Bool hedged);
+                        ])
+                    share_classes
+                in
+                let positions_json =
+                  List.map
+                    (fun ( id,
+                           as_of,
+                           share_class_id,
+                           instrument_id,
+                           quantity,
+                           market_value_local,
+                           currency,
+                           price,
+                           raw_identifier,
+                           raw_identifier_type ) ->
+                      `Assoc
+                        [
+                          ("id", `String id);
+                          ("as_of", `String as_of);
+                          ( "share_class_id",
+                            match share_class_id with
+                            | None -> `Null
+                            | Some s -> `String s );
+                          ("instrument_id", `String instrument_id);
+                          ("quantity", `String quantity);
+                          ("market_value_local", `String market_value_local);
+                          ("currency", `String currency);
+                          ( "price",
+                            match price with
+                            | None -> `Null
+                            | Some s -> `String s );
+                          ("raw_identifier", `String raw_identifier);
+                          ("raw_identifier_type", `String raw_identifier_type);
+                        ])
+                    positions
+                in
+                let var_limit =
+                  match var_limit_s with
+                  | None -> `Null
+                  | Some s -> Yojson.Basic.from_string s
+                in
+                json_response
+                  (`Assoc
+                     [
+                       ("id", `String id);
+                       ("entity_id", `String entity_id);
+                       ("name", `String name);
+                       ("strategy", `String strategy);
+                       ("base_currency", `String base_currency);
+                       ("domicile", `String domicile);
+                       ("var_horizons", Yojson.Basic.from_string var_horizons_s);
+                       ("confidence", `Float confidence);
+                       ("horizon_method", `String horizon_method);
+                       ("var_limit", var_limit);
+                       ("run_config", Yojson.Basic.from_string run_config_s);
+                       ("share_classes", `List share_classes_json);
+                       ("positions", `List positions_json);
+                       ("version", `Int version);
+                     ])))
 
 (* --- run result routes --- *)
 
 let load_scoped_run svc id req =
-  let requested_entity = entity_of_request req in
-  Service.get svc id >|= fun opt ->
-  match opt with
-  | None -> Error (Errors.not_found ~field:"id" ("no such run: " ^ id))
-  | Some job ->
-      let matches =
-        match requested_entity with
-        | None -> true
-        | Some expected -> job.Job.entity_id = Some expected
-      in
-      if not matches then
-        Error (Errors.not_found ~field:"id" ("no such run: " ^ id))
-      else Ok job
+  match entity_of_request req with
+  | Error e -> Lwt.return (Error e)
+  | Ok requested_entity -> (
+      Service.get svc id >|= fun opt ->
+      match opt with
+      | None -> Error (Errors.not_found ~field:"id" ("no such run: " ^ id))
+      | Some job ->
+          let matches =
+            match requested_entity with
+            | None -> true
+            | Some expected -> job.Job.entity_id = Some expected
+          in
+          if not matches then
+            Error (Errors.not_found ~field:"id" ("no such run: " ^ id))
+          else Ok job)
 
 let require_done job =
   match job.Job.status with
@@ -381,16 +393,19 @@ let require_done job =
         (Errors.make ~status:`Conflict ~code:("run_" ^ status_s) ~field:"id"
            message)
 
-let with_done_run svc id req f =
+let with_scoped_run svc id req f =
   Lwt.catch
     (fun () ->
       load_scoped_run svc id req >>= function
       | Error e -> Errors.respond e
-      | Ok job -> (
-          match require_done job with
-          | Error e -> Errors.respond e
-          | Ok job -> f job))
+      | Ok job -> f job)
     (fun exn -> Errors.respond (Errors.internal (Printexc.to_string exn)))
+
+let with_done_run svc id req f =
+  with_scoped_run svc id req (fun job ->
+      match require_done job with
+      | Error e -> Errors.respond e
+      | Ok job -> f job)
 
 let run_summary_json (job : Job.t) =
   let error =
@@ -418,7 +433,7 @@ let run_summary_json (job : Job.t) =
     ]
 
 let handle_run svc id req =
-  with_done_run svc id req (fun job -> json_response (run_summary_json job))
+  with_scoped_run svc id req (fun job -> json_response (run_summary_json job))
 
 (* Result percentages are fractions of stored NAV, never recomputed. A missing
    or zero NAV cannot be divided by, so the percentage fields are null. *)
@@ -716,19 +731,61 @@ let handle_exposures svc id req =
                    let sample = List.hd rs in
                    let measures = Hashtbl.create 16 in
                    let measure_order = ref [] in
+                   (* Per-instrument analytics (yield, duration, convexity) are
+                      repeated identically on share-class duplicate rows; take
+                      the instrument-level value once instead of summing it. *)
+                   let non_additive = function
+                     | "ytm" | "mac_duration" | "mod_duration"
+                     | "mod_duration_ytm" | "convexity" | "convexity_eff" ->
+                         true
+                     | _ -> false
+                   in
+                   let key_rate_order = ref [] in
+                   let key_rates = Hashtbl.create 16 in
                    List.iter
                      (fun r ->
-                       match Hashtbl.find_opt measures r.measure with
-                       | None ->
-                           measure_order := r.measure :: !measure_order;
-                           Hashtbl.replace measures r.measure r.value
-                       | Some v ->
-                           Hashtbl.replace measures r.measure (v +. r.value))
+                       if r.measure = "krd01" then
+                         match
+                           ( slice_string_opt r "curve",
+                             slice_string_opt r "tenor" )
+                         with
+                         | Some curve, Some tenor -> (
+                             match
+                               Hashtbl.find_opt key_rates (curve, tenor)
+                             with
+                             | None ->
+                                 key_rate_order :=
+                                   (curve, tenor) :: !key_rate_order;
+                                 Hashtbl.replace key_rates (curve, tenor)
+                                   r.value
+                             | Some v ->
+                                 Hashtbl.replace key_rates (curve, tenor)
+                                   (v +. r.value))
+                         | _ -> ()
+                       else
+                         match Hashtbl.find_opt measures r.measure with
+                         | None ->
+                             measure_order := r.measure :: !measure_order;
+                             Hashtbl.replace measures r.measure r.value
+                         | Some v ->
+                             Hashtbl.replace measures r.measure
+                               (if non_additive r.measure then v
+                                else v +. r.value))
                      rs;
                    let measures_json =
                      List.rev !measure_order
                      |> List.map (fun m ->
                             (m, `Float (Hashtbl.find measures m)))
+                   in
+                   let key_rates_json =
+                     List.rev !key_rate_order
+                     |> List.map (fun ((curve, tenor) as kr) ->
+                            `Assoc
+                              [
+                                ("curve", `String curve);
+                                ("tenor", `String tenor);
+                                ("value", `Float (Hashtbl.find key_rates kr));
+                              ])
                    in
                    let type_json =
                      List.find_map
@@ -754,6 +811,7 @@ let handle_exposures svc id req =
                          | Some s -> `String s );
                        ("type", type_json);
                        ("measures", `Assoc measures_json);
+                       ("key_rates", `List key_rates_json);
                        ( "value_currency",
                          match currency with
                          | None -> `Null
@@ -868,6 +926,7 @@ let handle_stress svc id req =
       json_response
         (`Assoc
            [
+             ("base_currency", `String job.Job.base_currency);
              ("items", `List (stress_items_json job));
              ("stress_model", stress_model_json job);
            ]))
@@ -971,9 +1030,10 @@ let portfolio_entity_req =
 let portfolio_history_req =
   Caqti_type.(
     t2 string string
-    ->* t6 string string (option string) (option string) (option string) string)
+    ->* t7 string string (option string) (option string) (option string)
+          (option string) string)
     "SELECT id, COALESCE(payload->>'status', status), payload->>'as_of', \
-     payload->>'created', payload->>'finished', CASE WHEN \
+     payload->>'created', payload->>'finished', payload->>'error', CASE WHEN \
      jsonb_typeof(payload->'pnl') = 'object' THEN COALESCE((SELECT \
      jsonb_agg(k) FROM jsonb_object_keys(payload->'pnl') k), '[]'::jsonb) ELSE \
      '[]'::jsonb END::text FROM risk_runs WHERE entity_id = ? AND portfolio_id \
@@ -1004,7 +1064,7 @@ let parse_pnl_horizons s =
   with Yojson.Json_error _ -> []
 
 let history_item row =
-  let id, status, as_of_s, created_s, finished_s, pnl_s = row in
+  let id, status, as_of_s, created_s, finished_s, error_s, pnl_s = row in
   match (as_of_s, parse_float_opt created_s) with
   | Some as_of, Some created ->
       let json =
@@ -1016,6 +1076,7 @@ let history_item row =
             ("created", `Float created);
             ( "finished",
               json_of_option (fun f -> `Float f) (parse_float_opt finished_s) );
+            ("error", json_of_option (fun s -> `String s) error_s);
             ( "pnl_horizons",
               `List (List.map (fun h -> `String h) (parse_pnl_horizons pnl_s))
             );
@@ -1031,6 +1092,7 @@ let history_item row =
             ("as_of", `String "1970-01-01");
             ("created", `Float 0.);
             ("finished", `Null);
+            ("error", `String "stored payload unreadable");
             ("pnl_horizons", `List []);
           ]
       in
@@ -1049,28 +1111,32 @@ let handle_portfolio_runs svc portfolio_id req =
           Errors.respond
             (Errors.not_found ~field:"id"
                ("no such portfolio: " ^ portfolio_id))
-      | Some entity_id ->
-          let entity_matches =
-            match entity_of_request req with
-            | None -> true
-            | Some expected -> String.equal expected entity_id
-          in
-          if not entity_matches then
-            Errors.respond
-              (Errors.not_found ~field:"id"
-                 ("no such portfolio: " ^ portfolio_id))
-          else
-            q_portfolio_history conn ~entity_id ~portfolio_id >>= fun rows ->
-            let items =
-              List.map history_item rows
-              |> List.sort (fun (ca, ia, _) (cb, ib, _) ->
-                     match Float.compare cb ca with
-                     | 0 -> String.compare ia ib
-                     | n -> n)
-              |> List.map (fun (_, _, json) -> json)
-            in
-            json_response
-              (`Assoc [ ("items", `List items); ("next_cursor", `Null) ]))
+      | Some entity_id -> (
+          match entity_of_request req with
+          | Error e -> Errors.respond e
+          | Ok requested_entity ->
+              let entity_matches =
+                match requested_entity with
+                | None -> true
+                | Some expected -> String.equal expected entity_id
+              in
+              if not entity_matches then
+                Errors.respond
+                  (Errors.not_found ~field:"id"
+                     ("no such portfolio: " ^ portfolio_id))
+              else
+                q_portfolio_history conn ~entity_id ~portfolio_id
+                >>= fun rows ->
+                let items =
+                  List.map history_item rows
+                  |> List.sort (fun (ca, ia, _) (cb, ib, _) ->
+                         match Float.compare cb ca with
+                         | 0 -> String.compare ia ib
+                         | n -> n)
+                  |> List.map (fun (_, _, json) -> json)
+                in
+                json_response
+                  (`Assoc [ ("items", `List items); ("next_cursor", `Null) ])))
 
 let cancel_json (job : Job.t) cancel_requested =
   `Assoc
