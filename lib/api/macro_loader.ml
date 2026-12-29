@@ -318,7 +318,7 @@ let of_panel_source (source : panel_source) : macro_loader =
 (** Production loader backed by persisted Postgres factor observations. *)
 let of_pg (conn : Pg.t) : macro_loader =
   of_panel_source (fun ~as_of ->
-      Stress_pg.load_factor_observations conn
+      Stress_pg.load_factor_observations ~as_of conn
       |> Lwt.map (fun rows -> panel_of_rows ~as_of rows))
 
 (** Loader without a server-side panel source (memory-store default): any

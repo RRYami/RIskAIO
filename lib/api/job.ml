@@ -42,6 +42,13 @@ type t = {
   mutable pnl : (string * float array) list;
   mutable diagnostics : (string * Yojson.Basic.t) list;
   mutable var_limit : Run.var_limit_result option;
+  entity_id : string option;
+  portfolio_id : string option;
+  portfolio_settings : Yojson.Basic.t option;
+  positions_snapshot : Yojson.Basic.t list;
+  instruments_snapshot : Yojson.Basic.t list;
+  input_metadata : Yojson.Basic.t option;
+  input_hash : string option;
 }
 
 let is_terminal = function
@@ -55,7 +62,26 @@ let var_limit_field j =
   | None -> []
   | Some v -> [ ("var_limit", Run.var_limit_result_to_yojson v) ]
 
-let to_yojson ?(with_rows = true) (j : t) =
+let optional_string key = function
+  | None -> []
+  | Some s -> [ (key, `String s) ]
+
+let optional_json key = function
+  | None -> []
+  | Some j -> [ (key, j) ]
+
+let snapshot_fields j =
+  match (j.positions_snapshot, j.instruments_snapshot) with
+  | [], [] -> []
+  | positions, instruments ->
+      [ ("positions", `List positions); ("instruments", `List instruments) ]
+
+let to_yojson ?(with_rows = true) ?with_snapshots (j : t) =
+  let with_snapshots =
+    match with_snapshots with
+    | Some b -> b
+    | None -> with_rows
+  in
   `Assoc
     ([
        ("id", `String j.id);
@@ -67,10 +93,17 @@ let to_yojson ?(with_rows = true) (j : t) =
        ( "error",
          match error_of_status j.status with None -> `Null | Some s -> `String s
        );
+       ("config", Config.to_yojson j.config);
        ("diagnostics", `Assoc j.diagnostics);
        ("pnl_horizons", `List (List.map (fun (h, _) -> `String h) j.pnl));
      ]
     @ var_limit_field j
+    @ optional_string "entity_id" j.entity_id
+    @ optional_string "portfolio_id" j.portfolio_id
+    @ optional_json "portfolio_settings" j.portfolio_settings
+    @ (if with_snapshots then snapshot_fields j else [])
+    @ optional_json "input_metadata" j.input_metadata
+    @ optional_string "input_hash" j.input_hash
     @ if with_rows then [ ("rows", `List j.rows) ] else [])
 
 (** Empty placeholder inputs for jobs reloaded from persistence. Reloaded jobs
@@ -96,6 +129,28 @@ let placeholder_inputs as_of base_currency =
       surf_fits = [];
     }
 
+(** Parse persisted listing/instrument snapshots into engine inputs. Reloading
+    a payload for listing or GET does not parse snapshots; only callers that
+    reuse a stored job (for example a rerun) call this, and malformed snapshots
+    fail loudly here. *)
+let snapshot_inputs (j : t) =
+  let base = placeholder_inputs j.as_of j.base_currency in
+  let holdings =
+    try Holdings.holdings_of_yojson (`List j.positions_snapshot)
+    with exn ->
+      invalid_arg
+        (Printf.sprintf "payload: malformed positions snapshot (%s)"
+           (Printexc.to_string exn))
+  in
+  let instruments =
+    try Refdata.instruments_of_yojson (`List j.instruments_snapshot)
+    with exn ->
+      invalid_arg
+        (Printf.sprintf "payload: malformed instruments snapshot (%s)"
+           (Printexc.to_string exn))
+  in
+  { base with Run.holdings; instruments }
+
 (** Full persistence image (config + result). Stored as one JSONB document by
     the Postgres backend; the memory backend keeps the value. *)
 let payload_to_yojson (j : t) =
@@ -120,7 +175,13 @@ let payload_to_yojson (j : t) =
                 (h, `List (List.map (fun x -> `Float x) (Array.to_list a))))
               j.pnl) );
      ]
-    @ var_limit_field j)
+    @ var_limit_field j
+    @ optional_string "entity_id" j.entity_id
+    @ optional_string "portfolio_id" j.portfolio_id
+    @ optional_json "portfolio_settings" j.portfolio_settings
+    @ snapshot_fields j
+    @ optional_json "input_metadata" j.input_metadata
+    @ optional_string "input_hash" j.input_hash)
 
 let payload_of_yojson (j : Yojson.Basic.t) =
   let open Yojson.Basic.Util in
@@ -139,6 +200,26 @@ let payload_of_yojson (j : Yojson.Basic.t) =
   in
   let as_of = Calendar.of_string (str "as_of") in
   let base_currency = str "base_currency" in
+  let optional_string key =
+    match j |> member key with
+    | `Null -> None
+    | `String s -> Some s
+    | _ -> invalid_arg ("payload: expected string for " ^ key)
+  in
+  let snapshot_list key =
+    match j |> member key with
+    | `Null -> []
+    | `List xs -> xs
+    | _ -> [ `String "malformed snapshot" ]
+  in
+  let optional_json key =
+    match j |> member key with
+    | `Null -> None
+    | `Assoc _ as v -> Some v
+    | _ -> invalid_arg ("payload: expected object for " ^ key)
+  in
+  let positions_snapshot = snapshot_list "positions" in
+  let instruments_snapshot = snapshot_list "instruments" in
   {
     id = str "id";
     created = j |> member "created" |> to_number;
@@ -158,4 +239,11 @@ let payload_of_yojson (j : Yojson.Basic.t) =
       (match j |> member "var_limit" with
       | `Null -> None
       | v -> Some (Run.var_limit_result_of_yojson v));
+    entity_id = optional_string "entity_id";
+    portfolio_id = optional_string "portfolio_id";
+    portfolio_settings = optional_json "portfolio_settings";
+    positions_snapshot;
+    instruments_snapshot;
+    input_metadata = optional_json "input_metadata";
+    input_hash = optional_string "input_hash";
   }

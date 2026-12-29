@@ -33,6 +33,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 from typing import Any
@@ -181,39 +182,60 @@ def load_raw_panel(panel_dir: Path) -> tuple[list[dict[str, str]], list[dict[str
 # Fixture + stress panel generation and SQL staging.
 # ---------------------------------------------------------------------------
 
+def _install_tree(src_dir: Path, dst_dir: Path) -> None:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for path in sorted(src_dir.rglob("*")):
+        if path.is_file():
+            target = dst_dir / path.relative_to(src_dir)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(path, target)
+
+
 def generate_inputs() -> None:
-    run = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "python" / "export_fixtures.py"),
-            "--out",
-            str(FIXTURE_DIR),
-            "--seed",
-            "42",
-            "--curve-profile",
-            "gold",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    print(run.stdout.strip())
-    run = subprocess.run(
-        [
-            sys.executable,
-            str(ROOT / "python" / "gen_stress_panel.py"),
-            "--out",
-            str(PANEL_DIR),
-            "--seed",
-            "42",
-            "--days",
-            "750",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    print(run.stdout.strip())
+    fixtures_root = ROOT / "fixtures"
+    fixtures_root.mkdir(parents=True, exist_ok=True)
+    # Generate into a private staging dir and atomically replace each output
+    # file so concurrent test processes reading the shared fixtures never see
+    # a truncated file.
+    with tempfile.TemporaryDirectory(
+        prefix=".seed-fixtures-", dir=str(fixtures_root)
+    ) as tmp:
+        fixture_tmp = Path(tmp) / "demo-v1"
+        panel_tmp = Path(tmp) / "stress-synthetic-v1"
+        run = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "python" / "export_fixtures.py"),
+                "--out",
+                str(fixture_tmp),
+                "--seed",
+                "42",
+                "--curve-profile",
+                "gold",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        print(run.stdout.strip())
+        run = subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "python" / "gen_stress_panel.py"),
+                "--out",
+                str(panel_tmp),
+                "--seed",
+                "42",
+                "--days",
+                "750",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        print(run.stdout.strip())
+        _install_tree(fixture_tmp, FIXTURE_DIR)
+        _install_tree(panel_tmp, PANEL_DIR)
 
 
 def copy_value(value: Any) -> str:
@@ -262,6 +284,7 @@ def build_seed_sql(schema: str | None = None) -> tuple[str, dict[str, list[Any]]
     holdings_fixture = json.loads((FIXTURE_DIR / "holdings.json").read_text())
     marketdata = json.loads((FIXTURE_DIR / "marketdata.json").read_text())
     manifest = json.loads((FIXTURE_DIR / "manifest.json").read_text())
+    fixture_config = json.loads((FIXTURE_DIR / "config.json").read_text())
     as_of = str(manifest["as_of"])
 
     panel_meta, panel_rows, data_vintage = load_raw_panel(PANEL_DIR)
@@ -274,7 +297,11 @@ def build_seed_sql(schema: str | None = None) -> tuple[str, dict[str, list[Any]]
         "horizon_days": 20,
         "confidence": 0.99,
     }
-    run_config = {"stress_macro": DEMO_STRESS_MACRO}
+    history_days = int(fixture_config["history_days"])
+    run_config = {
+        "history_days": history_days,
+        "stress_macro": DEMO_STRESS_MACRO,
+    }
     portfolio_rows = [
         [
             PORTFOLIO_ID,
@@ -567,7 +594,7 @@ WHERE f.factor_id = ANY (ARRAY[{old_ids_sql}]::text[])
     # Inserts: plain rows into the same tables client imports use.
     lines.extend(
         [
-            """
+            f"""
 INSERT INTO entities (id, name)
 SELECT id, name FROM _seed_entities
 ON CONFLICT DO NOTHING;
@@ -580,6 +607,16 @@ SELECT id, entity_id, name, strategy, base_currency, domicile,
        var_limit::jsonb, run_config::jsonb, version::int
 FROM _seed_portfolios
 ON CONFLICT DO NOTHING;
+
+-- Upgrade only the seed-owned Demo portfolio when it predates history_days.
+-- Other rows and user-edited Demo rows that already carry history_days stay
+-- untouched.
+UPDATE portfolios
+   SET run_config = jsonb_set(run_config, '{{history_days}}',
+                              to_jsonb({history_days}))
+ WHERE id = '{PORTFOLIO_ID}'
+   AND entity_id = '{ENTITY_ID}'
+   AND NOT (run_config ? 'history_days');
 
 INSERT INTO share_classes
   (id, entity_id, portfolio_id, code, name, currency, distribution_policy, hedged)
@@ -921,7 +958,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args(sys.argv[1:])
-    generate_inputs()
+    if os.environ.get("RISK_AI_SEED_SKIP_GENERATE") != "1":
+        generate_inputs()
     sql, summary = build_seed_sql(schema=args.schema)
     args, env = psql_invocation()
     completed = subprocess.run(

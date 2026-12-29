@@ -44,6 +44,10 @@ CREATE TABLE IF NOT EXISTS market_curves (
   PRIMARY KEY (date, curve_id, tenor)
 );
 
+-- Undated as-of snapshot per instrument: market_vols, market_spreads and
+-- market_dividends have no date/valid_from column yet. Run as_of cutoffs
+-- therefore apply only to dated prices, FX and curves; these three snapshots
+-- are always used as currently stored (RIS-28).
 CREATE TABLE IF NOT EXISTS market_vols (
   instrument_id TEXT NOT NULL,
   atm_vol_30d   DOUBLE PRECISION NOT NULL,
@@ -56,7 +60,7 @@ CREATE TABLE IF NOT EXISTS market_spreads (
   PRIMARY KEY (instrument_id)
 );
 
--- As-of snapshot per instrument (no dividend-factor shocks in P7).
+-- Undated as-of snapshot per instrument (no dividend-factor shocks in P7).
 CREATE TABLE IF NOT EXISTS market_dividends (
   instrument_id  TEXT NOT NULL,
   dividend_yield DOUBLE PRECISION NOT NULL,

@@ -40,13 +40,23 @@ let of_mem (m : Store.Mem.t) =
     list = (fun () -> Store.Mem.list m);
   }
 
+(* RIS-28 portfolio runs need the live Postgres connection for server-side
+   portfolio/market loading. Keep the association outside [Service.t] so the
+   record shape stays backward-compatible with existing custom stores/tests. *)
+let pg_stores : (store * Pg.t) list ref = ref []
+let register_pg store conn = pg_stores := (store, conn) :: !pg_stores
+
 let of_pg (conn : Pg.t) =
-  {
-    create = Pg.create conn;
-    update = Pg.update conn;
-    get = Pg.get conn;
-    list = (fun () -> Pg.list conn);
-  }
+  let store =
+    {
+      create = Pg.create conn;
+      update = Pg.update conn;
+      get = Pg.get conn;
+      list = (fun () -> Pg.list conn);
+    }
+  in
+  register_pg store conn;
+  store
 
 type t = {
   store : store;
@@ -56,6 +66,11 @@ type t = {
   mu : Lwt_mutex.t;
   mutable seq : int;
 }
+
+let pg_conn svc =
+  List.find_map
+    (fun (store, conn) -> if store == svc.store then Some conn else None)
+    !pg_stores
 
 (** [macro_loader] supplies the fitted macro model for runs carrying
     [config.stress_macro]. The default (memory store) has no server-side panel
@@ -124,14 +139,24 @@ let run_job svc macro_loader (job : Job.t) run_fn =
     (function
       | Run.Engine_cancelled _ ->
           job.Job.status <- Job.Cancelled;
+          job.Job.rows <- [];
+          job.Job.pnl <- [];
+          job.Job.diagnostics <- [];
+          job.Job.var_limit <- None;
           job.Job.finished <- Some (Unix.gettimeofday ());
           svc.store.update job
       | exn ->
           job.Job.status <- Job.Failed (Printexc.to_string exn);
+          job.Job.rows <- [];
+          job.Job.pnl <- [];
+          job.Job.diagnostics <- [];
+          job.Job.var_limit <- None;
           job.Job.finished <- Some (Unix.gettimeofday ());
           svc.store.update job)
 
-let submit ?runner ?macro_runner ?macro_loader svc ~inputs ~config =
+let submit ?runner ?macro_runner ?macro_loader ?entity_id ?portfolio_id
+    ?portfolio_settings ?(positions_snapshot = []) ?(instruments_snapshot = [])
+    ?input_metadata ?input_hash svc ~inputs ~config =
   let open Lwt.Infix in
   let macro_loader =
     match macro_loader with Some l -> l | None -> svc.macro_loader
@@ -153,6 +178,13 @@ let submit ?runner ?macro_runner ?macro_loader svc ~inputs ~config =
         pnl = [];
         diagnostics = [];
         var_limit = None;
+        entity_id;
+        portfolio_id;
+        portfolio_settings;
+        positions_snapshot;
+        instruments_snapshot;
+        input_metadata;
+        input_hash;
       }
   in
   ignore (flag_of svc id);

@@ -949,10 +949,18 @@ let cfg_config_keys =
     "vol_universe";
   ]
 
-let parse_run_config j =
+let parse_run_config ?(base = default) j =
   match j with
-  | `Null -> Ok default
+  | `Null -> Ok base
   | `Assoc fields ->
+      (* Missing keys inherit [base]; explicit [null] still resets to the
+         module default, preserving RIS-24 partial-config semantics when a
+         portfolio layer supplies a non-default base. *)
+      let base_fields = match to_yojson base with `Assoc fs -> fs | _ -> [] in
+      let fields =
+        fields
+        @ List.filter (fun (k, _) -> not (List.mem_assoc k fields)) base_fields
+      in
       let* () = cfg_check_keys "" cfg_config_keys fields in
       let parse_or key parse default =
         match cfg_get fields key with
@@ -1073,10 +1081,16 @@ let parse_run_config j =
         }
   | _ -> cfg_error "" "expected object"
 
-(** Merge a partial config JSON object over {!default} and validate it.
-    [Error e] carries a path relative to the config object. Reusable by any
-    endpoint or portfolio settings that accept a run configuration. *)
-let of_partial_yojson j =
-  let* config = parse_run_config j in
+(** Parse a partial config JSON object without validating it. Missing fields
+    (and explicit [null] on top-level fields) take their value from [base].
+    [Error e] carries a path relative to the config object. *)
+let parse_partial_yojson ?(base = default) j = parse_run_config ~base j
+
+(** Merge a partial config JSON object over [base] (default {!default}) and
+    validate it. [Error e] carries a path relative to the config object.
+    Reusable by any endpoint or portfolio settings that accept a run
+    configuration. *)
+let of_partial_yojson ?(base = default) j =
+  let* config = parse_run_config ~base j in
   let* () = validate_with_fields config in
   Ok config
