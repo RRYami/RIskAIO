@@ -8,7 +8,8 @@
     - fx: date, currency, rate_to_eur (decimal text)
     - curves: date, curve_id, tenor, tenor_years, zero_rate (float64)
       (legacy bundles used [currency] as the curve key; the JSON bridge
-      accepts both, mapping [currency] → [curve_id])
+      accepts both, mapping [currency] → [curve_id]; bare ISO currency keys
+      are normalised to [SWAP:<ccy>] once at bundle load)
     - vols: instrument_id, atm_vol_30d (float64)
     - spreads: instrument_id, spread (float64)
     - dividends: instrument_id, dividend_yield (float64, as-of snapshot)
@@ -77,7 +78,7 @@ let bundle_of_tuples ~prices ~fx ~curves ~vols ~spreads ~dividends =
       (fun (c : curve_tuple) ->
         {
           Marketdata.date = Calendar.of_string c.date;
-          curve_id = c.curve_id;
+          curve_id = Marketdata.normalise_curve_id c.curve_id;
           tenor = c.tenor;
           tenor_years = c.tenor_years;
           zero_rate = c.zero_rate;

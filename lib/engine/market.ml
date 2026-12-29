@@ -383,12 +383,7 @@ let build_factors (bundle : Marketdata.bundle) ~equity_ids ~fx_ccys ~curve_ccys
     (fun cid ->
       let rows =
         List.filter
-          (fun (r : Marketdata.curve_row) ->
-            r.curve_id = cid
-            ||
-            match String.split_on_char ':' cid with
-            | [ "SWAP"; ccy ] -> r.curve_id = ccy (* legacy currency-keyed bundles *)
-            | _ -> false)
+          (fun (r : Marketdata.curve_row) -> r.curve_id = cid)
           bundle.curves
       in
       let tenors = List.map fst Marketdata.tenors in

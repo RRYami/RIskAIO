@@ -516,11 +516,7 @@ let vol_sigmas (pricer : Pricing.pricer) (factors : Market.factor_set)
                       let grid =
                         Pricing.find_curve_grid pricer.Pricing.state cid
                       in
-                      let cols =
-                        try Market.ir factors cid
-                        with Market.Market_data_error _ ->
-                          Market.ir factors o.Pricing.currency
-                      in
+                      let cols = Market.ir factors cid in
                       let shocked =
                         Array.init (Array.length grid) (fun tt ->
                             grid.(tt) +. (shocks.(r).(cols.(tt)) *. scale))
