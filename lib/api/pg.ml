@@ -7,7 +7,17 @@ open Lwt.Infix
 
 let migrate_sql =
   "CREATE TABLE IF NOT EXISTS risk_runs (id TEXT PRIMARY KEY, status TEXT \
-   NOT NULL, updated DOUBLE PRECISION NOT NULL, payload JSONB NOT NULL)"
+   NOT NULL, updated DOUBLE PRECISION NOT NULL, payload JSONB NOT NULL, \
+   entity_id TEXT, portfolio_id TEXT)"
+
+(* RIS-23: keep pre-existing risk_runs tables consistent with db/runs.sql.
+   The composite FK/CHECK live in db/portfolios.sql because the portfolios
+   table is not created by the API worker startup path. *)
+let migrate_column_sql =
+  [
+    "ALTER TABLE risk_runs ADD COLUMN IF NOT EXISTS entity_id TEXT";
+    "ALTER TABLE risk_runs ADD COLUMN IF NOT EXISTS portfolio_id TEXT";
+  ]
 
 let migrate_index_sql =
   "CREATE INDEX IF NOT EXISTS risk_runs_updated_idx ON risk_runs \
@@ -88,7 +98,7 @@ let migrate (conn : t) =
     (fun sql ->
       let req = Caqti_type.(unit ->. unit) sql in
       fail_wrap (C.exec req ()))
-    stress_ddl
+    (migrate_column_sql @ stress_ddl)
 
 (** Extract the [stress_model] diagnostics object from a run payload, if the
     run carried macro stress. Pure; exported for tests. *)

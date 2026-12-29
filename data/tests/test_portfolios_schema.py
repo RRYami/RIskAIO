@@ -1,0 +1,961 @@
+"""RIS-23 portfolio/entity schema, Demo seed and DB constraint integration tests."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+import psycopg
+import pytest
+from psycopg.types.json import Jsonb
+
+from riskai_data.resources import database_url_from_env
+
+ROOT = Path(__file__).resolve().parents[2]
+FIXTURE_DIR = ROOT / "fixtures" / "demo-v1"
+SEED_SCRIPT = ROOT / "scripts" / "seed_demo.py"
+
+DEMO_NS = uuid.uuid5(uuid.NAMESPACE_URL, "riskai:seed:demo:portfolio-schema:v1")
+DEMO_ENTITY_ID = str(uuid.uuid5(DEMO_NS, "entity:demo"))
+DEMO_PORTFOLIO_ID = str(uuid.uuid5(DEMO_NS, "portfolio:demo"))
+DEMO_SHARE_CLASS_ID = str(uuid.uuid5(DEMO_NS, "share_class:demo:eur"))
+
+MVP_FACTOR_IDS = {
+    "EQ_WORLD",
+    "FX_USD_BASKET",
+    "FX_EUR_BASKET",
+    "EQ_EUROPE",
+    "EQ_US",
+    "EQ_JP",
+    "RATE_USD_LEVEL",
+    "RATE_EUR_LEVEL",
+    "RATE_GBP_LEVEL",
+    "RATE_JPY_LEVEL",
+    "RATE_USD_SLOPE",
+    "RATE_EUR_SLOPE",
+    "RATE_GBP_SLOPE",
+    "RATE_JPY_SLOPE",
+    "RATE_USD_CURV",
+    "RATE_EUR_CURV",
+    "RATE_GBP_CURV",
+    "RATE_JPY_CURV",
+    "CRED_IG",
+    "CRED_HY",
+    "VOL_EQ_VIX",
+    "CMD_OIL",
+}
+
+
+def _db_available() -> bool:
+    try:
+        with psycopg.connect(database_url_from_env(), connect_timeout=3) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        return True
+    except Exception:
+        return False
+
+
+requires_db = pytest.mark.skipif(
+    not _db_available() and os.environ.get("RISKAI_REQUIRE_DB") != "1",
+    reason="TimescaleDB is not reachable",
+)
+
+
+def _env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["DATABASE_URL"] = database_url_from_env()
+    return env
+
+
+def _run_migrations() -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(ROOT / "db" / "migrate.sh")],
+        cwd=ROOT,
+        env=_env(),
+        capture_output=True,
+        text=True,
+    )
+
+
+def _run_seed() -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(SEED_SCRIPT)],
+        cwd=ROOT,
+        env=_env(),
+        capture_output=True,
+        text=True,
+    )
+
+
+def _fixture() -> dict[str, Any]:
+    return {
+        "instruments": json.loads((FIXTURE_DIR / "instruments.json").read_text()),
+        "holdings": json.loads((FIXTURE_DIR / "holdings.json").read_text()),
+        "marketdata": json.loads((FIXTURE_DIR / "marketdata.json").read_text()),
+        "manifest": json.loads((FIXTURE_DIR / "manifest.json").read_text()),
+    }
+
+
+@pytest.fixture(scope="module", autouse=True)
+def migrations_twice() -> Any:
+    if not _db_available():
+        yield None
+        return
+    first = _run_migrations()
+    assert first.returncode == 0, first.stderr + first.stdout
+    second = _run_migrations()
+    assert second.returncode == 0, second.stderr + second.stdout
+    yield None
+
+
+def _snapshot_before_seed() -> dict[str, Any]:
+    with psycopg.connect(database_url_from_env()) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM entities WHERE id = %s", (DEMO_ENTITY_ID,))
+            had_demo = cur.fetchone() is not None
+            cur.execute(
+                "SELECT factor_id FROM factor_definition WHERE spec_version = 'v2'"
+            )
+            had_factor_defs = {row[0] for row in cur.fetchall()}
+            cur.execute(
+                "SELECT count(*) FROM factor_observations "
+                "WHERE spec_version = 'v2' AND data_vintage = 'synthetic-v1'"
+            )
+            had_obs = cur.fetchone()[0] > 0
+            cur.execute("SELECT 1 FROM hierarchy_version WHERE version_id = 'H1'")
+            had_h1 = cur.fetchone() is not None
+    return {
+        "had_demo": had_demo,
+        "had_factor_defs": had_factor_defs,
+        "had_obs": had_obs,
+        "had_h1": had_h1,
+    }
+
+
+def _cleanup_seed(before: dict[str, Any]) -> None:
+    if before["had_demo"] or not FIXTURE_DIR.exists():
+        return
+    fixture = _fixture()
+    instrument_ids = [i["instrument_id"] for i in fixture["instruments"]]
+    dates = sorted({p["date"] for p in fixture["marketdata"]["prices"]})
+    first_date, last_date = dates[0], dates[-1]
+    curve_ids = sorted({c["curve_id"] for c in fixture["marketdata"]["curves"]})
+    fx_ccys = sorted({r["currency"] for r in fixture["marketdata"]["fx"]})
+    with psycopg.connect(database_url_from_env()) as conn:
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM entities WHERE id = %s", (DEMO_ENTITY_ID,))
+            cur.execute(
+                "DELETE FROM instruments WHERE entity_id IS NULL "
+                "AND instrument_id = ANY(%s)",
+                (instrument_ids,),
+            )
+            cur.execute(
+                "DELETE FROM market_prices WHERE instrument_id = ANY(%s) "
+                "AND date BETWEEN %s AND %s",
+                (instrument_ids, first_date, last_date),
+            )
+            cur.execute(
+                "DELETE FROM market_fx WHERE currency = ANY(%s) "
+                "AND date BETWEEN %s AND %s",
+                (fx_ccys, first_date, last_date),
+            )
+            cur.execute(
+                "DELETE FROM market_curves WHERE curve_id = ANY(%s) "
+                "AND date BETWEEN %s AND %s",
+                (curve_ids, first_date, last_date),
+            )
+            cur.execute(
+                "DELETE FROM market_vols WHERE instrument_id = ANY(%s)",
+                (instrument_ids,),
+            )
+            cur.execute(
+                "DELETE FROM market_spreads WHERE instrument_id = ANY(%s)",
+                (instrument_ids,),
+            )
+            cur.execute(
+                "DELETE FROM market_dividends WHERE instrument_id = ANY(%s)",
+                (instrument_ids,),
+            )
+            if not before["had_obs"]:
+                cur.execute(
+                    "DELETE FROM factor_observations "
+                    "WHERE factor_id = ANY(%s) AND spec_version = 'v2' "
+                    "AND data_vintage = 'synthetic-v1'",
+                    (sorted(MVP_FACTOR_IDS),),
+                )
+            new_defs = sorted(MVP_FACTOR_IDS - before["had_factor_defs"])
+            if new_defs:
+                cur.execute(
+                    "DELETE FROM factor_definition "
+                    "WHERE factor_id = ANY(%s) AND spec_version = 'v2'",
+                    (new_defs,),
+                )
+            if not before["had_h1"]:
+                cur.execute(
+                    "DELETE FROM hierarchy_version WHERE version_id = 'H1'"
+                )
+        conn.commit()
+
+
+@pytest.fixture(scope="module")
+def seeded() -> Any:
+    if not _db_available():
+        yield None
+        return
+    before = _snapshot_before_seed()
+    result = _run_seed()
+    assert result.returncode == 0, result.stderr + result.stdout
+    yield {"before": before, "fixture": _fixture(), "first": result}
+    _cleanup_seed(before)
+
+
+@requires_db
+def test_migrations_apply_twice_and_risk_runs_shape() -> None:
+    with psycopg.connect(database_url_from_env()) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT table_name FROM information_schema.tables
+                WHERE table_schema = 'public'
+                AND table_name IN (
+                    'entities', 'portfolios', 'share_classes',
+                    'portfolio_positions', 'instruments'
+                )
+                ORDER BY table_name
+                """
+            )
+            assert [row[0] for row in cur.fetchall()] == [
+                "entities",
+                "instruments",
+                "portfolio_positions",
+                "portfolios",
+                "share_classes",
+            ]
+            cur.execute(
+                """
+                SELECT column_name, data_type, is_nullable
+                FROM information_schema.columns
+                WHERE table_schema = 'public' AND table_name = 'risk_runs'
+                AND column_name IN ('entity_id', 'portfolio_id')
+                ORDER BY column_name
+                """
+            )
+            assert cur.fetchall() == [
+                ("entity_id", "text", "YES"),
+                ("portfolio_id", "text", "YES"),
+            ]
+
+
+@requires_db
+def test_seed_creates_demo_portfolio_market_data_and_factors(seeded: Any) -> None:
+    fixture = seeded["fixture"]
+    manifest = fixture["manifest"]
+    marketdata = fixture["marketdata"]
+    holdings = fixture["holdings"]
+    instruments = fixture["instruments"]
+    instrument_ids = [i["instrument_id"] for i in instruments]
+    dates = sorted({p["date"] for p in marketdata["prices"]})
+    first_date, last_date = dates[0], dates[-1]
+
+    assert manifest["as_of"] == "2026-09-22"
+    assert len(holdings) == 16
+    assert len(instruments) == 16
+    assert len(marketdata["prices"]) == 4800
+    assert len(marketdata["fx"]) == 900
+    assert len(marketdata["curves"]) == 25200  # 7 Gold curves * 300 days * 12 tenors
+    assert len(marketdata["vols"]) == 10
+    assert len(marketdata["spreads"]) == 2
+    assert len(marketdata["dividends"]) == 10
+    curve_ids = sorted({c["curve_id"] for c in marketdata["curves"]})
+    assert "GOV:EA:EUR" in curve_ids
+    assert "GOV:EA_AAA:EUR" in curve_ids
+    assert not any(c.startswith("SWAP:") for c in curve_ids)
+    assert "GOV:DE:EUR" not in curve_ids
+
+    with psycopg.connect(database_url_from_env()) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT count(*), min(name) FROM entities WHERE id = %s",
+                (DEMO_ENTITY_ID,),
+            )
+            assert cur.fetchone() == (1, "Demo")
+
+            cur.execute(
+                """
+                SELECT name, strategy, base_currency, domicile, var_horizons,
+                       confidence, horizon_method, var_limit, run_config, version,
+                       archived_at
+                FROM portfolios WHERE id = %s AND entity_id = %s
+                """,
+                (DEMO_PORTFOLIO_ID, DEMO_ENTITY_ID),
+            )
+            row = cur.fetchone()
+            assert row is not None
+            (
+                name,
+                strategy,
+                base_ccy,
+                domicile,
+                var_horizons,
+                confidence,
+                horizon_method,
+                var_limit,
+                run_config,
+                version,
+                archived_at,
+            ) = row
+            assert name == "Demo"
+            assert strategy == "Multi-asset"
+            assert base_ccy == "EUR"
+            assert domicile == "LU"
+            assert var_horizons == [1, 20]
+            assert confidence == pytest.approx(0.99)
+            assert horizon_method == "sqrt_h"
+            assert var_limit == {
+                "type": "pct_nav",
+                "value": "0.05",
+                "horizon_days": 20,
+                "confidence": 0.99,
+            }
+            assert version == 1
+            assert archived_at is None
+            scenarios = run_config["stress_macro"]
+            assert len(scenarios) == 1
+            assert scenarios[0]["kind"] == "hypothetical"
+            assert scenarios[0]["horizon_days"] == 1
+            assert scenarios[0]["window"] is None
+            assert {s["factor_id"] for s in scenarios[0]["shocks"]} <= set(
+                sorted(MVP_FACTOR_IDS)
+            )
+
+            cur.execute(
+                """
+                SELECT code, name, currency, distribution_policy, hedged
+                FROM share_classes WHERE portfolio_id = %s
+                """,
+                (DEMO_PORTFOLIO_ID,),
+            )
+            sc_rows = cur.fetchall()
+            assert len(sc_rows) == 1
+            assert sc_rows[0][2] == "EUR"
+            assert sc_rows[0][3] in ("accumulating", "distributing")
+            assert sc_rows[0][4] is False
+
+            cur.execute(
+                """
+                SELECT instrument_id, quantity::text, market_value_local::text,
+                       currency, price::text, raw_identifier, raw_identifier_type,
+                       as_of::text
+                FROM portfolio_positions WHERE portfolio_id = %s
+                """,
+                (DEMO_PORTFOLIO_ID,),
+            )
+            pos_rows = cur.fetchall()
+            assert len(pos_rows) == 16
+            assert all(row[7] == "2026-09-22" for row in pos_rows)
+            holdings_by_id = {h["instrument_id"]: h for h in holdings}
+            for (
+                instrument_id,
+                quantity,
+                market_value_local,
+                currency,
+                price,
+                raw_identifier,
+                raw_identifier_type,
+                _as_of,
+            ) in pos_rows:
+                holding = holdings_by_id[instrument_id]
+                assert quantity == holding["quantity"]
+                assert market_value_local == holding["market_value_local"]
+                assert currency == holding["currency"]
+                assert price == holding["price"]
+                assert raw_identifier == holding["raw_identifier"]
+                assert raw_identifier_type == holding["raw_identifier_type"]
+
+            cur.execute(
+                """
+                SELECT instrument_id, type, currency, terms, overlay,
+                       base_instrument_id, identifiers
+                FROM instruments
+                WHERE entity_id IS NULL AND instrument_id = ANY(%s)
+                """,
+                (instrument_ids,),
+            )
+            inst_rows = cur.fetchall()
+            assert len(inst_rows) == 16
+            fixtures_by_id = {i["instrument_id"]: i for i in instruments}
+            for iid, inst_type, ccy, terms, overlay, base_id, identifiers in inst_rows:
+                source = fixtures_by_id[iid]
+                assert inst_type == source["type"]
+                assert ccy == source["currency"]
+                assert terms == source["terms"]
+                assert overlay == source["overlay"]
+                assert base_id == source["base_instrument_id"]
+                assert identifiers == source["identifiers"]
+
+            cur.execute(
+                "SELECT count(*) FROM market_prices "
+                "WHERE instrument_id = ANY(%s) AND date BETWEEN %s AND %s",
+                (instrument_ids, first_date, last_date),
+            )
+            assert cur.fetchone()[0] == 4800
+            cur.execute(
+                "SELECT count(*) FROM market_fx "
+                "WHERE currency = ANY(%s) AND date BETWEEN %s AND %s",
+                (sorted({r["currency"] for r in marketdata["fx"]}), first_date, last_date),
+            )
+            assert cur.fetchone()[0] == 900
+            cur.execute(
+                "SELECT count(*) FROM market_curves "
+                "WHERE curve_id = ANY(%s) AND date BETWEEN %s AND %s",
+                (curve_ids, first_date, last_date),
+            )
+            assert cur.fetchone()[0] == 25200
+            cur.execute(
+                "SELECT count(*) FROM market_vols WHERE instrument_id = ANY(%s)",
+                (instrument_ids,),
+            )
+            assert cur.fetchone()[0] == 10
+            cur.execute(
+                "SELECT count(*) FROM market_spreads WHERE instrument_id = ANY(%s)",
+                (instrument_ids,),
+            )
+            assert cur.fetchone()[0] == 2
+            cur.execute(
+                "SELECT count(*) FROM market_dividends WHERE instrument_id = ANY(%s)",
+                (instrument_ids,),
+            )
+            assert cur.fetchone()[0] == 10
+
+            cur.execute(
+                "SELECT DISTINCT curve_id FROM market_curves "
+                "WHERE date BETWEEN %s AND %s ORDER BY curve_id",
+                (first_date, last_date),
+            )
+            seeded_curve_ids = [row[0] for row in cur.fetchall()]
+            assert "GOV:EA:EUR" in seeded_curve_ids
+            assert "GOV:EA_AAA:EUR" in seeded_curve_ids
+            assert not any(c.startswith("SWAP:") for c in seeded_curve_ids)
+
+            # Exact NUMERIC text round-trip on market money columns.
+            cur.execute(
+                "SELECT instrument_id, date::text, close::text, currency "
+                "FROM market_prices WHERE instrument_id = ANY(%s) "
+                "AND date = %s",
+                (instrument_ids, manifest["as_of"]),
+            )
+            prices_on_asof = cur.fetchall()
+            expected_asof = {
+                p["instrument_id"]: p
+                for p in marketdata["prices"]
+                if p["date"] == manifest["as_of"]
+            }
+            assert len(prices_on_asof) == 16
+            for iid, date_text, close_text, ccy in prices_on_asof:
+                assert date_text == manifest["as_of"]
+                assert ccy == expected_asof[iid]["currency"]
+                assert close_text == expected_asof[iid]["close"]
+            cur.execute(
+                "SELECT date::text, currency, rate_to_eur::text FROM market_fx "
+                "WHERE currency = 'USD' AND date = %s",
+                (manifest["as_of"],),
+            )
+            fx_row = cur.fetchone()
+            expected_fx = next(
+                r
+                for r in marketdata["fx"]
+                if r["currency"] == "USD" and r["date"] == manifest["as_of"]
+            )
+            assert fx_row == (
+                expected_fx["date"],
+                expected_fx["currency"],
+                expected_fx["rate_to_eur"],
+            )
+
+            cur.execute(
+                "SELECT factor_id FROM factor_definition WHERE spec_version = 'v2'"
+            )
+            assert {row[0] for row in cur.fetchall()} >= MVP_FACTOR_IDS
+            cur.execute(
+                """
+                SELECT factor_id, count(*), count(ret)
+                FROM v_factor_observations
+                WHERE spec_version = 'v2' AND data_vintage = 'synthetic-v1'
+                GROUP BY factor_id
+                """
+            )
+            persisted = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
+            assert set(persisted) >= MVP_FACTOR_IDS
+            for fid in MVP_FACTOR_IDS:
+                rows_count, ret_count = persisted[fid]
+                assert rows_count > 500
+                assert ret_count == rows_count
+            cur.execute(
+                "SELECT count(*) FROM hierarchy_version WHERE version_id = 'H1'"
+            )
+            assert cur.fetchone()[0] == 1
+
+
+@requires_db
+def test_reseed_preserves_user_edits_and_reports_market_conflicts(seeded: Any) -> None:
+    fixture = seeded["fixture"]
+    instrument_ids = [i["instrument_id"] for i in fixture["instruments"]]
+    dates = sorted({p["date"] for p in fixture["marketdata"]["prices"]})
+    first_date, last_date = dates[0], dates[-1]
+
+    with psycopg.connect(database_url_from_env()) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT name FROM entities WHERE id = %s", (DEMO_ENTITY_ID,)
+            )
+            original_entity_name = cur.fetchone()[0]
+            cur.execute(
+                "SELECT strategy FROM portfolios WHERE id = %s",
+                (DEMO_PORTFOLIO_ID,),
+            )
+            original_strategy = cur.fetchone()[0]
+            cur.execute(
+                "SELECT name FROM share_classes WHERE id = %s",
+                (DEMO_SHARE_CLASS_ID,),
+            )
+            original_sc_name = cur.fetchone()[0]
+            cur.execute(
+                "SELECT id, quantity::text FROM portfolio_positions "
+                "WHERE portfolio_id = %s ORDER BY instrument_id LIMIT 1",
+                (DEMO_PORTFOLIO_ID,),
+            )
+            edited_pos_id, original_quantity = cur.fetchone()
+            cur.execute(
+                "SELECT instrument_id, terms FROM instruments "
+                "WHERE entity_id IS NULL AND instrument_id = ANY(%s) "
+                "AND terms ? 'issuer' ORDER BY instrument_id LIMIT 1",
+                (instrument_ids,),
+            )
+            edited_inst_id, original_terms = cur.fetchone()
+            cur.execute(
+                "SELECT instrument_id, atm_vol_30d FROM market_vols "
+                "WHERE instrument_id = ANY(%s) ORDER BY instrument_id LIMIT 1",
+                (instrument_ids,),
+            )
+            edited_vol_id, original_vol = cur.fetchone()
+
+            cur.execute(
+                "UPDATE entities SET name = 'Demo Edited' WHERE id = %s",
+                (DEMO_ENTITY_ID,),
+            )
+            cur.execute(
+                "UPDATE portfolios SET strategy = 'Edited strategy' WHERE id = %s",
+                (DEMO_PORTFOLIO_ID,),
+            )
+            cur.execute(
+                "UPDATE share_classes SET name = 'Edited share class' WHERE id = %s",
+                (DEMO_SHARE_CLASS_ID,),
+            )
+            cur.execute(
+                "UPDATE portfolio_positions SET quantity = quantity + 1 WHERE id = %s",
+                (edited_pos_id,),
+            )
+            edited_terms = dict(original_terms)
+            edited_terms["issuer"] = "Edited issuer"
+            cur.execute(
+                "UPDATE instruments SET terms = %s WHERE instrument_id = %s "
+                "AND entity_id IS NULL",
+                (Jsonb(edited_terms), edited_inst_id),
+            )
+            # Conflicting existing market data must not be overwritten.
+            cur.execute(
+                "UPDATE market_vols SET atm_vol_30d = 0.424242 "
+                "WHERE instrument_id = %s",
+                (edited_vol_id,),
+            )
+        conn.commit()
+
+    second = _run_seed()
+    assert second.returncode == 0, second.stderr + second.stdout
+    combined = second.stdout + second.stderr
+    assert "WARNING" in second.stderr
+    assert "market_vols" in combined
+
+    try:
+        with psycopg.connect(database_url_from_env()) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT name FROM entities WHERE id = %s", (DEMO_ENTITY_ID,)
+                )
+                assert cur.fetchone()[0] == "Demo Edited"
+                cur.execute(
+                    "SELECT strategy FROM portfolios WHERE id = %s",
+                    (DEMO_PORTFOLIO_ID,),
+                )
+                assert cur.fetchone()[0] == "Edited strategy"
+                cur.execute(
+                    "SELECT name FROM share_classes WHERE id = %s",
+                    (DEMO_SHARE_CLASS_ID,),
+                )
+                assert cur.fetchone()[0] == "Edited share class"
+                cur.execute(
+                    "SELECT quantity::text FROM portfolio_positions WHERE id = %s",
+                    (edited_pos_id,),
+                )
+                assert cur.fetchone()[0] != original_quantity
+                cur.execute(
+                    "SELECT terms->>'issuer' FROM instruments "
+                    "WHERE instrument_id = %s AND entity_id IS NULL",
+                    (edited_inst_id,),
+                )
+                assert cur.fetchone()[0] == "Edited issuer"
+                cur.execute(
+                    "SELECT atm_vol_30d FROM market_vols WHERE instrument_id = %s",
+                    (edited_vol_id,),
+                )
+                assert cur.fetchone()[0] == pytest.approx(0.424242)
+
+                # No duplicate rows after the second seed.
+                for table, key_col, key_val, expected in [
+                    ("entities", "id", DEMO_ENTITY_ID, 1),
+                    ("portfolios", "id", DEMO_PORTFOLIO_ID, 1),
+                    ("share_classes", "id", DEMO_SHARE_CLASS_ID, 1),
+                ]:
+                    cur.execute(
+                        f"SELECT count(*) FROM {table} WHERE {key_col} = %s",
+                        (key_val,),
+                    )
+                    assert cur.fetchone()[0] == expected
+                cur.execute(
+                    "SELECT count(*) FROM portfolio_positions WHERE portfolio_id = %s",
+                    (DEMO_PORTFOLIO_ID,),
+                )
+                assert cur.fetchone()[0] == 16
+                cur.execute(
+                    "SELECT count(*) FROM instruments WHERE entity_id IS NULL "
+                    "AND instrument_id = ANY(%s)",
+                    (instrument_ids,),
+                )
+                assert cur.fetchone()[0] == 16
+                cur.execute(
+                    "SELECT count(*) FROM market_prices WHERE instrument_id = ANY(%s) "
+                    "AND date BETWEEN %s AND %s",
+                    (instrument_ids, first_date, last_date),
+                )
+                assert cur.fetchone()[0] == 4800
+                cur.execute(
+                    "SELECT count(*) FROM market_curves WHERE date BETWEEN %s AND %s",
+                    (first_date, last_date),
+                )
+                assert cur.fetchone()[0] == 25200
+    finally:
+        # Restore the canonical Demo rows for any later test/verification.
+        with psycopg.connect(database_url_from_env()) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE entities SET name = %s WHERE id = %s",
+                    (original_entity_name, DEMO_ENTITY_ID),
+                )
+                cur.execute(
+                    "UPDATE portfolios SET strategy = %s WHERE id = %s",
+                    (original_strategy, DEMO_PORTFOLIO_ID),
+                )
+                cur.execute(
+                    "UPDATE share_classes SET name = %s WHERE id = %s",
+                    (original_sc_name, DEMO_SHARE_CLASS_ID),
+                )
+                cur.execute(
+                    "UPDATE portfolio_positions SET quantity = %s::numeric WHERE id = %s",
+                    (original_quantity, edited_pos_id),
+                )
+                cur.execute(
+                    "UPDATE instruments SET terms = %s WHERE instrument_id = %s "
+                    "AND entity_id IS NULL",
+                    (Jsonb(original_terms), edited_inst_id),
+                )
+                cur.execute(
+                    "UPDATE market_vols SET atm_vol_30d = %s WHERE instrument_id = %s",
+                    (original_vol, edited_vol_id),
+                )
+            conn.commit()
+
+
+@requires_db
+def test_second_demo_style_client_uses_same_tables() -> None:
+    suffix = uuid.uuid4().hex[:8]
+    entity_id = str(uuid.uuid4())
+    portfolio_id = str(uuid.uuid4())
+    sc_id = str(uuid.uuid4())
+    pos_id = str(uuid.uuid4())
+    inst_id = f"CLIENT-{suffix}"
+    run_id = f"RIS23-SECOND-{suffix}"
+    conn = psycopg.connect(database_url_from_env())
+    try:
+        conn.execute("SELECT 1")
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO entities (id, name) VALUES (%s, %s)",
+                (entity_id, f"Client {suffix}"),
+            )
+            cur.execute(
+                """
+                INSERT INTO portfolios
+                  (id, entity_id, name, strategy, base_currency, domicile,
+                   var_horizons, confidence, horizon_method, var_limit, run_config)
+                VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb, %s::jsonb)
+                """,
+                (
+                    portfolio_id,
+                    entity_id,
+                    f"Client portfolio {suffix}",
+                    "Multi-asset",
+                    "USD",
+                    "US",
+                    json.dumps([1, 5]),
+                    0.975,
+                    "overlapping",
+                    json.dumps(
+                        {
+                            "type": "amount",
+                            "value": 1000000,
+                            "horizon_days": 5,
+                            "confidence": 0.975,
+                        }
+                    ),
+                    json.dumps({}),
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO share_classes
+                  (id, entity_id, portfolio_id, code, name, currency,
+                   distribution_policy, hedged)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                (
+                    sc_id,
+                    entity_id,
+                    portfolio_id,
+                    "A",
+                    "Class A",
+                    "USD",
+                    "distributing",
+                    True,
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO instruments
+                  (instrument_id, entity_id, type, currency, terms, identifiers)
+                VALUES (%s, %s, %s, %s, %s::jsonb, %s::jsonb)
+                """,
+                (
+                    inst_id,
+                    entity_id,
+                    "EQUITY",
+                    "USD",
+                    json.dumps({"issuer": "Client private issuer"}),
+                    json.dumps([{"scheme": "TICKER", "value": "PRIV"}]),
+                ),
+            )
+            cur.execute(
+                """
+                INSERT INTO portfolio_positions
+                  (id, entity_id, portfolio_id, share_class_id, as_of,
+                   instrument_id, quantity, market_value_local, currency, price)
+                VALUES (%s, %s, %s, %s, DATE '2026-09-22', %s, 10, 1234.56, 'USD', 123.456)
+                """,
+                (pos_id, entity_id, portfolio_id, sc_id, inst_id),
+            )
+            cur.execute(
+                """
+                INSERT INTO risk_runs (id, status, updated, payload, entity_id, portfolio_id)
+                VALUES (%s, 'done', 1.0, '{}'::jsonb, %s, %s)
+                """,
+                (run_id, entity_id, portfolio_id),
+            )
+            cur.execute(
+                "SELECT (SELECT count(*) FROM portfolios WHERE entity_id = %s), "
+                "(SELECT count(*) FROM share_classes WHERE portfolio_id = %s), "
+                "(SELECT count(*) FROM portfolio_positions WHERE portfolio_id = %s), "
+                "(SELECT count(*) FROM instruments WHERE entity_id = %s)",
+                (entity_id, portfolio_id, portfolio_id, entity_id),
+            )
+            assert cur.fetchone() == (1, 1, 1, 1)
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+@requires_db
+def test_database_constraints_reject_bad_or_cross_entity_rows() -> None:
+    suffix = uuid.uuid4().hex[:8]
+    entity_a = str(uuid.uuid4())
+    entity_b = str(uuid.uuid4())
+    portfolio_a = str(uuid.uuid4())
+    conn = psycopg.connect(database_url_from_env())
+    try:
+        conn.execute("SELECT 1")  # open outer transaction (rolled back at end)
+        conn.execute(
+            "INSERT INTO entities (id, name) VALUES (%s, %s), (%s, %s)",
+            (entity_a, f"Entity A {suffix}", entity_b, f"Entity B {suffix}"),
+        )
+        conn.execute(
+            """
+            INSERT INTO portfolios
+              (id, entity_id, name, strategy, base_currency, domicile,
+               var_horizons, confidence, horizon_method, var_limit, run_config)
+            VALUES (%s, %s, 'P-A', '', 'EUR', '', '[1,20]'::jsonb, 0.99,
+                    'sqrt_h', NULL, '{}'::jsonb)
+            """,
+            (portfolio_a, entity_a),
+        )
+
+        # Cross-entity children are rejected by composite foreign keys.
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO share_classes
+                      (entity_id, portfolio_id, code, name, currency,
+                       distribution_policy)
+                    VALUES (%s, %s, 'X', 'Cross', 'EUR', 'accumulating')
+                    """,
+                    (entity_b, portfolio_a),
+                )
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO portfolio_positions
+                      (entity_id, portfolio_id, as_of, instrument_id,
+                       quantity, market_value_local, currency)
+                    VALUES (%s, %s, DATE '2026-09-22', 'X', 1, 1, 'EUR')
+                    """,
+                    (entity_b, portfolio_a),
+                )
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO risk_runs
+                      (id, status, updated, payload, entity_id, portfolio_id)
+                    VALUES (%s, 'done', 1.0, '{}'::jsonb, %s, %s)
+                    """,
+                    (f"RUN-CROSS-{suffix}", entity_b, portfolio_a),
+                )
+
+        # A run must set both links or neither.
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO risk_runs
+                      (id, status, updated, payload, entity_id, portfolio_id)
+                    VALUES (%s, 'done', 1.0, '{}'::jsonb, %s, NULL)
+                    """,
+                    (f"RUN-HALF-A-{suffix}", entity_a),
+                )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO risk_runs
+                      (id, status, updated, payload, entity_id, portfolio_id)
+                    VALUES (%s, 'done', 1.0, '{}'::jsonb, NULL, %s)
+                    """,
+                    (f"RUN-HALF-B-{suffix}", portfolio_a),
+                )
+
+        # Legacy run rows with both links NULL stay readable.
+        legacy_id = f"RUN-LEGACY-{suffix}"
+        conn.execute(
+            """
+            INSERT INTO risk_runs (id, status, updated, payload, entity_id, portfolio_id)
+            VALUES (%s, 'done', 1.0, '{"legacy":true}'::jsonb, NULL, NULL)
+            """,
+            (legacy_id,),
+        )
+        row = conn.execute(
+            "SELECT payload->>'legacy' FROM risk_runs WHERE id = %s", (legacy_id,)
+        ).fetchone()
+        assert row == ("true",)
+
+        # Invalid horizons are rejected (empty, non-positive, non-integer, string).
+        for bad_horizons in ("[]", "[0]", "[-1]", "[1.5]", '["1"]', "[1, 0]"):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                with conn.transaction():
+                    conn.execute(
+                        """
+                        INSERT INTO portfolios
+                          (entity_id, name, base_currency, var_horizons,
+                           confidence, horizon_method)
+                        VALUES (%s, 'bad-horizon', 'EUR', %s::jsonb, 0.99, 'sqrt_h')
+                        """,
+                        (entity_a, bad_horizons),
+                    )
+
+        # Unknown / malformed currencies are rejected.
+        for bad_currency in ("ZZZ", "eur", "EURO", "12X"):
+            with pytest.raises(psycopg.errors.CheckViolation):
+                with conn.transaction():
+                    conn.execute(
+                        """
+                        INSERT INTO portfolios
+                          (entity_id, name, base_currency, var_horizons,
+                           confidence, horizon_method)
+                        VALUES (%s, 'bad-ccy', %s, '[1]'::jsonb, 0.99, 'sqrt_h')
+                        """,
+                        (entity_a, bad_currency),
+                    )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO share_classes
+                      (entity_id, portfolio_id, code, name, currency,
+                       distribution_policy)
+                    VALUES (%s, %s, 'BAD', 'Bad ccy', 'ZZZ', 'accumulating')
+                    """,
+                    (entity_a, portfolio_a),
+                )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO instruments
+                      (instrument_id, entity_id, type, currency)
+                    VALUES ('BAD-CCY', %s, 'EQUITY', 'ZZZ')
+                    """,
+                    (entity_a,),
+                )
+
+        # Invalid VaR limit shape is rejected; distribution policy is closed.
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO portfolios
+                      (entity_id, name, base_currency, var_horizons,
+                       confidence, horizon_method, var_limit)
+                    VALUES (%s, 'bad-limit', 'EUR', '[1]'::jsonb, 0.99,
+                            'sqrt_h', '{"type":"bogus"}'::jsonb)
+                    """,
+                    (entity_a,),
+                )
+        with pytest.raises(psycopg.errors.CheckViolation):
+            with conn.transaction():
+                conn.execute(
+                    """
+                    INSERT INTO share_classes
+                      (entity_id, portfolio_id, code, name, currency,
+                       distribution_policy)
+                    VALUES (%s, %s, 'BAD', 'Bad policy', 'EUR', 'bogus')
+                    """,
+                    (entity_a, portfolio_a),
+                )
+    finally:
+        conn.rollback()
+        conn.close()
