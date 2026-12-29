@@ -918,7 +918,7 @@ def test_database_constraints_reject_bad_or_cross_entity_rows() -> None:
         assert row == ("true",)
 
         # Invalid horizons are rejected (empty, non-positive, non-integer,
-        # string, duplicate, and non-integer number encoding).
+        # string, duplicate, non-integer number encoding, or above 3650 days).
         for bad_horizons in (
             "[]",
             "[0]",
@@ -929,6 +929,9 @@ def test_database_constraints_reject_bad_or_cross_entity_rows() -> None:
             "[1, 1]",
             "[1.0]",
             "[1, 20, 20]",
+            "[3651]",
+            "[1, 3651]",
+            "[999999999999999999999]",
         ):
             with pytest.raises(psycopg.errors.CheckViolation):
                 with conn.transaction():
@@ -1074,11 +1077,23 @@ def test_var_limit_and_horizon_constraints() -> None:
             limit_json(horizon_days=0),
             limit_json(horizon_days=1.5),
             limit_json(horizon_days="20"),
+            limit_json(horizon_days=3651),
+            limit_json(horizon_days=999999999999999999999),
             limit_json(confidence=0.5),
             limit_json(confidence=1.0),
             limit_json(horizon_days=5),
             limit_json(confidence=0.95),
             json.dumps({"type": "bogus"}),
+            # Tiny / underflowing / denormal values reject in both encodings.
+            '{"type":"pct_nav","value":1e-400,"horizon_days":20,"confidence":0.99}',
+            '{"type":"pct_nav","value":"1e-400","horizon_days":20,"confidence":0.99}',
+            '{"type":"pct_nav","value":5e-324,"horizon_days":20,"confidence":0.99}',
+            '{"type":"pct_nav","value":"5e-324","horizon_days":20,"confidence":0.99}',
+            # Just below the 1e-6 floor, number and decimal-string encodings.
+            '{"type":"pct_nav","value":0.000000999999999,'
+            '"horizon_days":20,"confidence":0.99}',
+            '{"type":"pct_nav","value":"0.000000999999999",'
+            '"horizon_days":20,"confidence":0.99}',
         ]
         for bad_limit in bad_limits:
             with pytest.raises(psycopg.errors.CheckViolation):
@@ -1105,6 +1120,18 @@ def test_var_limit_and_horizon_constraints() -> None:
             "SELECT var_horizons FROM portfolios WHERE id = %s", (exp_id,)
         ).fetchone()
         assert exp_horizons == ([100],)
+
+        # Boundary values accepted: 3650-day ceiling and 1e-6 value floor.
+        boundary_number = (
+            '{"type":"pct_nav","value":0.000001,'
+            '"horizon_days":3650,"confidence":0.99}'
+        )
+        boundary_string = (
+            '{"type":"pct_nav","value":"0.000001",'
+            '"horizon_days":3650,"confidence":0.99}'
+        )
+        insert_portfolio("[3650]", 0.99, boundary_number)
+        insert_portfolio("[3650]", 0.99, boundary_string)
 
         # Cross-column rule is enforced on UPDATE paths too.
         held_id = insert_portfolio("[1, 20]", 0.99, json.dumps(valid_limit))
@@ -1253,3 +1280,240 @@ def test_position_instrument_scope_constraints() -> None:
     finally:
         conn.rollback()
         conn.close()
+
+
+@requires_db
+def test_position_instrument_locking_prevents_concurrent_races() -> None:
+    suffix = uuid.uuid4().hex[:8]
+    entity_a = str(uuid.uuid4())
+    entity_b = str(uuid.uuid4())
+    portfolio_a = str(uuid.uuid4())
+    shared_delete = f"LOCK-DEL-{suffix}"
+    shared_move = f"LOCK-MOVE-{suffix}"
+    insert_del = f"LOCK-INS-DEL-{suffix}"
+    insert_move = f"LOCK-INS-MOVE-{suffix}"
+    instrument_ids = [shared_delete, shared_move, insert_del, insert_move]
+
+    setup = psycopg.connect(database_url_from_env())
+    try:
+        with setup.transaction():
+            setup.execute(
+                "INSERT INTO entities (id, name) VALUES (%s, %s), (%s, %s)",
+                (entity_a, f"Lock A {suffix}", entity_b, f"Lock B {suffix}"),
+            )
+            setup.execute(
+                """
+                INSERT INTO portfolios
+                  (id, entity_id, name, base_currency, var_horizons,
+                   confidence, horizon_method, var_limit)
+                VALUES (%s, %s, 'Lock P-A', 'USD', '[1]'::jsonb, 0.99,
+                        'sqrt_h', NULL)
+                """,
+                (portfolio_a, entity_a),
+            )
+            for instrument_id in instrument_ids:
+                setup.execute(
+                    """
+                    INSERT INTO instruments (instrument_id, entity_id, type, currency)
+                    VALUES (%s, NULL, 'EQUITY', 'USD')
+                    """,
+                    (instrument_id,),
+                )
+    finally:
+        setup.close()
+
+    def insert_position(conn: psycopg.Connection, instrument_id: str) -> None:
+        conn.execute(
+            """
+            INSERT INTO portfolio_positions
+              (id, entity_id, portfolio_id, as_of, instrument_id,
+               quantity, market_value_local, currency)
+            VALUES (%s, %s, %s, DATE '2026-09-22', %s, 1, 1, 'USD')
+            """,
+            (str(uuid.uuid4()), entity_a, portfolio_a, instrument_id),
+        )
+
+    conn1 = psycopg.connect(database_url_from_env())
+    conn2 = psycopg.connect(database_url_from_env())
+    try:
+        # Position insert holds FOR SHARE; concurrent delete/move must wait.
+        conn1.execute("SET lock_timeout = '5s'")
+        insert_position(conn1, shared_delete)
+        conn2.execute("SET lock_timeout = '250ms'")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            conn2.execute(
+                "DELETE FROM instruments WHERE instrument_id = %s "
+                "AND entity_id IS NULL",
+                (shared_delete,),
+            )
+        conn2.rollback()
+        conn1.commit()
+        conn2.execute("SET lock_timeout = '2s'")
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            conn2.execute(
+                "DELETE FROM instruments WHERE instrument_id = %s "
+                "AND entity_id IS NULL",
+                (shared_delete,),
+            )
+        conn2.rollback()
+
+        insert_position(conn1, shared_move)
+        conn2.execute("SET lock_timeout = '250ms'")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            conn2.execute(
+                "UPDATE instruments SET entity_id = %s WHERE instrument_id = %s "
+                "AND entity_id IS NULL",
+                (entity_b, shared_move),
+            )
+        conn2.rollback()
+        conn1.commit()
+        conn2.execute("SET lock_timeout = '2s'")
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            conn2.execute(
+                "UPDATE instruments SET entity_id = %s WHERE instrument_id = %s "
+                "AND entity_id IS NULL",
+                (entity_b, shared_move),
+            )
+        conn2.rollback()
+
+        # Instrument delete/move holds the row lock; concurrent insert waits.
+        conn1.execute(
+            "DELETE FROM instruments WHERE instrument_id = %s AND entity_id IS NULL",
+            (insert_del,),
+        )
+        conn2.execute("SET lock_timeout = '250ms'")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            insert_position(conn2, insert_del)
+        conn2.rollback()
+        conn1.commit()
+        conn2.execute("SET lock_timeout = '2s'")
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            insert_position(conn2, insert_del)
+        conn2.rollback()
+
+        conn1.execute(
+            "UPDATE instruments SET entity_id = %s WHERE instrument_id = %s "
+            "AND entity_id IS NULL",
+            (entity_b, insert_move),
+        )
+        conn2.execute("SET lock_timeout = '250ms'")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            insert_position(conn2, insert_move)
+        conn2.rollback()
+        conn1.commit()
+        conn2.execute("SET lock_timeout = '2s'")
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            insert_position(conn2, insert_move)
+        conn2.rollback()
+    finally:
+        try:
+            conn1.rollback()
+        finally:
+            conn1.close()
+        try:
+            conn2.rollback()
+        finally:
+            conn2.close()
+        with psycopg.connect(database_url_from_env()) as cleanup:
+            cleanup.execute(
+                "DELETE FROM portfolio_positions WHERE portfolio_id = %s",
+                (portfolio_a,),
+            )
+            cleanup.execute(
+                "DELETE FROM instruments WHERE instrument_id = ANY(%s)",
+                (instrument_ids,),
+            )
+            cleanup.execute("DELETE FROM portfolios WHERE id = %s", (portfolio_a,))
+            cleanup.execute(
+                "DELETE FROM entities WHERE id IN (%s, %s)", (entity_a, entity_b)
+            )
+            cleanup.commit()
+
+
+@requires_db
+def test_concurrent_fallback_instrument_deletes_cannot_orphan_position() -> None:
+    suffix = uuid.uuid4().hex[:8]
+    entity_a = str(uuid.uuid4())
+    portfolio_a = str(uuid.uuid4())
+    instrument_id = f"LOCK-FALLBACK-{suffix}"
+
+    setup = psycopg.connect(database_url_from_env())
+    try:
+        with setup.transaction():
+            setup.execute(
+                "INSERT INTO entities (id, name) VALUES (%s, %s)",
+                (entity_a, f"Fallback {suffix}"),
+            )
+            setup.execute(
+                """
+                INSERT INTO portfolios
+                  (id, entity_id, name, base_currency, var_horizons,
+                   confidence, horizon_method, var_limit)
+                VALUES (%s, %s, 'Fallback P-A', 'USD', '[1]'::jsonb, 0.99,
+                        'sqrt_h', NULL)
+                """,
+                (portfolio_a, entity_a),
+            )
+            setup.execute(
+                """
+                INSERT INTO instruments (instrument_id, entity_id, type, currency)
+                VALUES (%s, NULL, 'EQUITY', 'USD'),
+                       (%s, %s, 'EQUITY', 'USD')
+                """,
+                (instrument_id, instrument_id, entity_a),
+            )
+            setup.execute(
+                """
+                INSERT INTO portfolio_positions
+                  (id, entity_id, portfolio_id, as_of, instrument_id,
+                   quantity, market_value_local, currency)
+                VALUES (%s, %s, %s, DATE '2026-09-22', %s, 1, 1, 'USD')
+                """,
+                (str(uuid.uuid4()), entity_a, portfolio_a, instrument_id),
+            )
+    finally:
+        setup.close()
+
+    conn1 = psycopg.connect(database_url_from_env())
+    conn2 = psycopg.connect(database_url_from_env())
+    try:
+        conn1.execute("SET lock_timeout = '5s'")
+        conn1.execute(
+            "DELETE FROM instruments WHERE instrument_id = %s AND entity_id IS NULL",
+            (instrument_id,),
+        )
+        conn2.execute("SET lock_timeout = '250ms'")
+        with pytest.raises(psycopg.errors.LockNotAvailable):
+            conn2.execute(
+                "DELETE FROM instruments WHERE instrument_id = %s AND entity_id = %s",
+                (instrument_id, entity_a),
+            )
+        conn2.rollback()
+        conn1.commit()
+        conn2.execute("SET lock_timeout = '2s'")
+        with pytest.raises(psycopg.errors.ForeignKeyViolation):
+            conn2.execute(
+                "DELETE FROM instruments WHERE instrument_id = %s AND entity_id = %s",
+                (instrument_id, entity_a),
+            )
+        conn2.rollback()
+    finally:
+        try:
+            conn1.rollback()
+        finally:
+            conn1.close()
+        try:
+            conn2.rollback()
+        finally:
+            conn2.close()
+        with psycopg.connect(database_url_from_env()) as cleanup:
+            cleanup.execute(
+                "DELETE FROM portfolio_positions WHERE portfolio_id = %s",
+                (portfolio_a,),
+            )
+            cleanup.execute(
+                "DELETE FROM instruments WHERE instrument_id = %s", (instrument_id,)
+            )
+            cleanup.execute("DELETE FROM portfolios WHERE id = %s", (portfolio_a,))
+            cleanup.execute("DELETE FROM entities WHERE id = %s", (entity_a,))
+            cleanup.commit()

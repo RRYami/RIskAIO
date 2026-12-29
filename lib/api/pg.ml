@@ -101,11 +101,14 @@ let stress_ddl =
 let migrate (conn : t) =
   let module C = (val conn : Caqti_lwt.CONNECTION) in
   fail_wrap (C.exec migrate_req ()) >>= fun () ->
+  (* Columns and the pair CHECK must run before the indexes: on an existing
+     pre-RIS-23 risk_runs table the entity_id/portfolio_id indexes fail if
+     created before the columns exist. *)
   Lwt_list.iter_s
     (fun sql ->
       let req = Caqti_type.(unit ->. unit) sql in
       fail_wrap (C.exec req ()))
-    (migrate_index_sql @ migrate_column_sql @ stress_ddl)
+    (migrate_column_sql @ migrate_index_sql @ stress_ddl)
 
 (** Extract the [stress_model] diagnostics object from a run payload, if the
     run carried macro stress. Pure; exported for tests. *)

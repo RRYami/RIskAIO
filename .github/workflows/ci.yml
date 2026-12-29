@@ -46,6 +46,7 @@ jobs:
               - '.github/workflows/ci.yml'
             data:
               - 'data/**'
+              - 'lib/api/pg.ml'
               - 'scripts/**'
               - 'docker-compose.yml'
               - '.env.example'

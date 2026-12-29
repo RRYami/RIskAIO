@@ -49,6 +49,8 @@ $$;
 -- var_horizons: non-empty JSON array of unique positive integer day horizons.
 -- Each element's text must be plain digits: `[1.0]` is rejected while jsonb
 -- canonicalises `[1e2]` to `[100]` before storage, so `[1e2]` is accepted as 100.
+-- The RIS-27 adapter only requires horizons >= 1; the DB adds a 3650-day
+-- (ten calendar year) ceiling so values stay within integer range.
 CREATE OR REPLACE FUNCTION riskai_valid_var_horizons(h jsonb)
 RETURNS boolean
 LANGUAGE sql
@@ -66,6 +68,7 @@ AS $$
           WHEN (e #>> '{}') !~ '^[0-9]+$' THEN false
           ELSE
             (e #>> '{}')::numeric >= 1
+            AND (e #>> '{}')::numeric <= 3650
             AND (e #>> '{}')::numeric = trunc((e #>> '{}')::numeric)
         END
       ) = jsonb_array_length(h)
@@ -80,9 +83,13 @@ AS $$
   END;
 $$;
 
--- var_limit: NULL or {type: amount|pct_nav, value > 0, horizon_days >= 1,
--- confidence in (0.5, 1)}. Separate from config.ucits_limit. Missing keys and
--- non-finite/huge values always yield false (the CHECK must never see NULL).
+-- var_limit: NULL or {type: amount|pct_nav, value >= 0.000001 and finite,
+-- horizon_days in 1..3650, confidence in (0.5, 1)}. Separate from
+-- config.ucits_limit. Missing keys and non-finite/huge values always yield
+-- false (the CHECK must never see NULL). The RIS-27 adapter only requires
+-- value > 0 and horizon_days >= 1; the DB adds a 1e-6 floor (still usable for
+-- small amounts but rejects zero, tiny, underflowing and denormal values)
+-- and a 3650-day (ten calendar year) ceiling.
 CREATE OR REPLACE FUNCTION riskai_valid_var_limit(j jsonb)
 RETURNS boolean
 LANGUAGE sql
@@ -100,13 +107,13 @@ AS $$
       AND (j ->> 'type') IN ('amount', 'pct_nav')
       AND CASE jsonb_typeof(j -> 'value')
         WHEN 'number' THEN
-          (j ->> 'value')::numeric > 0
+          (j ->> 'value')::numeric >= 0.000001
           AND (j ->> 'value')::numeric <= 1.7976931348623157e308
         WHEN 'string' THEN
           CASE
             WHEN (j ->> 'value') ~
               '^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$'
-              THEN (j ->> 'value')::numeric > 0
+              THEN (j ->> 'value')::numeric >= 0.000001
                AND (j ->> 'value')::numeric <= 1.7976931348623157e308
             ELSE false
           END
@@ -116,7 +123,7 @@ AS $$
         WHEN jsonb_typeof(j -> 'horizon_days') = 'number'
           AND (j ->> 'horizon_days') ~ '^[0-9]+$'
           THEN (j ->> 'horizon_days')::numeric >= 1
-           AND (j ->> 'horizon_days')::numeric <= 2147483647
+           AND (j ->> 'horizon_days')::numeric <= 3650
         ELSE false
       END
       AND CASE
@@ -131,8 +138,8 @@ AS $$
 $$;
 
 -- Cross-column portfolio settings rule: a var_limit must select a horizon in
--- var_horizons and match the portfolio confidence (same 1e-12 tolerance as the
--- RIS-27 adapter). Always returns true/false, never NULL.
+-- var_horizons and match the portfolio confidence (same strict < 1e-12
+-- tolerance as Config.validate_var_limit). Always returns true/false, never NULL.
 CREATE OR REPLACE FUNCTION riskai_var_limit_matches_settings(
   j jsonb,
   horizons jsonb,
@@ -157,7 +164,7 @@ AS $$
           ELSE (e #>> '{}')::numeric = (j ->> 'horizon_days')::numeric
         END
       )
-      AND abs((j ->> 'confidence')::double precision - conf) <= 1e-12,
+      AND abs((j ->> 'confidence')::double precision - conf) < 1e-12,
       false
     )
   END;
@@ -325,12 +332,17 @@ RETURNS trigger
 LANGUAGE plpgsql
 AS $$
 BEGIN
-  IF NOT EXISTS (
-    SELECT 1
-    FROM instruments i
-    WHERE i.instrument_id = NEW.instrument_id
-      AND (i.entity_id IS NULL OR i.entity_id = NEW.entity_id)
-  ) THEN
+  -- Lock the referenced instrument row(s) FOR SHARE, not FOR KEY SHARE:
+  -- FOR KEY SHARE does not conflict with FOR NO KEY UPDATE, which a
+  -- non-key UPDATE (such as changing entity_id) can take. FOR SHARE
+  -- conflicts with FOR NO KEY UPDATE and FOR UPDATE, which UPDATE and
+  -- DELETE take, so a concurrent delete/move waits for this transaction.
+  PERFORM 1
+  FROM instruments i
+  WHERE i.instrument_id = NEW.instrument_id
+    AND (i.entity_id IS NULL OR i.entity_id = NEW.entity_id)
+  FOR SHARE;
+  IF NOT FOUND THEN
     RAISE EXCEPTION
       'portfolio_positions: instrument % is not visible to entity %',
       NEW.instrument_id, NEW.entity_id
@@ -356,12 +368,18 @@ BEGIN
     WHERE p.instrument_id = OLD.instrument_id
       AND (OLD.entity_id IS NULL OR p.entity_id = OLD.entity_id)
   LOOP
-    IF NOT EXISTS (
-      SELECT 1
-      FROM instruments i
-      WHERE i.instrument_id = OLD.instrument_id
-        AND (i.entity_id IS NULL OR i.entity_id = pos_entity)
-    ) THEN
+    -- The changed row is already locked by this UPDATE/DELETE. Lock any
+    -- remaining shared or same-entity private fallback row FOR SHARE too:
+    -- otherwise two concurrent deletions of the two rows could each see the
+    -- other under MVCC and both commit, leaving dangling positions. FOR SHARE
+    -- conflicts with the FOR NO KEY UPDATE lock taken by UPDATE of other
+    -- columns such as entity_id.
+    PERFORM 1
+    FROM instruments i
+    WHERE i.instrument_id = OLD.instrument_id
+      AND (i.entity_id IS NULL OR i.entity_id = pos_entity)
+    FOR SHARE;
+    IF NOT FOUND THEN
       RAISE EXCEPTION
         'instruments: instrument % is still referenced by entity %',
         OLD.instrument_id, pos_entity
