@@ -133,6 +133,12 @@ let diag_req =
      flag, details) VALUES (?, ?, ?, ?, ?, '{}'::jsonb) \
      ON CONFLICT DO NOTHING"
 
+(* Factor spec version for persisted definitions. Bumped to "v2" for RIS-21b,
+   which switched the EQ_*/FX_*_BASKET/CMD_OIL specs to log returns, so stored
+   definitions match what the engine runs. Betas and diagnostics carry the same
+   version to satisfy their (factor_id, spec_version) foreign keys. *)
+let stress_spec_version = "v2"
+
 (** Best-effort normalized persistence of one stress model (plan D7): the
     JSONB payload remains the source of truth for reads; these inserts only
     make betas/diagnostics queryable. Malformed diagnostics are ignored
@@ -185,7 +191,7 @@ let persist_stress (conn : t) run_id sm =
          let hash =
            "md5:" ^ Digest.to_hex (Digest.string spec_json)
          in
-         exec spec_req (fid, "v1", family, spec_json, hash))
+         exec spec_req (fid, stress_spec_version, family, spec_json, hash))
        specs
      >>= fun () ->
      exec model_run_req
@@ -199,8 +205,9 @@ let persist_stress (conn : t) run_id sm =
              let fid = List.nth hierarchy idx in
              let v = List.nth v_list idx in
              exec beta_req
-               (run_id, kind, tid, fid, "v1", List.nth betas idx,
-                List.nth ses idx, v, List.nth attribs idx, flag_of v))
+               (run_id, kind, tid, fid, stress_spec_version,
+                List.nth betas idx, List.nth ses idx, v,
+                List.nth attribs idx, flag_of v))
            (List.init (List.length betas) (fun i -> i)))
        fits
      >>= fun () ->
@@ -208,7 +215,8 @@ let persist_stress (conn : t) run_id sm =
        (fun idx ->
          let v = List.nth v_list idx in
          exec diag_req
-           (run_id, List.nth hierarchy idx, "v1", v, flag_of v))
+           (run_id, List.nth hierarchy idx, stress_spec_version, v,
+            flag_of v))
        (List.init (List.length hierarchy) (fun i -> i))
    with exn ->
      Printf.eprintf "pg: stress persistence skipped for run %s (%s)\n%!" run_id

@@ -95,10 +95,12 @@ let test_units () =
       ("CRED_IG", 0.005);
       ("VOL_EQ_VIX", 10.);
       ("VOL_RATES", 3.);
-      ("EQ_WORLD", 0.05);
-      ("FX_EUR_BASKET", -0.02);
+      (* EQ_*/FX_*_BASKET/CMD_OIL are log-return factors (RIS-21b), so pct and
+         simple_return shocks are converted with log1p. *)
+      ("EQ_WORLD", Float.log1p 0.05);
+      ("FX_EUR_BASKET", Float.log1p (-0.02));
       ("EQ_US", 0.03);
-      ("CMD_OIL", 0.04);
+      ("CMD_OIL", Float.log1p 0.04);
       ("UNKNOWN_X", 7.);
     ];
   expect_stress_error "bp on equity"
@@ -151,7 +153,8 @@ let test_status_versions () =
   Alcotest.check Alcotest.string "B falls back to approved v1" "B v1"
     b.Stress.label;
   Alcotest.check Alcotest.int "B approved horizon" 1 b.Stress.horizon_days;
-  Alcotest.check eps "B approved value" 0.01
+  (* EQ_WORLD is a log-return factor (RIS-21b): pct 1 -> log1p(0.01). *)
+  Alcotest.check eps "B approved value" (Float.log1p 0.01)
     (find_shock b "EQ_WORLD").Stress.value;
   let with_drafts = Stress.scenario_of_rows ~include_drafts:true defs shocks in
   Alcotest.check
@@ -168,7 +171,7 @@ let test_status_versions () =
   let b_draft = find_scenario with_drafts "SC_B" in
   Alcotest.check Alcotest.string "B draft latest" "B v2 draft"
     b_draft.Stress.label;
-  Alcotest.check eps "B draft value" 0.09
+  Alcotest.check eps "B draft value" (Float.log1p 0.09)
     (find_shock b_draft "EQ_WORLD").Stress.value;
   let draft_only = find_scenario with_drafts "SC_DRAFT" in
   Alcotest.check Alcotest.int "draft-only horizon" 1

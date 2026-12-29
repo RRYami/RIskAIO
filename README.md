@@ -178,6 +178,14 @@ TARGET2 business days (`as_of` moves `h` business days forward):
   (`Act_360`, `Act_Act`, `Thirty_360`, `Bus_252`) are added as constructors,
   registry rows, and match branches without changing callers.
 
+## Equity carry convention (D11)
+
+Equity, ETF and fund positions are treated as **excess returns**: their value
+is `S0 × exp(log_shock)` with no risk-free or dividend carry over the horizon
+(`r` and dividend yield enter option/future carries only). The convention is
+pinned by `test/test_ris_21b.ml` and documented in the `lib/engine/pricing.ml`
+header.
+
 ## Design notes
 
 * **Money is exact at the boundary, float64 in the core.** `Money.t` holds an

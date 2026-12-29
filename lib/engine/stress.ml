@@ -26,9 +26,10 @@
     Δz_credit with no double counting. A benchmark tenor fit is only also
     emitted as [IR:B:<tenor>] when B is in the book's curves ([book_curves]);
     otherwise it exists only to feed corporates and would be an unknown engine
-    factor. Stray curve-tenor targets on credit curves stay summed into
-    [spread_shift]. Vol: [VOL_EQ_VIX] points in [dx] map to a uniform
-    per-underlying sigma shift (points/100) at the call site. *)
+    factor. Stray curve-tenor targets on credit curves are averaged per curve
+    into [spread_shift] (not summed) and their counts are returned in
+    [credit_tenor_counts] for diagnostics. Vol: [VOL_EQ_VIX] points in [dx]
+    map to a uniform per-underlying sigma shift (points/100) at the call site. *)
 
 exception Stress_error of string
 
@@ -101,23 +102,41 @@ let factor_family_of_id id =
   then Some Return_factor
   else None
 
+let find_spec specs factor_id =
+  let find specs =
+    List.find_opt
+      (fun (spec : Factors.factor_spec) -> String.equal spec.id factor_id)
+      specs
+  in
+  match find specs with
+  | Some spec -> Some spec
+  | None -> find Factors.mvp_specs
+
 (** Convert a shock's unit to decimal factor units. Native units pass through
-    unchanged; non-native units require a matching factor family. *)
+    unchanged except [simple_return] on a log-return factor, which is converted
+    with [log1p]; non-native percent shocks on log-return factors likewise map
+    to [log1p]. Non-native units require a matching factor family. Return
+    conventions are looked up in [specs], falling back to {!Factors.mvp_specs}
+    by factor id when the caller supplies no specs (e.g. DB-loaded scenarios). *)
 let normalise_units ?(specs = []) shocks =
   List.map
     (fun (s : macro_shock) ->
       let unit = shock_unit_of_string s.unit in
+      let spec = find_spec specs s.factor_id in
+      let is_log_return =
+        match spec with
+        | Some (s : Factors.factor_spec) -> s.ret_type = Factors.Log_return
+        | None -> false
+      in
       let out value = { s with value; unit = "decimal" } in
       match unit with
-      | Native -> out s.value
+      | Native ->
+          if String.equal s.unit "simple_return" && is_log_return then
+            out (Float.log1p s.value)
+          else out s.value
       | _ ->
           let family =
-            match
-              List.find_opt
-                (fun (spec : Factors.factor_spec) ->
-                  String.equal spec.id s.factor_id)
-                specs
-            with
+            match spec with
             | Some spec -> factor_family_of_spec spec
             | None -> (
                 match factor_family_of_id s.factor_id with
@@ -131,7 +150,9 @@ let normalise_units ?(specs = []) shocks =
           (match (unit, family) with
           | Basis_points, Diff_factor -> out (s.value /. 10_000.)
           | Vol_points, Vol_factor -> out s.value
-          | Percent, Return_factor -> out (s.value /. 100.)
+          | Percent, Return_factor ->
+              if is_log_return then out (Float.log1p (s.value /. 100.))
+              else out (s.value /. 100.)
           | _ ->
               err
                 "stress: shock unit %S is invalid for factor %s (family %s)"
@@ -324,6 +345,8 @@ type translated = {
   spread_shift : (string * float) list;  (** curve_id -> decimal shift *)
   beta_pnl : (string * float) list;  (** target_id -> linear beta P&L *)
   vol_points : float;  (** ΔVOL_EQ_VIX in points, 0 if factor absent *)
+  credit_tenor_counts : (string * int) list;
+      (** curve_id -> number of stray credit-tenor predictions averaged *)
 }
 
 let is_credit_curve curve_id =
@@ -349,6 +372,18 @@ let translate ?(credit_rates = []) ?(book_curves = [])
   let add_spread curve v =
     let cur = Hashtbl.find_opt spread_map curve |> Option.value ~default:0. in
     Hashtbl.replace spread_map curve (cur +. v)
+  in
+  let credit_tenor_sums = Hashtbl.create 16 in
+  let credit_tenor_counts = Hashtbl.create 16 in
+  let add_stray_credit_tenor curve v =
+    let sum =
+      Hashtbl.find_opt credit_tenor_sums curve |> Option.value ~default:0.
+    in
+    let n =
+      Hashtbl.find_opt credit_tenor_counts curve |> Option.value ~default:0
+    in
+    Hashtbl.replace credit_tenor_sums curve (sum +. v);
+    Hashtbl.replace credit_tenor_counts curve (n + 1)
   in
   let credit_links =
     let seen = Hashtbl.create 16 in
@@ -378,9 +413,9 @@ let translate ?(credit_rates = []) ?(book_curves = [])
           let curve_id = curve_of_tenor_target fit.target_id in
           if is_credit_curve curve_id then
             (* D8: credit curves price via spread_shift, never IR vectors.
-                Stray tenor targets on one credit curve are summed into the
-                same key; callers should pre-aggregate into one curve target. *)
-            add_spread curve_id v
+               Stray tenor targets on one credit curve are averaged per curve
+               (not summed) before combining with any Credit_curve target. *)
+            add_stray_credit_tenor curve_id v
           else
             let credits = credits_for curve_id in
             if credits = [] then engine := ("IR:" ^ fit.target_id, v) :: !engine
@@ -400,8 +435,17 @@ let translate ?(credit_rates = []) ?(book_curves = [])
       | Stress_model.Credit_curve -> add_spread fit.target_id v
       | Stress_model.Portfolio -> ())
     model.fits;
+  Hashtbl.iter
+    (fun curve sum ->
+      let n = Hashtbl.find credit_tenor_counts curve in
+      add_spread curve (sum /. float_of_int n))
+    credit_tenor_sums;
   let spread =
     Hashtbl.to_seq spread_map |> List.of_seq
+    |> List.sort (fun (a, _) (b, _) -> String.compare a b)
+  in
+  let stray_counts =
+    Hashtbl.to_seq credit_tenor_counts |> List.of_seq
     |> List.sort (fun (a, _) (b, _) -> String.compare a b)
   in
   {
@@ -409,6 +453,7 @@ let translate ?(credit_rates = []) ?(book_curves = [])
     spread_shift = spread;
     beta_pnl = List.rev !pnl;
     vol_points;
+    credit_tenor_counts = stray_counts;
   }
 
 (** Engine shock vector aligned with [factor_names]. Translated names not
