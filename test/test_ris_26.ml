@@ -528,6 +528,251 @@ let test_future_data_relative_to_as_of () =
                 (Risk_api.Job.string_of_status s)))
   | None -> Alcotest.skip ()
 
+(* --- Postgres round-trip (gated on RISK_AI_PG_URL) --- *)
+
+let json_equal (a : Yojson.Basic.t) (b : Yojson.Basic.t) =
+  let rec go a b =
+    match (a, b) with
+    | `Null, `Null -> true
+    | `Bool x, `Bool y -> Bool.equal x y
+    | `Int x, `Int y -> Int.equal x y
+    | `Float x, `Float y -> Float.equal x y
+    | `Int x, `Float y -> Float.equal (float_of_int x) y
+    | `Float x, `Int y -> Float.equal x (float_of_int y)
+    | `String x, `String y -> String.equal x y
+    | `List xs, `List ys ->
+        List.length xs = List.length ys && List.for_all2 go xs ys
+    | `Assoc xs, `Assoc ys ->
+        List.length xs = List.length ys
+        && List.for_all
+             (fun (k, v) ->
+               match List.assoc_opt k ys with
+               | Some v' -> go v v'
+               | None -> false)
+             xs
+    | _ -> false
+  in
+  go a b
+
+let test_pg_round_trip () =
+  match Sys.getenv_opt "RISK_AI_PG_URL" with
+  | None | Some "" -> Alcotest.skip ()
+  | Some url -> (
+      match fixture_dir () with
+      | None -> Alcotest.skip ()
+      | Some dir -> (
+          match panel_dir_for dir with
+          | None -> Alcotest.skip ()
+          | Some panel_dir ->
+              let inputs, base_config = load_fixture dir in
+              let panel = Stress_panel.load_dir panel_dir in
+              let config = macro_config base_config in
+              let open Lwt.Infix in
+              let open Caqti_request.Infix in
+              let fail_wrap f =
+                Lwt.bind f (function
+                  | Ok v -> Lwt.return v
+                  | Error e -> Lwt.fail_with ("db: " ^ Caqti.Error.show e))
+              in
+              let exec conn sql =
+                let module C = (val conn : Caqti_lwt.CONNECTION) in
+                let req = Caqti_type.(unit ->. unit) sql in
+                fail_wrap (C.exec req ())
+              in
+              let run =
+                Risk_api.Pg.connect url >>= fun conn ->
+                let schema =
+                  Printf.sprintf "ris26_test_%d_%d" (Unix.getpid ())
+                    (int_of_float (Unix.gettimeofday () *. 1000.)
+                    mod 1_000_000_000)
+                in
+                let qschema = "\"" ^ schema ^ "\"" in
+                exec conn "BEGIN" >>= fun () ->
+                Lwt.finalize
+                  (fun () ->
+                    exec conn ("CREATE SCHEMA " ^ qschema) >>= fun () ->
+                    exec conn ("SET LOCAL search_path TO " ^ qschema)
+                    >>= fun () ->
+                    Risk_api.Pg.migrate conn >>= fun () ->
+                    exec conn
+                      "CREATE TABLE factor_observations (factor_id TEXT NOT \
+                       NULL, spec_version TEXT NOT NULL, data_vintage TEXT NOT \
+                       NULL, date DATE NOT NULL, level DOUBLE PRECISION, ret \
+                       DOUBLE PRECISION, PRIMARY KEY (factor_id, spec_version, \
+                       data_vintage, date), FOREIGN KEY (factor_id, \
+                       spec_version) REFERENCES factor_definition (factor_id, \
+                       spec_version))"
+                    >>= fun () ->
+                    exec conn
+                      "CREATE VIEW v_factor_observations AS SELECT factor_id, \
+                       spec_version, data_vintage, date, level, ret FROM \
+                       factor_observations"
+                    >>= fun () ->
+                    let meta_by_id =
+                      List.to_seq
+                        (List.map
+                           (fun (m : Stress_panel.series_meta) ->
+                             (m.series_id, m))
+                           panel.Stress_panel.meta)
+                      |> Hashtbl.of_seq
+                    in
+                    let series_ids =
+                      List.map
+                        (fun (m : Stress_panel.series_meta) -> m.series_id)
+                        panel.Stress_panel.meta
+                      |> List.sort_uniq String.compare
+                    in
+                    let exec_req conn req p =
+                      let module C = (val conn : Caqti_lwt.CONNECTION) in
+                      fail_wrap (C.exec req p)
+                    in
+                    let spec_req =
+                      Caqti_type.(
+                        t5 string string string string string ->. unit)
+                        "INSERT INTO factor_definition (factor_id, \
+                         spec_version, family, spec, spec_hash) VALUES (?, ?, \
+                         ?, ?::jsonb, ?) ON CONFLICT DO NOTHING"
+                    in
+                    Lwt_list.iter_s
+                      (fun sid ->
+                        let family = (Hashtbl.find meta_by_id sid).family in
+                        let spec_json = "{}" in
+                        exec_req conn spec_req
+                          ( sid,
+                            Risk_api.Pg.stress_spec_version,
+                            family,
+                            spec_json,
+                            Risk_api.Pg.spec_hash spec_json ))
+                      series_ids
+                    >>= fun () ->
+                    let obs_req =
+                      Caqti_type.(string ->. unit)
+                        "INSERT INTO factor_observations (factor_id, \
+                         spec_version, data_vintage, date, level, ret) SELECT \
+                         factor_id, spec_version, data_vintage, d::date, \
+                         level, ret FROM jsonb_to_recordset(?::jsonb) AS \
+                         x(factor_id text, spec_version text, data_vintage \
+                         text, d text, level double precision, ret double \
+                         precision)"
+                    in
+                    let obs_json rows =
+                      `List
+                        (List.map
+                           (fun (r : Stress_panel.row) ->
+                             `Assoc
+                               [
+                                 ("factor_id", `String r.series_id);
+                                 ( "spec_version",
+                                   `String Risk_api.Pg.stress_spec_version );
+                                 ("data_vintage", `String panel.vintage);
+                                 ("d", `String (Calendar.to_string r.date));
+                                 ("level", `Float r.value);
+                                 ("ret", `Null);
+                               ])
+                           rows)
+                      |> Yojson.Basic.to_string
+                    in
+                    let rec take n acc xs =
+                      if n <= 0 then (List.rev acc, xs)
+                      else
+                        match xs with
+                        | [] -> (List.rev acc, [])
+                        | x :: rest -> take (n - 1) (x :: acc) rest
+                    in
+                    let rec seed rows =
+                      match rows with
+                      | [] -> Lwt.return_unit
+                      | _ ->
+                          let chunk, rest = take 1000 [] rows in
+                          exec_req conn obs_req (obs_json chunk) >>= fun () ->
+                          seed rest
+                    in
+                    seed panel.Stress_panel.rows >>= fun () ->
+                    let svc =
+                      Risk_api.Service.make
+                        ~macro_loader:(Risk_api.Macro_loader.of_pg conn)
+                        (Risk_api.Service.of_pg conn)
+                    in
+                    Risk_api.Service.submit svc ~inputs ~config
+                    >>= fun submitted ->
+                    Risk_api.Service.await ~timeout_s:120. svc
+                      submitted.Risk_api.Job.id
+                    >>= fun reloaded ->
+                    Alcotest.check Alcotest.string "submitted status" "done"
+                      (Risk_api.Job.string_of_status
+                         submitted.Risk_api.Job.status);
+                    Alcotest.check Alcotest.string "reloaded status" "done"
+                      (Risk_api.Job.string_of_status
+                         reloaded.Risk_api.Job.status);
+                    Alcotest.check Alcotest.bool "macro rows saved" true
+                      (macro_rows_of_json submitted.Risk_api.Job.rows <> []);
+                    let saved_payload =
+                      Risk_api.Job.payload_to_yojson submitted
+                    in
+                    let reloaded_payload =
+                      Risk_api.Job.payload_to_yojson reloaded
+                    in
+                    Alcotest.check Alcotest.bool
+                      "reloaded payload equals saved payload" true
+                      (json_equal saved_payload reloaded_payload);
+                    (match
+                       ( Risk_api.Pg.stress_model_of_payload saved_payload,
+                         Risk_api.Pg.stress_model_of_payload reloaded_payload )
+                     with
+                    | Some saved_sm, Some reloaded_sm ->
+                        Alcotest.check Alcotest.bool
+                          "reloaded macro stress_model equals saved" true
+                          (json_equal saved_sm reloaded_sm)
+                    | _ ->
+                        Alcotest.fail
+                          "stress_model diagnostics missing after reload");
+                    let spec_hash_req =
+                      Caqti_type.(t2 string string ->? string)
+                        "SELECT spec_hash FROM factor_definition WHERE \
+                         factor_id = ? AND spec_version = ?"
+                    in
+                    let find_spec_hash fid =
+                      let module C = (val conn : Caqti_lwt.CONNECTION) in
+                      fail_wrap
+                        (C.find_opt spec_hash_req
+                           (fid, Risk_api.Pg.stress_spec_version))
+                    in
+                    Lwt_list.iter_s
+                      (fun (spec : Factors.factor_spec) ->
+                        let spec_json =
+                          Yojson.Basic.to_string (Factors.spec_to_yojson spec)
+                        in
+                        let expected = Risk_api.Pg.spec_hash spec_json in
+                        find_spec_hash spec.id >>= fun got ->
+                        Alcotest.check
+                          (Alcotest.option Alcotest.string)
+                          ("persisted spec_hash " ^ spec.id)
+                          (Some expected) got;
+                        Lwt.return_unit)
+                      Factors.mvp_specs
+                    >>= fun () ->
+                    let model_run_req =
+                      Caqti_type.(string ->? string)
+                        "SELECT run_id FROM factor_model_run WHERE run_id = ?"
+                    in
+                    let check_model_run =
+                      let module C = (val conn : Caqti_lwt.CONNECTION) in
+                      fail_wrap
+                        (C.find_opt model_run_req submitted.Risk_api.Job.id)
+                    in
+                    check_model_run >>= fun got ->
+                    Alcotest.check
+                      (Alcotest.option Alcotest.string)
+                      "factor_model_run persisted"
+                      (Some submitted.Risk_api.Job.id) got;
+                    Lwt.return_unit)
+                  (fun () ->
+                    Lwt.catch
+                      (fun () -> exec conn "ROLLBACK")
+                      (fun _ -> Lwt.return_unit))
+              in
+              Lwt_main.run run))
+
 let () =
   Alcotest.run "risk-ai-ris-26"
     [
@@ -550,4 +795,5 @@ let () =
           Alcotest.test_case "future-data" `Quick
             test_future_data_relative_to_as_of;
         ] );
+      ("postgres", [ Alcotest.test_case "round-trip" `Quick test_pg_round_trip ]);
     ]
