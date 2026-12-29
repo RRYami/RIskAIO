@@ -111,6 +111,30 @@ config, surf_fits?}` — the file-fixture shapes, so any parity fixture doubles
 as a request body. Results (rows, per-horizon P&L, diagnostics) persist as one
 JSONB document per run; market inputs are snapshotted by the caller.
 
+`config` is optional and partial: supplied fields merge over the JSON form of
+`Config.default` (`config: {}` and an omitted config both mean the default).
+Explicit values are preserved; arrays replace the default array (so `stress:
+[]` clears the starter scenarios). An explicit `null` on a top-level config
+field resets it to the default; nullable nested fields (`backtest`, scenario
+shock `target`, macro-scenario `window`) treat `null` as absent/none. Unknown
+fields, wrong types, invalid enum values and validation failures return `400`
+(or `422`) with `{"error":{"code":"validation","message":"...","field":
+"config.history_days"}}`; field paths use dotted/indexed notation such as
+`config.confidences[1]` or `config.stress[0].horizon_days`.
+
+`/v1/runs*` mirrors the legacy `/api/runs*` routes through the `/v1` route
+dispatch (registered in `lib/api/routes_v1.ml`); both prefixes remain available
+and share the same request parser and partial-config merge.
+
+CORS is disabled by default. Configure exact browser origins with
+`CORS_ALLOWED_ORIGINS` (comma-separated) or repeat `--cors-origin ORIGIN`
+(overrides the environment variable); invalid origins or wildcards fail at
+startup. Allowed origins are echoed in `Access-Control-Allow-Origin` with
+`Vary: Origin`. `OPTIONS` preflight is handled on all legacy and `/v1` routes
+(`204` with allowed methods `GET, POST, PUT, PATCH, DELETE, OPTIONS`, headers
+`Content-Type, Authorization, Idempotency-Key`, and max-age), and CORS headers
+are applied to error responses too. No credentialed cookies are enabled.
+
 ## Dev playground (non-production diagnostics)
 
 `dune exec bin/dev.exe -- ...` — inspect calculations and benchmark the engine:
