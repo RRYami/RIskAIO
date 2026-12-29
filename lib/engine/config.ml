@@ -102,6 +102,27 @@ let horizon_method_of_string = function
   | "overlapping" -> Overlapping
   | s -> invalid_arg ("unknown horizon_method: " ^ s)
 
+(** Portfolio VaR limit (RIS-27; field names follow the RIS-23 portfolio
+    settings schema). [value] is the limit amount in base currency for [Amount],
+    or a fraction of NAV for [Pct_nav]. *)
+type var_limit_type = Amount | Pct_nav
+
+let var_limit_type_to_string = function
+  | Amount -> "amount"
+  | Pct_nav -> "pct_nav"
+
+let var_limit_type_of_string = function
+  | "amount" -> Amount
+  | "pct_nav" -> Pct_nav
+  | s -> invalid_arg ("unknown var_limit type: " ^ s)
+
+type var_limit = {
+  limit_type : var_limit_type;
+  value : float;
+  horizon_days : int;
+  confidence : float;
+}
+
 type run_config = {
   method_ : method_;
   confidences : float list;
@@ -119,6 +140,7 @@ type run_config = {
   seed : int;
   component_confidence : float;
   ucits_limit : float;
+  var_limit : var_limit option;  (** RIS-27 portfolio VaR limit *)
   stress : stress_scenario list;
   stress_macro : Stress.scenario list;
   historical_windows : historical_window list;
@@ -149,6 +171,7 @@ let default =
     seed = 0;
     component_confidence = 0.99;
     ucits_limit = 0.20;
+    var_limit = None;
     stress = starter_library;
     stress_macro = [];
     historical_windows = [];
@@ -168,6 +191,33 @@ let validate_backtest b =
   if not (0.5 < b.confidence && b.confidence < 1.0) then
     invalid_arg "backtest confidence must be in (0.5, 1)"
 
+(** RIS-27: horizons must be a non-empty list of unique positive integers. *)
+let validate_horizons horizons =
+  if horizons = [] then invalid_arg "horizons must be a non-empty list";
+  if List.exists (fun h -> h < 1) horizons then
+    invalid_arg "horizons must be >= 1 day";
+  if List.length (List.sort_uniq Int.compare horizons) <> List.length horizons
+  then invalid_arg "horizons must be unique positive integers"
+
+let validate_var_limit c =
+  match c.var_limit with
+  | None -> ()
+  | Some l ->
+      if not (Float.is_finite l.value && l.value > 0.) then
+        invalid_arg "var_limit.value must be > 0";
+      if l.horizon_days < 1 then
+        invalid_arg "var_limit.horizon_days must be >= 1";
+      if not (0.5 < l.confidence && l.confidence < 1.0) then
+        invalid_arg "var_limit.confidence must be in (0.5, 1)";
+      if not (List.mem l.horizon_days c.horizons) then
+        invalid_arg "var_limit.horizon_days must be included in horizons";
+      if
+        not
+          (List.exists
+             (fun a -> abs_float (a -. l.confidence) < 1e-12)
+             c.confidences)
+      then invalid_arg "var_limit.confidence must be included in confidences"
+
 let validate c =
   (match c.backtest with None -> () | Some b -> validate_backtest b);
   if c.history_days < 250 then invalid_arg "history_days must be >= 250 (Q12)";
@@ -175,8 +225,8 @@ let validate c =
     c.confidences = []
     || List.exists (fun x -> not (0.5 < x && x < 1.0)) c.confidences
   then invalid_arg "confidences must be in (0.5, 1)";
-  if c.horizons = [] || List.exists (fun h -> h < 1) c.horizons then
-    invalid_arg "horizons must be >= 1 day";
+  validate_horizons c.horizons;
+  validate_var_limit c;
   if c.curve_pcs < 0 || c.curve_pcs > 12 then
     invalid_arg "curve_pcs must be in 0..12";
   if
@@ -312,6 +362,29 @@ let window_of_yojson j =
       (match j |> member "horizon_days" with `Null -> 1 | v -> to_int v);
   }
 
+let number_of_json = function
+  | `Float x -> x
+  | `Int i -> float_of_int i
+  | `String s -> float_of_string s
+  | _ -> invalid_arg "expected number or decimal string"
+
+let var_limit_to_yojson (l : var_limit) =
+  `Assoc
+    [
+      ("type", `String (var_limit_type_to_string l.limit_type));
+      ("value", `Float l.value);
+      ("horizon_days", `Int l.horizon_days);
+      ("confidence", `Float l.confidence);
+    ]
+
+let var_limit_of_yojson j =
+  {
+    limit_type = j |> member "type" |> to_string |> var_limit_type_of_string;
+    value = j |> member "value" |> number_of_json;
+    horizon_days = j |> member "horizon_days" |> to_int;
+    confidence = j |> member "confidence" |> number_of_json;
+  }
+
 let to_yojson c =
   let backtest =
     match c.backtest with
@@ -329,6 +402,12 @@ let to_yojson c =
     match c.horizon_method with
     | Sqrt_h -> []
     | m -> [ ("horizon_method", `String (horizon_method_to_string m)) ]
+  in
+  (* RIS-27: omit var_limit when absent so default config JSON/hash is stable. *)
+  let var_limit =
+    match c.var_limit with
+    | None -> []
+    | Some l -> [ ("var_limit", var_limit_to_yojson l) ]
   in
   `Assoc
     ([
@@ -370,7 +449,7 @@ let to_yojson c =
        ("vol_pcs", `Int c.vol_pcs);
        ("vol_universe", `List (List.map (fun s -> `String s) c.vol_universe));
      ]
-    @ horizon_method @ backtest)
+    @ horizon_method @ var_limit @ backtest)
 
 let of_yojson j =
   let method_ =
@@ -427,6 +506,10 @@ let of_yojson j =
     seed = j |> member "seed" |> to_int;
     component_confidence = j |> member "component_confidence" |> to_number;
     ucits_limit = j |> member "ucits_limit" |> to_number;
+    var_limit =
+      (match j |> member "var_limit" with
+      | `Null -> None
+      | v -> Some (var_limit_of_yojson v));
     stress = j |> member "stress" |> to_list |> List.map scenario_of_yojson;
     stress_macro =
       (match j |> member "stress_macro" with

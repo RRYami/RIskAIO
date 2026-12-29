@@ -36,10 +36,73 @@ type result_row = {
   value_currency : string option;
 }
 
+(** RIS-27: VaR limit utilisation for the configured limit horizon/confidence.
+    VaR is a positive loss; [remaining = limit_amount - var] (negative on
+    breach) and [breach] is strict ([var > limit_amount]); equality is not a
+    breach. For [pct_nav], [limit_amount = value * nav] and NAV must be > 0. *)
+type var_limit_result = {
+  limit_type : Config.var_limit_type;
+  value : float;
+  limit_amount : float;
+  currency : string;
+  horizon_days : int;
+  confidence : float;
+  var : float;
+  utilisation : float;
+  remaining : float;
+  breach : bool;
+}
+
+let var_limit_result_to_yojson (r : var_limit_result) =
+  `Assoc
+    [
+      ("type", `String (Config.var_limit_type_to_string r.limit_type));
+      ("value", `Float r.value);
+      ("limit_amount", `Float r.limit_amount);
+      ("currency", `String r.currency);
+      ("horizon_days", `Int r.horizon_days);
+      ("confidence", `Float r.confidence);
+      ("var", `Float r.var);
+      ("utilisation", `Float r.utilisation);
+      ("remaining", `Float r.remaining);
+      ("breach", `Bool r.breach);
+    ]
+
+let var_limit_result_of_yojson j =
+  let open Yojson.Basic.Util in
+  let num k = j |> member k |> Config.number_of_json in
+  {
+    limit_type =
+      j |> member "type" |> to_string |> Config.var_limit_type_of_string;
+    value = num "value";
+    limit_amount = num "limit_amount";
+    currency = j |> member "currency" |> to_string;
+    horizon_days = j |> member "horizon_days" |> to_int;
+    confidence = num "confidence";
+    var = num "var";
+    utilisation = num "utilisation";
+    remaining = num "remaining";
+    breach = j |> member "breach" |> to_bool;
+  }
+
+let var_limit_amount ~base ~nav (l : Config.var_limit) =
+  match l.limit_type with
+  | Config.Amount -> l.value
+  | Config.Pct_nav ->
+      if not (Float.is_finite nav && nav > 0.) then
+        raise
+          (Engine_config_error
+             (Printf.sprintf
+                "config.var_limit: pct_nav requires positive NAV in %s (got \
+                 %.17g)"
+                base nav));
+      l.value *. nav
+
 type engine_result = {
   rows : result_row list;
   pnl : (string * float array) list;  (** "h1", "h10", ... per-scenario P&L *)
   diagnostics : (string * Yojson.Basic.t) list;
+  var_limit : var_limit_result option;  (** RIS-27; None when no limit *)
 }
 
 let dimensions = [ "position"; "issuer"; "sector"; "country"; "currency" ]
@@ -1331,6 +1394,8 @@ let exposure_rows pricer (book : Pricing.book) =
 
 let run_engine (inputs : engine_inputs) (config : Config.run_config)
     ?(macro_stress : macro_stress option = None) ?(should_cancel = None) () =
+  Config.validate_horizons config.horizons;
+  Config.validate_var_limit config;
   let state = Market.market_state inputs.bundle inputs.as_of in
   let rp = inputs.row_portfolios in
   let book =
@@ -1380,6 +1445,7 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
     && config.horizon_method = Config.Overlapping
   in
   let pnl = ref [] in
+  let var_limit_result = ref None in
   List.iter
     (fun h ->
       let shocks, scale, horizon_weights, vol_states =
@@ -1476,26 +1542,76 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
               };
             ]
             :: !batches;
-          if alpha = 0.99 && h = 20 then
-            let ucits = if nav = 0. then Float.nan else tail.var /. nav in
-            batches :=
-              [
+          (if alpha = 0.99 && h = 20 then
+             let ucits = if nav = 0. then Float.nan else tail.var /. nav in
+             batches :=
+               [
+                 {
+                   view = "summary";
+                   dimension = None;
+                   key = None;
+                   measure = "ucits_var_pct_nav";
+                   slice =
+                     meta
+                     @ [
+                         ("limit", `Float config.ucits_limit);
+                         ("breach", `Bool (ucits > config.ucits_limit));
+                       ];
+                   value = ucits;
+                   value_currency = None;
+                 };
+               ]
+               :: !batches);
+          (match config.var_limit with
+          | Some lim
+            when h = lim.Config.horizon_days
+                 && abs_float (alpha -. lim.Config.confidence) < 1e-12 ->
+              let limit_amount = var_limit_amount ~base ~nav lim in
+              let utilisation = tail.var /. limit_amount in
+              let remaining = limit_amount -. tail.var in
+              let breach = tail.var > limit_amount in
+              let limit_result =
                 {
-                  view = "summary";
-                  dimension = None;
-                  key = None;
-                  measure = "ucits_var_pct_nav";
-                  slice =
-                    meta
-                    @ [
-                        ("limit", `Float config.ucits_limit);
-                        ("breach", `Bool (ucits > config.ucits_limit));
-                      ];
-                  value = ucits;
-                  value_currency = None;
-                };
-              ]
-              :: !batches)
+                  limit_type = lim.Config.limit_type;
+                  value = lim.Config.value;
+                  limit_amount;
+                  currency = base;
+                  horizon_days = h;
+                  confidence = alpha;
+                  var = tail.var;
+                  utilisation;
+                  remaining;
+                  breach;
+                }
+              in
+              var_limit_result := Some limit_result;
+              batches :=
+                [
+                  {
+                    view = "summary";
+                    dimension = None;
+                    key = None;
+                    measure = "var_limit_utilisation";
+                    slice =
+                      meta
+                      @ [
+                          ( "type",
+                            `String
+                              (Config.var_limit_type_to_string
+                                 lim.Config.limit_type) );
+                          ("value", `Float lim.Config.value);
+                          ("limit_amount", `Float limit_amount);
+                          ("currency", `String base);
+                          ("var", `Float tail.var);
+                          ("remaining", `Float remaining);
+                          ("breach", `Bool breach);
+                        ];
+                    value = utilisation;
+                    value_currency = None;
+                  };
+                ]
+                :: !batches
+          | _ -> ()))
         (List.sort_uniq Float.compare config.confidences);
       let cmeta =
         [
@@ -1605,8 +1721,15 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
                (Pricing.curve_resolutions book)) );
       ]
   in
+  (match (config.var_limit, !var_limit_result) with
+  | Some _, None ->
+      raise
+        (Engine_config_error
+           "config.var_limit: horizon/confidence was not in the computed set")
+  | _ -> ());
   {
     rows = List.concat (List.rev !batches);
     pnl = List.rev !pnl;
     diagnostics = diag;
+    var_limit = !var_limit_result;
   }

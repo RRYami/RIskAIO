@@ -41,6 +41,7 @@ type t = {
   mutable rows : Yojson.Basic.t list;
   mutable pnl : (string * float array) list;
   mutable diagnostics : (string * Yojson.Basic.t) list;
+  mutable var_limit : Run.var_limit_result option;
 }
 
 let is_terminal = function
@@ -48,6 +49,11 @@ let is_terminal = function
   | Queued | Running -> false
 
 let error_of_status = function Failed s -> Some s | _ -> None
+
+let var_limit_field j =
+  match j.var_limit with
+  | None -> []
+  | Some v -> [ ("var_limit", Run.var_limit_result_to_yojson v) ]
 
 let to_yojson ?(with_rows = true) (j : t) =
   `Assoc
@@ -64,6 +70,7 @@ let to_yojson ?(with_rows = true) (j : t) =
        ("diagnostics", `Assoc j.diagnostics);
        ("pnl_horizons", `List (List.map (fun (h, _) -> `String h) j.pnl));
      ]
+    @ var_limit_field j
     @ if with_rows then [ ("rows", `List j.rows) ] else [])
 
 (** Empty placeholder inputs for jobs reloaded from persistence. Reloaded jobs
@@ -93,26 +100,27 @@ let placeholder_inputs as_of base_currency =
     the Postgres backend; the memory backend keeps the value. *)
 let payload_to_yojson (j : t) =
   `Assoc
-    [
-      ("id", `String j.id);
-      ("created", `Float j.created);
-      ("finished", match j.finished with None -> `Null | Some f -> `Float f);
-      ("status", `String (string_of_status j.status));
-      ( "error",
-        match error_of_status j.status with None -> `Null | Some s -> `String s
-      );
-      ("as_of", `String (Calendar.to_string j.as_of));
-      ("base_currency", `String j.base_currency);
-      ("config", Config.to_yojson j.config);
-      ("diagnostics", `Assoc j.diagnostics);
-      ("rows", `List j.rows);
-      ( "pnl",
-        `Assoc
-          (List.map
-             (fun (h, a) ->
-               (h, `List (List.map (fun x -> `Float x) (Array.to_list a))))
-             j.pnl) );
-    ]
+    ([
+       ("id", `String j.id);
+       ("created", `Float j.created);
+       ("finished", match j.finished with None -> `Null | Some f -> `Float f);
+       ("status", `String (string_of_status j.status));
+       ( "error",
+         match error_of_status j.status with None -> `Null | Some s -> `String s
+       );
+       ("as_of", `String (Calendar.to_string j.as_of));
+       ("base_currency", `String j.base_currency);
+       ("config", Config.to_yojson j.config);
+       ("diagnostics", `Assoc j.diagnostics);
+       ("rows", `List j.rows);
+       ( "pnl",
+         `Assoc
+           (List.map
+              (fun (h, a) ->
+                (h, `List (List.map (fun x -> `Float x) (Array.to_list a))))
+              j.pnl) );
+     ]
+    @ var_limit_field j)
 
 let payload_of_yojson (j : Yojson.Basic.t) =
   let open Yojson.Basic.Util in
@@ -146,4 +154,8 @@ let payload_of_yojson (j : Yojson.Basic.t) =
       |> List.map (fun (h, v) ->
           (h, Array.of_list (v |> to_list |> List.map to_number)));
     diagnostics = j |> member "diagnostics" |> to_assoc;
+    var_limit =
+      (match j |> member "var_limit" with
+      | `Null -> None
+      | v -> Some (Run.var_limit_result_of_yojson v));
   }
