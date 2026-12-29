@@ -99,6 +99,14 @@ let () =
                   "http://localhost:5173, *";
                   "http://localhost:5173,";
                   ",http://localhost:5173";
+                  "HTTP://localhost:5173";
+                  "Http://localhost:5173";
+                  "http://LOCALHOST:5173";
+                  "https://App.example.com";
+                  "http://localhost:65536";
+                  "https://example.com:70000";
+                  "http://localhost:0";
+                  "http://localhost:";
                 ]
               in
               List.iter
@@ -107,7 +115,22 @@ let () =
                   | Error _ -> ()
                   | Ok _ ->
                       Alcotest.failf "expected invalid CORS config: %S" raw)
-                invalid );
+                invalid;
+              (match of_string "http://LOCALHOST:5173" with
+              | Error msg ->
+                  Alcotest.(check bool)
+                    "uppercase host error mentions origin" true
+                    (String.length msg > 0
+                    && String.starts_with ~prefix:"invalid CORS origin" msg)
+              | Ok _ -> Alcotest.fail "expected uppercase host to be invalid");
+              match of_string "http://localhost:65536" with
+              | Error msg ->
+                  Alcotest.(check bool)
+                    "port error mentions port" true
+                    (String.length msg > 0
+                    && String.starts_with ~prefix:"invalid CORS origin" msg)
+              | Ok _ -> Alcotest.fail "expected out-of-range port to be invalid"
+          );
         ] );
       ( "http",
         [
@@ -262,6 +285,39 @@ let () =
               check_error "/v1/nope" `GET "";
               check_error "/api/runs/missing" `GET "";
               check_error "/api/runs" `POST "{" );
+          ( "uncaught-exception",
+            `Quick,
+            fun () ->
+              let svc = api_svc () in
+              let c = cors "http://localhost:5173" in
+              let allowed = "http://localhost:5173" in
+              let req =
+                Cohttp.Request.make ~meth:`POST
+                  ~headers:(Cohttp.Header.of_list (origin_headers allowed))
+                  (Uri.of_string "http://x/api/runs")
+              in
+              let body =
+                Cohttp_lwt.Body.of_stream
+                  (Lwt_stream.from (fun () -> Lwt.fail (Failure "body boom")))
+              in
+              let code, resp, response_body =
+                Lwt_main.run
+                  (let open Lwt.Infix in
+                   Risk_api.Server.callback ~cors:c svc () req body
+                   >>= fun (resp, body) ->
+                   Cohttp_lwt.Body.to_string body >|= fun response_body ->
+                   ( Cohttp.Code.code_of_status (Cohttp.Response.status resp),
+                     resp,
+                     response_body ))
+              in
+              Alcotest.(check int) "status" 500 code;
+              check_header resp "access-control-allow-origin" (Some allowed);
+              check_header resp "vary" (Some "Origin");
+              let json = Yojson.Basic.from_string response_body in
+              let open Yojson.Basic.Util in
+              Alcotest.(check string)
+                "error.code" "internal"
+                (json |> member "error" |> member "code" |> to_string) );
           ( "empty-configuration",
             `Quick,
             fun () ->

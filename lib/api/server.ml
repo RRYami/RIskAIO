@@ -26,25 +26,32 @@ let not_found msg = Errors.respond (Errors.not_found msg)
 
 let callback ?(cors = Cors.empty) svc _conn req body =
   Cors.apply cors req (fun () ->
-      let uri = Cohttp.Request.uri req in
-      let meth = Cohttp.Request.meth req in
-      let path =
-        Uri.path uri |> String.split_on_char '/' |> List.filter (fun s -> s <> "")
+      let handle () =
+        let uri = Cohttp.Request.uri req in
+        let meth = Cohttp.Request.meth req in
+        let path =
+          Uri.path uri |> String.split_on_char '/'
+          |> List.filter (fun s -> s <> "")
+        in
+        match (meth, path) with
+        | `GET, [ "health" ] ->
+            json_response
+              (`Assoc
+                 [
+                   ("status", `String "ok"); ("service", `String "risk-ai-api");
+                 ])
+        | _, "api" :: ("runs" :: _ as rest) -> (
+            match Routes_v1.handle_runs svc meth rest req body with
+            | Some response -> response
+            | None -> not_found "unknown route")
+        | _, "v1" :: rest -> (
+            match Routes_v1.dispatch svc meth rest req body with
+            | Some response -> response
+            | None -> not_found "unknown route")
+        | _, _ -> not_found "unknown route"
       in
-      match meth, path with
-      | `GET, [ "health" ] ->
-          json_response
-            (`Assoc
-              [ ("status", `String "ok"); ("service", `String "risk-ai-api") ])
-      | _, "api" :: ("runs" :: _ as rest) -> (
-          match Routes_v1.handle_runs svc meth rest req body with
-          | Some response -> response
-          | None -> not_found "unknown route")
-      | _, "v1" :: rest -> (
-          match Routes_v1.dispatch svc meth rest req body with
-          | Some response -> response
-          | None -> not_found "unknown route")
-      | _, _ -> not_found "unknown route")
+      Lwt.catch handle (fun exn ->
+          Errors.respond (Errors.internal (Printexc.to_string exn))))
 
 let start ?(cors = Cors.empty) svc ~port =
   Cohttp_lwt_unix.Server.create ~mode:(`TCP (`Port port))

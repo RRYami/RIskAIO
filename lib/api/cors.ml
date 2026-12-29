@@ -14,38 +14,61 @@ let env_var = "CORS_ALLOWED_ORIGINS"
 let allowed_methods = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
 let allowed_headers = "Content-Type, Authorization, Idempotency-Key"
 let max_age = "600"
-let allowed_origins (t : t) = t
 
-let is_valid_origin s =
+let validate_origin s =
   let bad_char c = c = '*' || c = ' ' || c = '\t' || c = '\r' || c = '\n' in
-  s <> ""
-  && (not (String.exists bad_char s))
-  &&
-  try
-    let u = Uri.of_string s in
-    match
-      ( Uri.scheme u,
-        Uri.host u,
-        Uri.userinfo u,
-        Uri.path u,
-        Uri.query u,
-        Uri.fragment u )
-    with
-    | Some (("http" | "https") as _scheme), Some host, None, "", [], None ->
-        host <> ""
-    | _ -> false
-  with _ -> false
+  let invalid reason =
+    Error (Printf.sprintf "invalid CORS origin %S: %s" s reason)
+  in
+  if s = "" then Error "empty CORS origin"
+  else if String.exists bad_char s then invalid "contains forbidden characters"
+  else
+    try
+      let u = Uri.of_string s in
+      match
+        ( Uri.scheme u,
+          Uri.host u,
+          Uri.userinfo u,
+          Uri.path u,
+          Uri.query u,
+          Uri.fragment u )
+      with
+      | Some (("http" | "https") as scheme), Some host, None, "", [], None -> (
+          let prefix = scheme ^ "://" in
+          if
+            String.length s < String.length prefix
+            || String.sub s 0 (String.length prefix) <> prefix
+          then invalid "scheme and host must be lowercase"
+          else
+            let authority =
+              String.sub s (String.length prefix)
+                (String.length s - String.length prefix)
+            in
+            if host = "" then invalid "host is empty"
+            else if authority <> String.lowercase_ascii authority then
+              invalid "host must be lowercase"
+            else if String.ends_with ~suffix:":" authority then
+              invalid "port is empty"
+            else
+              match Uri.port u with
+              | Some p when p < 1 || p > 65535 ->
+                  invalid "port must be between 1 and 65535"
+              | _ -> Ok ())
+      | _ -> invalid "expected scheme://host[:port]"
+    with _ -> invalid "malformed origin"
+
+let is_valid_origin s = validate_origin s |> Result.is_ok
 
 let of_list origins =
   let rec loop acc = function
     | [] -> Ok (List.rev acc)
-    | raw :: rest ->
+    | raw :: rest -> (
         let origin = String.trim raw in
-        if origin = "" then Error "empty CORS origin"
-        else if not (is_valid_origin origin) then
-          Error (Printf.sprintf "invalid CORS origin %S" origin)
-        else if List.mem origin acc then loop acc rest
-        else loop (origin :: acc) rest
+        match validate_origin origin with
+        | Error msg -> Error msg
+        | Ok () ->
+            if List.mem origin acc then loop acc rest
+            else loop (origin :: acc) rest)
   in
   loop [] origins
 
