@@ -14,7 +14,7 @@ snapshot under ``fixtures/ai-tech-hedged-2026-12-15/``:
   zeros on the Q14 grid with the exact algorithm in
   ``data/src/riskai_data/curves.py`` and stored as curve ``GOV:US:USD``;
 * ECB euro area AAA government bond Svensson continuously compounded spot
-  rates, converted from percent to decimal and stored as ``GOV:EA_AAA:EUR``
+  rates (YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_*), converted from percent to decimal and stored as ``GOV:EA_AAA:EUR``
   (1M is flat short-end extrapolation = 3M);
 * ECB EXR USD/EUR cross-check of the 2026-12-15 EURUSD close, recorded in the
   manifest.
@@ -116,7 +116,7 @@ TREASURY_URLS = [
 ]
 ECB_CURVE_URL = (
     "https://data-api.ecb.europa.eu/service/data/YC/"
-    "B.U2.EUR.4F.G_N_A.SV_C_YM."
+    "B.U2.EUR.4F.G_N_C.SV_C_YM."
     "SR_3M+SR_6M+SR_1Y+SR_2Y+SR_3Y+SR_5Y+SR_7Y+SR_10Y+SR_15Y+SR_20Y+SR_30Y"
     "?startPeriod=2025-07-01&endPeriod=2026-12-15&format=csvdata"
 )
@@ -350,6 +350,8 @@ def fetch_ecb_curve() -> dict[str, dict[str, float]]:
     for row in reader:
         key = row["KEY"]
         ds = row["TIME_PERIOD"]
+        if not key.startswith("YC.B.U2.EUR.4F.G_N_C.SV_C_YM.SR_"):
+            raise RuntimeError(f"unexpected ECB curve series for GOV:EA_AAA:EUR: {key}")
         if ds > AS_OF:
             continue
         suffix = key.rsplit(".", 1)[-1]
@@ -936,7 +938,7 @@ def build_snapshot() -> dict[str, Any]:
                 "data/src/riskai_data/curves.py::treasury_zero_from_dgs"
             ),
             "ecb_curve": (
-                "ECB Data Portal YC/B.U2.EUR.4F.G_N_A.SV_C_YM (AAA "
+                "ECB Data Portal YC/B.U2.EUR.4F.G_N_C.SV_C_YM (AAA "
                 "government bond Svensson continuous spot rates)"
             ),
             "ecb_exr": "ECB Data Portal EXR/D.USD.EUR.SP00.A",
@@ -949,7 +951,7 @@ def build_snapshot() -> dict[str, Any]:
                 "prior real observations are carried forward."
             ),
             "us_treasury_zero_curve": "GOV:US:USD",
-            "ecb_curve": "GOV:EA_AAA:EUR (1M = SR_3M flat short-end)",
+            "ecb_curve": "ECB YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_* stored as GOV:EA_AAA:EUR (1M = SR_3M flat short-end)",
             "fx": "rate_to_eur = EUR per 1 unit; USD = 1 / EURUSD close",
             "realised_vol": (
                 "sample stdev (ddof=1) of 252 observed trading-day log "

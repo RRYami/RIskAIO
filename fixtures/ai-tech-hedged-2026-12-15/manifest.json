@@ -6,23 +6,23 @@
     },
     "holdings.csv": {
       "bytes": 919,
-      "sha256": "308c396645b9311897bdfe01ed4f61482a96f9d98a8ba196ee81bbd89b000920"
+      "sha256": "cacf4e52a73132da6cb31871ad4ddf79790d6baf02136aa61c2de02cfb8f8817"
     },
     "holdings.json": {
       "bytes": 3210,
-      "sha256": "84555669a54b60dbedddadede6e6ed2b5b55d143cbd6cd652b94acf6ca906ddc"
+      "sha256": "9dcca6ccc7be9e85cb7068c2732d0c0319027e024ea221f0cc7853d87c996eec"
     },
     "instruments.json": {
       "bytes": 7657,
       "sha256": "c502b42c411ce3d786b08a43bc7e15b3d1702e9f627e2546da45ee1ef169d8af"
     },
     "marketdata.json": {
-      "bytes": 2145227,
-      "sha256": "9719bdfdbd47b242e532a225428b62216b7984b995a253a02b7b8972c8b1f7c8"
+      "bytes": 2145739,
+      "sha256": "815773df169c269b5ca61356ccff74ac005e3dd09eebfec1819dc79576d0e875"
     },
     "marketdata/curves.csv": {
-      "bytes": 444058,
-      "sha256": "63ae82170ba955b732d976eb602a5f6b534e0220bfec23d0a76bb8f45b2e0b2f"
+      "bytes": 444570,
+      "sha256": "9e2b73b765f96f5724ef3e8529acf26e527d4189f7ab2c0a1dcdd1436842b5c1"
     },
     "marketdata/dividends.csv": {
       "bytes": 210,
@@ -106,10 +106,10 @@
     },
     "net_option_premium_usd": "-64728.942591166415",
     "net_option_premium_eur": "-60250.990883197213",
-    "fx_forward_market_value_eur": "-607429.473228674382",
+    "fx_forward_market_value_eur": "-611518.452353274450",
     "cash_eur_balance": "60250.990883197213",
-    "nav_eur_before_cash_update": "9392123.953942958266",
-    "nav_eur": "9392123.953942958266"
+    "nav_eur_before_cash_update": "9388034.974818358198",
+    "nav_eur": "9388034.974818358198"
   },
   "as_of": "2026-12-15",
   "business_days": 360,
@@ -144,13 +144,13 @@
   "method": {
     "date_axis": "TARGET2 business days 2025-07-22..2026-12-15 (360 days; superset of Demo's 300 days). On closed-exchange holidays prior real observations are carried forward.",
     "dividends": "ln(1 + sum(dividends in (2025-12-15, 2026-12-15]) / unadjusted close on 2026-12-15)",
-    "ecb_curve": "GOV:EA_AAA:EUR (1M = SR_3M flat short-end)",
+    "ecb_curve": "ECB YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_* stored as GOV:EA_AAA:EUR (1M = SR_3M flat short-end)",
     "fx": "rate_to_eur = EUR per 1 unit; USD = 1 / EURUSD close",
     "realised_vol": "sample stdev (ddof=1) of 252 observed trading-day log returns * sqrt(252)",
     "us_treasury_zero_curve": "GOV:US:USD"
   },
   "sources": {
-    "ecb_curve": "ECB Data Portal YC/B.U2.EUR.4F.G_N_A.SV_C_YM (AAA government bond Svensson continuous spot rates)",
+    "ecb_curve": "ECB Data Portal YC/B.U2.EUR.4F.G_N_C.SV_C_YM (AAA government bond Svensson continuous spot rates)",
     "ecb_exr": "ECB Data Portal EXR/D.USD.EUR.SP00.A",
     "equities_ndx_vxn_fx": "Yahoo Finance via yfinance (auto_adjust=False), daily closes 2025-07-01..2026-12-15",
     "us_treasury": "US Treasury daily Treasury par yield curve rates (2025, 2026), bootstrapped to continuous zeros with data/src/riskai_data/curves.py::treasury_zero_from_dgs"

@@ -13,6 +13,9 @@ The script inserts, with deterministic uuid5 ids and ``ON CONFLICT DO NOTHING``:
 * the 2026-12-15 position snapshot (14 positions);
 * all six market-data sets from the fixture snapshot.
 
+Curve sources: GOV:EA_AAA:EUR is ECB YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_*
+(AAA euro-area government bonds); GOV:US:USD is the US Treasury curve.
+
 ``--schema NAME`` sets a transaction-local ``search_path`` so the seed can run
 inside an isolated schema without writing to ``public``. Existing conflicting
 rows are left unchanged and reported as warnings. Connection uses
@@ -102,6 +105,18 @@ def build_seed_sql(schema: str | None = None) -> tuple[str, dict[str, Any]]:
     manifest = json.loads((FIXTURE_DIR / "manifest.json").read_text())
     fixture_config = json.loads((FIXTURE_DIR / "config.json").read_text())
     as_of = str(manifest["as_of"])
+
+    eur_source = manifest.get("sources", {}).get("ecb_curve", "")
+    if not eur_source.startswith("ECB Data Portal YC/B.U2.EUR.4F.G_N_C.SV_C_YM "):
+        raise RuntimeError(
+            "GOV:EA_AAA:EUR must come from ECB YC/B.U2.EUR.4F.G_N_C.SV_C_YM"
+        )
+    curve_ids = {r["curve_id"] for r in marketdata["curves"]}
+    if curve_ids != {"GOV:EA_AAA:EUR", "GOV:US:USD"}:
+        raise RuntimeError(f"unexpected curve ids in snapshot: {sorted(curve_ids)}")
+    for name in ("prices", "fx", "curves"):
+        if any(str(r["date"]) > as_of for r in marketdata[name]):
+            raise RuntimeError(f"{name} contains data after {as_of}")
 
     entity_rows = [[ENTITY_ID, "Demo"]]
 
