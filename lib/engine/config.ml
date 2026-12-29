@@ -606,13 +606,6 @@ let cfg_parse_array path parse_item j =
   in
   go 0 [] items
 
-let cfg_enum path to_string parse = function
-  | `String s -> (
-      match parse s with
-      | Some v -> Ok v
-      | None -> cfg_error path (Printf.sprintf "unknown %s: %s" to_string s))
-  | _ -> cfg_error path "expected string"
-
 let cfg_method path (v : Yojson.Basic.t) : (method_, field_error) result =
   match v with
   | `String "historical" -> Ok Historical
@@ -951,5 +944,3 @@ let of_partial_yojson j =
   let* config = parse_run_config j in
   let* () = validate_with_fields config in
   Ok config
-
-let of_yojson_partial = of_partial_yojson

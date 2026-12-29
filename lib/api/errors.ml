@@ -36,3 +36,6 @@ let validation ?(status = `Bad_request) ?(field = "") message =
 
 let not_found ?(field = "") message =
   make ~status:`Not_found ~code:"not_found" ~field message
+
+let internal ?(field = "") message =
+  make ~status:`Internal_server_error ~code:"internal" ~field message
