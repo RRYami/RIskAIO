@@ -118,6 +118,7 @@ let run_job svc macro_loader (job : Job.t) run_fn =
       job.Job.rows <- List.map Run.as_json res.Run.rows;
       job.Job.pnl <- res.Run.pnl;
       job.Job.diagnostics <- res.Run.diagnostics;
+      job.Job.var_limit <- res.Run.var_limit;
       job.Job.finished <- Some (Unix.gettimeofday ());
       svc.store.update job)
     (function
@@ -151,6 +152,7 @@ let submit ?runner ?macro_runner ?macro_loader svc ~inputs ~config =
         rows = [];
         pnl = [];
         diagnostics = [];
+        var_limit = None;
       }
   in
   ignore (flag_of svc id);

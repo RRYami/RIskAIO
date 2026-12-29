@@ -174,6 +174,7 @@ let full_config : Config.run_config =
     seed = 7;
     component_confidence = 0.95;
     ucits_limit = 0.1;
+    var_limit = None;
     stress =
       [
         {
