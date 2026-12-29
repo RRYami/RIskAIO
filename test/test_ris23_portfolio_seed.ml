@@ -6,7 +6,9 @@
     carries a macro stress scenario.
 
     Gated on [DATABASE_URL] so the normal unit suite passes without a database.
-    Run after `make db-seed-demo`: [DATABASE_URL=... dune runtest]. *)
+    Each test creates its own isolated schema, applies the migrations it needs,
+    seeds fixture data into that schema, and drops the schema on exit. Run with
+    [DATABASE_URL=... dune runtest]. *)
 
 open Risk_core
 
@@ -25,76 +27,241 @@ let panel_dir () =
       if Sys.file_exists (Filename.concat rel "series_panel.csv") then Some rel
       else None
 
-let test_market_pg_load_bundle () =
+let abs_path path =
+  if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path
+  else path
+
+let repo_root () =
+  let rec walk dir =
+    if Sys.file_exists (Filename.concat dir "db/migrate.sh") then dir
+    else
+      let parent = Filename.dirname dir in
+      if String.equal parent dir then
+        failf "cannot locate repository root from %s" (Sys.getcwd ())
+      else walk parent
+  in
+  walk (Sys.getcwd ())
+
+let environment_with overrides =
+  let overridden key =
+    List.exists (fun (k, _) -> String.equal k key) overrides
+  in
+  let key_of entry =
+    match String.index_opt entry '=' with
+    | Some i -> String.sub entry 0 i
+    | None -> entry
+  in
+  let inherited =
+    Array.to_list (Unix.environment ())
+    |> List.filter (fun entry -> not (overridden (key_of entry)))
+  in
+  let additions = List.map (fun (key, value) -> key ^ "=" ^ value) overrides in
+  Array.of_list (inherited @ additions)
+
+let run_command ?(env = Unix.environment ()) prog args =
+  let argv = Array.of_list (prog :: args) in
+  let pid =
+    Unix.create_process_env prog argv env Unix.stdin Unix.stdout Unix.stderr
+  in
+  match snd (Unix.waitpid [] pid) with
+  | Unix.WEXITED 0 -> ()
+  | Unix.WEXITED code ->
+      failf "%s %s exited with status %d" prog (String.concat " " args) code
+  | Unix.WSIGNALED signal ->
+      failf "%s %s killed by signal %d" prog (String.concat " " args) signal
+  | Unix.WSTOPPED signal ->
+      failf "%s %s stopped by signal %d" prog (String.concat " " args) signal
+
+let rec remove_tree path =
+  match (Unix.lstat path).Unix.st_kind with
+  | Unix.S_DIR ->
+      Array.iter
+        (fun name -> remove_tree (Filename.concat path name))
+        (Sys.readdir path);
+      Unix.rmdir path
+  | _ -> Unix.unlink path
+
+let schema_counter = ref 0
+
+let fresh_schema_name prefix =
+  incr schema_counter;
+  Printf.sprintf "%s_%d_%d_%d" prefix (Unix.getpid ())
+    (int_of_float (Unix.gettimeofday () *. 1000.) mod 1_000_000_000)
+    !schema_counter
+
+let seed_schema ~env ~root ~panel ~schema url =
+  let tmp_dir =
+    Filename.concat (Filename.get_temp_dir_name ()) ("ris23_" ^ schema)
+  in
+  Unix.mkdir tmp_dir 0o700;
+  Fun.protect
+    ~finally:(fun () -> try remove_tree tmp_dir with Unix.Unix_error _ -> ())
+    (fun () ->
+      let demo_dir = Filename.concat tmp_dir "demo-v1" in
+      run_command ~env "python3"
+        [
+          Filename.concat root "python/export_fixtures.py";
+          "--out";
+          demo_dir;
+          "--seed";
+          "42";
+          "--curve-profile";
+          "gold";
+        ];
+      let sql_path = Filename.concat tmp_dir "seed.sql" in
+      let py =
+        String.concat "\n"
+          [
+            "import importlib.util, sys";
+            "from pathlib import Path";
+            "spec = importlib.util.spec_from_file_location('seed_demo', \
+             sys.argv[1])";
+            "mod = importlib.util.module_from_spec(spec)";
+            "spec.loader.exec_module(mod)";
+            "mod.FIXTURE_DIR = Path(sys.argv[2])";
+            "mod.PANEL_DIR = Path(sys.argv[3])";
+            "sql, _ = mod.build_seed_sql()";
+            "Path(sys.argv[4]).write_text(sql)";
+          ]
+      in
+      run_command ~env "python3"
+        [
+          "-c";
+          py;
+          Filename.concat root "scripts/seed_demo.py";
+          demo_dir;
+          panel;
+          sql_path;
+        ];
+      run_command ~env "psql"
+        [ "-X"; "-q"; "-v"; "ON_ERROR_STOP=1"; "-d"; url; "-f"; sql_path ])
+
+let with_isolated_schema prefix (f : Caqti_lwt.connection -> string -> 'a Lwt.t)
+    =
   match Sys.getenv_opt "DATABASE_URL" with
   | None | Some "" -> Alcotest.skip ()
-  | Some url -> (
-      let open Lwt.Infix in
-      let bundle =
-        Lwt_main.run
-          ( Risk_api.Pg.connect (String.trim url) >>= fun conn ->
-            Risk_api.Market_pg.load_bundle conn )
+  | Some url ->
+      let url = String.trim url in
+      let root = repo_root () in
+      let schema = fresh_schema_name prefix in
+      let qschema = "\"" ^ schema ^ "\"" in
+      let env =
+        environment_with
+          [ ("DATABASE_URL", url); ("PGOPTIONS", "-c search_path=" ^ schema) ]
       in
-      let prices = bundle.Marketdata.prices in
-      let fx = bundle.Marketdata.fx in
-      let curves = bundle.Marketdata.curves in
-      let vols = bundle.Marketdata.vols in
-      let spreads = bundle.Marketdata.spreads in
-      let dividends = bundle.Marketdata.dividends in
-      if prices = [] then failf "seeded bundle has no prices";
-      if fx = [] then failf "seeded bundle has no fx";
-      if curves = [] then failf "seeded bundle has no curves";
-      if vols = [] then failf "seeded bundle has no vols";
-      if spreads = [] then failf "seeded bundle has no spreads";
-      if dividends = [] then failf "seeded bundle has no dividends";
-      (try Risk_db.Db.check_curve_grid curves
-       with Invalid_argument msg ->
-         failf "seeded curve grid check failed: %s" msg);
-      let curve_ids =
-        List.map (fun (r : Marketdata.curve_row) -> r.curve_id) curves
+      let setup () =
+        let db_dir = Filename.concat root "db" in
+        List.iter
+          (fun file ->
+            run_command ~env "psql"
+              [
+                "-X";
+                "-q";
+                "-v";
+                "ON_ERROR_STOP=1";
+                "-d";
+                url;
+                "-f";
+                Filename.concat db_dir file;
+              ])
+          [ "schema.sql"; "runs.sql"; "stress.sql"; "portfolios.sql" ];
+        let panel =
+          match panel_dir () with
+          | Some dir -> abs_path dir
+          | None ->
+              failf "synthetic stress panel missing (run make stress-panel)"
+        in
+        seed_schema ~env ~root ~panel ~schema url
+      in
+      let open Lwt.Infix in
+      let fail_wrap p =
+        Lwt.bind p (function
+          | Ok v -> Lwt.return v
+          | Error e -> Lwt.fail_with ("db: " ^ Caqti.Error.show e))
+      in
+      Lwt_main.run
+        ( Risk_api.Pg.connect url >>= fun conn ->
+          let module C = (val conn : Caqti_lwt.CONNECTION) in
+          let exec sql =
+            let open Caqti_request.Infix in
+            let req = Caqti_type.(unit ->. unit) sql in
+            fail_wrap (C.exec req ())
+          in
+          exec ("CREATE SCHEMA " ^ qschema) >>= fun () ->
+          Lwt.finalize
+            (fun () ->
+              try
+                setup ();
+                exec ("SET search_path TO " ^ qschema) >>= fun () ->
+                f conn schema
+              with exn -> Lwt.fail exn)
+            (fun () ->
+              exec "RESET search_path" >>= fun () ->
+              exec ("DROP SCHEMA IF EXISTS " ^ qschema ^ " CASCADE")) )
+
+let test_market_pg_load_bundle () =
+  let bundle =
+    with_isolated_schema "ris23_market" (fun conn _schema ->
+        Risk_api.Market_pg.load_bundle conn)
+  in
+  let prices = bundle.Marketdata.prices in
+  let fx = bundle.Marketdata.fx in
+  let curves = bundle.Marketdata.curves in
+  let vols = bundle.Marketdata.vols in
+  let spreads = bundle.Marketdata.spreads in
+  let dividends = bundle.Marketdata.dividends in
+  if prices = [] then failf "seeded bundle has no prices";
+  if fx = [] then failf "seeded bundle has no fx";
+  if curves = [] then failf "seeded bundle has no curves";
+  if vols = [] then failf "seeded bundle has no vols";
+  if spreads = [] then failf "seeded bundle has no spreads";
+  if dividends = [] then failf "seeded bundle has no dividends";
+  (try Risk_db.Db.check_curve_grid curves
+   with Invalid_argument msg -> failf "seeded curve grid check failed: %s" msg);
+  let curve_ids =
+    List.map (fun (r : Marketdata.curve_row) -> r.curve_id) curves
+    |> List.sort_uniq String.compare
+  in
+  List.iter
+    (fun id ->
+      if not (List.mem id curve_ids) then
+        failf "seeded bundle missing curve %s (present: %s)" id
+          (String.concat ", " curve_ids))
+    [ "GOV:EA:EUR"; "GOV:EA_AAA:EUR" ];
+  List.iter
+    (fun id ->
+      if List.mem id curve_ids then
+        failf "seeded bundle contains forbidden curve alias %s" id)
+    [ "SWAP:EUR"; "SWAP:USD"; "SWAP:GBP" ];
+  let latest =
+    List.fold_left
+      (fun acc (r : Marketdata.curve_row) ->
+        match acc with
+        | None -> Some r.date
+        | Some d -> if Calendar.compare r.date d > 0 then Some r.date else acc)
+      None curves
+  in
+  match latest with
+  | None -> failf "seeded bundle has no latest curve date"
+  | Some d ->
+      let on_latest =
+        curves
+        |> List.filter (fun (r : Marketdata.curve_row) ->
+               Calendar.equal r.date d)
+        |> List.map (fun (r : Marketdata.curve_row) -> r.curve_id)
         |> List.sort_uniq String.compare
       in
       List.iter
         (fun id ->
-          if not (List.mem id curve_ids) then
-            failf "seeded bundle missing curve %s (present: %s)" id
-              (String.concat ", " curve_ids))
-        [ "GOV:EA:EUR"; "GOV:EA_AAA:EUR" ];
-      List.iter
-        (fun id ->
-          if List.mem id curve_ids then
-            failf "seeded bundle contains forbidden curve alias %s" id)
-        [ "SWAP:EUR"; "SWAP:USD"; "SWAP:GBP" ];
-      let latest =
-        List.fold_left
-          (fun acc (r : Marketdata.curve_row) ->
-            match acc with
-            | None -> Some r.date
-            | Some d ->
-                if Calendar.compare r.date d > 0 then Some r.date else acc)
-          None curves
-      in
-      match latest with
-      | None -> failf "seeded bundle has no latest curve date"
-      | Some d ->
-          let on_latest =
-            curves
-            |> List.filter (fun (r : Marketdata.curve_row) ->
-                   Calendar.equal r.date d)
-            |> List.map (fun (r : Marketdata.curve_row) -> r.curve_id)
-            |> List.sort_uniq String.compare
-          in
-          List.iter
-            (fun id ->
-              if not (List.mem id on_latest) then
-                failf "seeded bundle missing %s on latest curve date %s" id
-                  (Calendar.to_string d))
-            [ "GOV:EA:EUR"; "GOV:EA_AAA:EUR" ])
+          if not (List.mem id on_latest) then
+            failf "seeded bundle missing %s on latest curve date %s" id
+              (Calendar.to_string d))
+        [ "GOV:EA:EUR"; "GOV:EA_AAA:EUR" ]
 
 let test_raw_macro_panel_and_demo_stress_macro () =
   match Sys.getenv_opt "DATABASE_URL" with
   | None | Some "" -> Alcotest.skip ()
-  | Some url -> (
+  | Some _ -> (
       match panel_dir () with
       | None -> failf "synthetic stress panel missing (run make stress-panel)"
       | Some dir -> (
@@ -108,39 +275,39 @@ let test_raw_macro_panel_and_demo_stress_macro () =
               in
               Hashtbl.replace expected_counts r.series_id (n + 1))
             panel.rows;
-          let open Lwt.Infix in
-          let fail_wrap f =
-            Lwt.bind f (function
-              | Ok v -> Lwt.return v
-              | Error e -> Lwt.fail_with ("db: " ^ Caqti.Error.show e))
-          in
-          let open Caqti_request.Infix in
-          let defs_req =
-            Caqti_type.(unit ->* t4 string string string string)
-              "SELECT factor_id, family, spec::text, spec_hash FROM \
-               factor_definition WHERE spec_version = 'v2'"
-          in
-          let obs_req =
-            Caqti_type.(string ->* t4 string int int int)
-              "SELECT factor_id, count(*)::int, count(level)::int, \
-               count(ret)::int FROM factor_observations WHERE spec_version = \
-               'v2' AND data_vintage = ? GROUP BY factor_id"
-          in
-          let run_config_req =
-            Caqti_type.(unit ->? string)
-              "SELECT run_config::text FROM portfolios p JOIN entities e ON \
-               e.id = p.entity_id WHERE e.name = 'Demo' AND p.name = 'Demo' \
-               ORDER BY p.id LIMIT 1"
-          in
           let defs, obs, run_config =
-            Lwt_main.run
-              ( Risk_api.Pg.connect (String.trim url) >>= fun conn ->
+            with_isolated_schema "ris23_panel" (fun conn _schema ->
+                let open Lwt.Infix in
+                let fail_wrap f =
+                  Lwt.bind f (function
+                    | Ok v -> Lwt.return v
+                    | Error e -> Lwt.fail_with ("db: " ^ Caqti.Error.show e))
+                in
+                let open Caqti_request.Infix in
+                let defs_req =
+                  Caqti_type.(unit ->* t4 string string string string)
+                    "SELECT factor_id, family, spec::text, spec_hash FROM \
+                     factor_definition WHERE spec_version = 'v2'"
+                in
+                let obs_req =
+                  Caqti_type.(string ->* t4 string int int int)
+                    "SELECT factor_id, count(*)::int, count(level)::int, \
+                     count(ret)::int FROM factor_observations WHERE \
+                     spec_version = 'v2' AND data_vintage = ? GROUP BY \
+                     factor_id"
+                in
+                let run_config_req =
+                  Caqti_type.(unit ->? string)
+                    "SELECT run_config::text FROM portfolios p JOIN entities e \
+                     ON e.id = p.entity_id WHERE e.name = 'Demo' AND p.name = \
+                     'Demo' ORDER BY p.id LIMIT 1"
+                in
                 let module C = (val conn : Caqti_lwt.CONNECTION) in
                 fail_wrap (C.collect_list defs_req ()) >>= fun defs ->
                 fail_wrap (C.collect_list obs_req panel.Stress_panel.vintage)
                 >>= fun obs ->
                 fail_wrap (C.find_opt run_config_req ()) >>= fun run_config ->
-                Lwt.return (defs, obs, run_config) )
+                Lwt.return (defs, obs, run_config))
           in
           let expected_spec_hash =
             "md5:" ^ Digest.to_hex (Digest.string "{}")
