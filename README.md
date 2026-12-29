@@ -1,295 +1,534 @@
-# RiskAI
+# RIskAIO
 
-OCaml 5.3 + dune portfolio risk engine: valuation, exposures, backtesting,
-Monte Carlo, constrained SSVI volatility surfaces, BS-2002 American options,
-bond curves/YTM/convexity, macro stress testing, a REST API worker, and
-Postgres persistence. Calibration, simulation, and pricing are pure OCaml.
-Data ingestion is a separate service; see [`docs/data-architecture.md`](docs/data-architecture.md).
+RIskAIO is a portfolio risk engine with an HTTP API and a market-data platform:
 
-## Capabilities
+- **OCaml 5.3 + dune** risk engine: valuation, exposures, historical/Monte Carlo VaR and ES, component risk, backtesting, constrained SSVI volatility surfaces, European Black and Bjerksund–Stensland 2002 American options, bonds with curves/YTM/duration/convexity, and macro stress testing.
+- **HTTP API** (`risk-ai-api`): JSON over the same engine, with an in-memory store by default or Postgres persistence, partial run configs, CORS, macro stress, multi-horizon VaR, and limit utilisation.
+- **Postgres + TimescaleDB + Dagster/dbt data platform**: append-only Bronze ingestion, dbt Bronze → Gold publishing behind the `v_*` read views, and the entity/portfolio reference-data schema.
 
-- Portfolio valuation, exposures, component P&L, and historical / Monte Carlo risk
-- Backtesting
-- Constrained SSVI volatility surfaces with latent PCA implied-vol shocks
-- European Black and Bjerksund–Stensland 2002 American option pricing, with Brent IV inversion
-- Bond curves (`curve_id`), YTM, duration, and convexity
-- Macro stress testing: panel ingest, factor construction, orthogonalization, ridge betas, S1/S2 scenarios, and validation
-- REST API worker with in-memory or Postgres persistence
-- GitHub Actions CI on `main` and pull requests (OCaml 5.3 build and unit tests)
+The OCaml engine is pure: `lib/core` and `lib/engine` never talk to Postgres. The API worker currently reads only `v_factor_observations` from Postgres for macro stress and writes run and stress-model artifacts; market data is supplied inline in run requests until stored-portfolio market loading lands with RIS-28. The `data/` package owns vendor ingestion and Gold publishing.
 
-## Quickstart (no sudo needed)
-
-```bash
-export PATH="$HOME/.local/bin:$PATH"   # opam lives here
-make switch   # one-time: opam switch create 5.3.0 (compiles OCaml, ~10 min)
-make deps     # dune, alcotest, yojson, ocamlformat, lacaml
-make build
-make test     # full unit suite
-make parity   # fixtures + full suite with fixture-gated tests + engine check
-make perf-big # scaled probe: ~2000 positions (see PERF.md)
-```
-
-## Layout
+## Architecture overview
 
 ```text
-lib/core/     money, calendar, currencies, refdata, marketdata, holdings, csv,
-              stress_panel (macro panel CSV contract loader)
-lib/engine/   config, stats, options, market, pricing, run, backtest,
-              ssvi, surface_constraints, quotes, optim, ssvi_calibration,
-              pca_latent, factors, orthogonalize, stress_model, stress,
-              macro_fit, stress_validation
-lib/db/       Postgres read contract: v_* views → Marketdata.bundle (no DB driver)
-lib/api/      REST worker: jobs, memory/Postgres stores, service, HTTP routes
-db/           schema.sql (market contract), runs.sql (run archive),
-              stress.sql (factor/model registry), portfolios.sql (entities,
-              portfolios, share classes, positions, instruments), bronze.sql,
-              timescale.sql
-data/         uv Python package: Dagster, sources.yaml, extractor protocol
-docs/         stress-panel-contract.md, stress-testing.md,
-              data-architecture.md
-bin/          risk-ai (check | parity), perf, surface (calibrate|recanon|run),
-              dev (book | price | option | bench-run | stress-fit |
-              stress-validate — playground, non-production),
-              api (REST worker — production path),
-              db_smoke (live v_* views end-to-end smoke)
-scripts/      e2e_smoke.sh (migrate → Dagster fixture ingest + dbt → OCaml DB smoke);
-              seed_demo.py (idempotent Demo entity/portfolio + fixture market/factor seed)
-test/         alcotest suites: unit goldens, scipy cross-check, validator
-              injections, CRR-vs-BAW-vs-BS2002 shootout, end-to-end bootstrap
-python/       export_fixtures.py — synthetic fixture generator (stdlib);
-              gen_stress_panel.py — synthetic macro stress panel
-fixtures/     generated (gitignored); soxx-v1 is the real-data demo book
-Plan/         design specs (stress testing, factors, PCA IV shocks)
-.github/workflows/  GitHub Actions CI (path-filtered OCaml + data jobs)
+ vendors (FRED, ECB, Databento, ...)
+              │
+              ▼
+   data/ Python package (Dagster + dbt Core)
+   extractors → Bronze raw.* → dbt → Gold market_* tables / v_* views
+              │
+              ▼
+   Postgres + TimescaleDB (db/*.sql)
+              │  SELECT v_* views           ▲ INSERT risk_runs / stress artifacts
+              ▼                             │
+   OCaml API worker (lib/api, bin/api) ─────┘
+              │
+              ▼
+   lib/engine + lib/core (pure OCaml risk math)
 ```
 
-## Data platform (local)
+| Component | Location | Responsibility |
+|---|---|---|
+| Core contracts | `lib/core/` | Calendar (TARGET2), exact `Money.t`, currencies, reference data, market data, holdings, CSV, stress panel loader, day count |
+| Risk engine | `lib/engine/` | Config, stats, options, market state, pricing, run engine, backtest, SSVI/optimization, PCA vol shocks, factors, orthogonalization, stress model, scenarios, macro fit/validation, portfolio settings |
+| DB read bridge | `lib/db/` | Maps `v_*` view tuples into `Marketdata.bundle` (no database driver) |
+| HTTP API | `lib/api/`, `bin/api.ml` | Job service, memory/Postgres stores, CORS, route dispatch, macro panel loader, Postgres readers |
+| Database DDL | `db/` | Market contract, run archive, stress registry, portfolios/entities, Bronze `raw.*`, Timescale hypertables, idempotent migrations |
+| Data platform | `data/` | `uv` package: Dagster definitions/assets/jobs, extractors, `sources.yaml`, dbt models/tests |
+| Fixture generators | `python/` | Stdlib-only deterministic synthetic fixture and macro stress panel generators |
+| Binaries | `bin/` | `risk-ai` (check/parity), `risk-ai-api`, `risk-ai-db-smoke`, `surface`, `dev` playground, `perf` |
+| Tests | `test/` | Alcotest suites for engine, pricing, oracle/fixture checks, API, stress, portfolio schema seed |
 
-```bash
-make data-sync     # uv sync in data/
-make data-test     # ruff, sqlfluff, dbt parse, pytest, Dagster validate
-make dagster-dev   # http://127.0.0.1:3000
-make db-seed-demo  # idempotent Demo entity/portfolio + Gold-fixture market/factor seed
-make e2e-smoke     # live DB: migrate → Dagster fixture ingest + dbt → OCaml v_* smoke
+### Repository layout
+
+```text
+lib/core/     risk_core   money, calendar, currencies, refdata, marketdata,
+                          holdings, csv, stress_panel, day_count
+lib/engine/   risk_engine config, stats, options, market, pricing, run, backtest,
+                          ssvi, surface_constraints, quotes, optim,
+                          ssvi_calibration, pca_latent, factors, orthogonalize,
+                          stress_model, stress, macro_fit, stress_validation,
+                          curve_policy, portfolio_settings
+lib/db/       risk_db     v_* tuple → Marketdata.bundle (no DB driver)
+lib/api/      risk_api    jobs, stores, service, HTTP routes, CORS,
+                          macro_loader, Market_pg, Stress_pg, Pg
+db/           schema.sql, runs.sql, stress.sql, portfolios.sql, bronze.sql,
+              timescale.sql, migrate.sh, docker-init.sh
+bin/          main.ml (risk-ai check|parity), api.ml (REST worker), db_smoke.ml,
+              dev.ml (playground), surface.ml, perf.ml
+data/         uv Python package: Dagster definitions, extractors, sources.yaml,
+              dbt Core project
+python/       export_fixtures.py, gen_stress_panel.py (stdlib only)
+scripts/      seed_demo.py, e2e_smoke.sh
+test/         alcotest suites
+docs/         stress-panel-contract.md, stress-testing.md, data-architecture.md
+Plan/         design notes for stress testing, factors, PCA IV shocks
+fixtures/     generated, gitignored
 ```
 
-`make db-seed-demo` (`scripts/seed_demo.py`) writes the Demo entity, portfolio,
-EUR share class, 16 fixture positions and shared instruments through the same
-tables a client import uses, along with the six `market_*` sets (Gold curve
-identities, no SWAP aliases) and persisted `factor_definition` /
-`factor_observations` rows for macro stress. Re-running never duplicates rows
-or overwrites edited/conflicting data; conflicts are reported as warnings.
+## Build and run the engine
 
-`make e2e-smoke` (or `bash scripts/e2e_smoke.sh`) needs TimescaleDB running
-(`make db-up`) plus the `data/` and OCaml dependencies. It applies
-`db/migrate.sh`, runs `bronze_gold_fixture_job` (Bronze fixture load +
-`dbt build`), then runs `bin/db_smoke.exe` against `DATABASE_URL` to check the
-curve identities, exact money precision, and engine revaluation on the live
-`v_*` views. Set `DUNE_CMD` to override the dune invocation. Note:
-`make e2e-smoke` expects a clean/fixture database (e.g. `make db-reset`), so
-live vendor rows dated after 2026-12-22 do not shift the default `as_of`.
-
-See [`data/README.md`](data/README.md) and [`docs/data-architecture.md`](docs/data-architecture.md).
-
-## API worker (production path)
-
-`dune exec bin/api.exe -- --port 8080 [--db-url postgresql://...]` — REST +
-JSON over the same engine (memory store by default, Postgres via `db/runs.sql`
-migration when `--db-url` is given):
+System dependencies for the OCaml build are BLAS/LAPACK (`lacaml`), GMP (`zarith`), and libpq (`caqti-driver-postgresql`). Put opam on `PATH` and create the OCaml 5.3.0 switch once:
 
 ```bash
-curl -s http://localhost:8080/health
-curl -s -X POST http://localhost:8080/api/runs \
-  -H 'content-type: application/json' -d @run.json   # 202 {id, status}
-curl -s http://localhost:8080/api/runs/RUN_ID        # status + rows + diagnostics
-curl -s 'http://localhost:8080/api/runs/RUN_ID/pnl?h=h1'
-curl -s -X DELETE http://localhost:8080/api/runs/RUN_ID   # cooperative cancel
+export PATH="$HOME/.local/bin:$PATH"
+make switch    # opam switch create 5.3.0 ocaml-base-compiler.5.3.0
+make deps      # dune, alcotest, yojson, ocamlformat, lacaml, zarith, lwt,
+               # cohttp-lwt-unix, caqti, caqti-lwt, caqti-driver-postgresql
+make build
+make test      # opam exec --switch=5.3.0 -- dune runtest
+make fmt       # dune fmt
 ```
 
-`run.json` carries `{as_of, base_currency, holdings, instruments, marketdata,
-config, surf_fits?}` — the file-fixture shapes, so any parity fixture doubles
-as a request body. Results (rows, per-horizon P&L, diagnostics) persist as one
-JSONB document per run; market inputs are snapshotted by the caller.
+Makefile dune targets use `opam exec --switch=5.3.0 -- dune`. The main Make targets are:
 
-When `config.stress_macro` is non-empty, the worker loads the macro panel from
-Postgres `v_factor_observations` (selecting a vintage available at the run's
-`as_of`), fits the macro stress model server-side, emits `view:"stress"` rows
-for each requested scenario, and persists `diagnostics.stress_model` plus the
-normalized stress-model tables. Missing macro data, fit failures, unknown
-factors, or future-dated scenarios fail the run with an error naming
-`config.stress_macro`. Runs with empty `stress_macro` are unchanged.
+| Target | What it runs |
+|---|---|
+| `make fixtures` | `python3 python/export_fixtures.py --out fixtures/mini-v1 --seed 42` |
+| `make fixtures-gold` | `python3 python/export_fixtures.py --out fixtures/gold-v1 --seed 42 --curve-profile gold` |
+| `make stress-panel` | `python3 python/gen_stress_panel.py --out fixtures/stress-synthetic-v1 --seed 42 --days 750` |
+| `make parity` | `make build`, `make fixtures`, fixture-backed `dune runtest --force`, then `risk-ai parity --fixture fixtures/mini-v1` |
+| `make api` | `dune exec bin/api.exe -- --port 8080` (memory store) |
+| `make perf` / `make perf-big` | scaled engine probes (see `PERF.md`) |
+| `make db-up` / `db-migrate` / `db-seed-demo` / `db-reset` / `db-down` | local TimescaleDB lifecycle |
+| `make data-sync` / `data-test` / `dagster-dev` | data platform setup, checks, UI |
+| `make e2e-smoke` | live DB pipeline + OCaml `db_smoke` check |
 
-`config.horizons` is a non-empty list of unique positive horizons; one run
-emits VaR, ES, component VaR/ES and a P&L vector (`pnl_horizons`) for each
-under the configured `horizon_method` (`sqrt_h` default, or `overlapping`,
-which fails loudly if history is too short). An optional `config.var_limit`
-uses the RIS-23 portfolio shape `{type:"amount"|"pct_nav", value, horizon_days,
-confidence}`; its horizon/confidence must be in the computed set. When set,
-results include `var_limit` and a summary `var_limit_utilisation` row with
-positive-loss VaR, `limit_amount`, `utilisation = var / limit_amount`,
-`remaining = limit_amount - var`, and `breach = var > limit_amount` (equality
-is not a breach). `pct_nav` requires positive NAV and fails otherwise. With no
-limit, limit utilisation is absent. `Portfolio_settings.to_config` is the pure
-adapter from RIS-23 portfolio fields (`var_horizons`, `confidence`,
-`horizon_method`, `var_limit`) to engine config.
-
-`config` is optional and partial: supplied fields merge over the JSON form of
-`Config.default` (`config: {}` and an omitted config both mean the default).
-Explicit values are preserved; arrays replace the default array (so `stress:
-[]` clears the starter scenarios). An explicit `null` on a top-level config
-field resets it to the default; nullable nested fields (`backtest`, scenario
-shock `target`, macro-scenario `window`) treat `null` as absent/none. Unknown
-fields, wrong types, invalid enum values and validation failures return `400`
-(or `422`) with `{"error":{"code":"validation","message":"...","field":
-"config.history_days"}}`; field paths use dotted/indexed notation such as
-`config.confidences[1]` or `config.stress[0].horizon_days`.
-
-`/v1/runs*` mirrors the legacy `/api/runs*` routes through the `/v1` route
-dispatch (registered in `lib/api/routes_v1.ml`); both prefixes remain available
-and share the same request parser and partial-config merge.
-
-CORS is disabled by default. Configure exact browser origins with
-`CORS_ALLOWED_ORIGINS` (comma-separated) or repeat `--cors-origin ORIGIN`
-(overrides the environment variable); invalid origins or wildcards fail at
-startup. Allowed origins are echoed in `Access-Control-Allow-Origin` with
-`Vary: Origin`. `OPTIONS` preflight is handled on all legacy and `/v1` routes
-(`204` with allowed methods `GET, POST, PUT, PATCH, DELETE, OPTIONS`, headers
-`Content-Type, Authorization, Idempotency-Key`, and max-age), and CORS headers
-are applied to error responses too. No credentialed cookies are enabled.
-
-## Dev playground (non-production diagnostics)
-
-`dune exec bin/dev.exe -- ...` — inspect calculations and benchmark the engine:
+Useful binaries after `make build`:
 
 ```bash
-dev.exe book --fixture fixtures/soxx-v1 --base USD        # positions, factors, NAV
-dev.exe price --fixture fixtures/soxx-v1 --base USD --id OPT1 --spot-bump -0.05
-dev.exe bench-run --fixture fixtures/soxx-v1 --base USD --mc 2000   # stage times + Gc deltas + peak RSS
-dev.exe option --style european --right call --spot 100 --strike 100 \
-  --years 1 --rate 0.05 --div 0.02 --vol 0.25            # price + bump Greeks
-dev.exe option --style american --right put --spot 100 --strike 110 \
-  --years 0.25 --rate 0.05 --div 0.01 --price 4.32      # invert to implied vol
-```
-
-`bench-run` prints per-stage wall time plus minor/major allocation, live heap
-and peak RSS, so repricing cost and allocation churn are visible per change.
-
-Option-pricing microbench (100k evals, `perf --amer 20 5000`; see PERF.md):
-European Black 1.37 µs/eval, American BS-2002 ~108 µs/eval single-domain
-(~34 µs/eval across 8 domains, checksum-identical).
-
-## Bonds: issuer curves + YTM family
-
-* Curves live in one table keyed by `curve_id`: `SWAP:<ccy>` (legacy
-  risk-free/derivatives), `GOV:<country>:<ccy>`, `ISSUER:<issuer>:<ccy>`,
-  `RATING:<rating>:<ccy>`. Resolution follows curve policy CP1: gov bonds try
-  `GOV:<country>:<ccy>` then `GOV:EA:EUR`/`GOV:US:USD`; derivatives try
-  `SWAP:<ccy>` → bare `<ccy>` → `GOV:EA_AAA:EUR`/`GOV:EA:EUR` (EUR) or
-  `GOV:US:USD` (USD). Gold bundles use true ids (`GOV:EA:EUR`, `GOV:EA_AAA:EUR`,
-  `GOV:US:USD`, `GOV:GB:GBP`); never alias ECB `G_N_A` as `SWAP:EUR` or
-  `GOV:DE:EUR`, and never write par yields as zero rates.
-  Gov → `GOV`, corp → `ISSUER` else `RATING:<bond_rating>:<ccy>`; missing grid
-  fails the build. `face = quantity × par_value` (`notional` accepted as alias).
-  Required bond terms: `maturity,coupon_rate,coupon_frequency,country,issuer,`
-  `issuer_rating,bond_rating,par_value,issue_date`.
-* Interpolation is linear on zeros inside the Q14 grid, flat outside
-  (`Market.interp_weights`); same weights on shocked curves.
-* Exposures add `ytm` (periodic `m=freq`, Brent `1e-12`), `mac_duration`,
-  `mod_duration_ytm`, `convexity` (periodic), `convexity_eff` (`±1bp` double
-  bump), alongside existing `dv01`/`mod_duration` (effective).
-* Bond model value stays the **dirty** price (PV of remaining cashflows,
-  including the next coupon in full). Exposures add per-position `clean_value`
-  and `accrued` in base currency, with `clean = dirty - accrued`:
-  `AI_per_unit = c_period × days_since_prev / period_days` where
-  `c_period = coupon_rate / coupon_frequency` and days are calendar-day ordinal
-  differences; `AI = 0` on a coupon date and for zero-coupon bonds. Position
-  accrued scales with face (`qty × par_value`) and FX, so shorts carry negative
-  accrued. Exposure rows emit both measures for bonds even when accrued is 0.
-* The YTM family defaults to `Act_365` (legacy formula unchanged). An optional
-  `Act_act_icma` convention (registry aliases via `ytm_convention_of_string`)
-  discounts with `(1 + y/m)^(w + k_i)`, where `w` is the fraction of the
-  current coupon period remaining from `as_of` and `k_i = i` for the `i`-th
-  remaining coupon; on a coupon date `w = 1`. `exposures.ytm`/duration/
-  convexity keep using `Act_365`; `exposures.ytm_act_act_icma` is available
-  separately.
-* Out of scope for v1: odd coupon stubs (short/long first or last periods) and
-  settlement lag (valuation at trade date; reference data has no settlement
-  date).
-
-## Time-basis convention (D8)
-
-One Act/365 calendar-time `t` per instrument path, with horizon ageing in
-TARGET2 business days (`as_of` moves `h` business days forward):
-
-* **Listed options and futures**: `t = max 0 (ordinal(expiry) -
-  ordinal(as_of + h business days)) / 365`, used consistently for variance
-  (Black-Scholes / SSVI surface lookup), discounting and carry/forward. The
-  aged valuation date is `as_of + h TARGET2 business days`; previously time
-  to expiry was business days / 252.
-* **Bonds** retain Act/365 cashflow times; **FX forwards** retain Act/365 to
-  settlement; the **bond roll** ages cashflows by Act/365 calendar days
-  elapsed.
-* `Day_count` (`lib/core/day_count.ml`) is the day-count seam: default
-  `Act_365`, with registry-based string parsing (`ACT/365`, `Act/365`,
-  `act_365`, `actual/365` → canonical `ACT/365`). Future conventions
-  (`Act_360`, `Act_Act`, `Thirty_360`, `Bus_252`) are added as constructors,
-  registry rows, and match branches without changing callers.
-
-## Equity carry convention (D11)
-
-Equity, ETF and fund positions are treated as **excess returns**: their value
-is `S0 × exp(log_shock)` with no risk-free or dividend carry over the horizon
-(`r` and dividend yield enter option/future carries only). The convention is
-pinned by `test/test_ris_21b.ml` and documented in the `lib/engine/pricing.ml`
-header.
-
-## Design notes
-
-* **Money is exact at the boundary, float64 in the core.** `Money.t` holds an
-  exact rational plus its float image. JSON/CSV/SQL I/O is decimal text;
-  quantization is exact half-up.
-* **LACAML (BLAS/LAPACK)** for large contractions; the engine core stays
-  `float array array` with fixed-order loops so results are deterministic and
-  independent of chunk size (see PERF.md).
-* **Monte Carlo draws use SplitMix64** (Box–Muller normals, Marsaglia–Tsang
-  gamma). Seeds are plain ints.
-* **Zero covariance** repairs to ~zero and reports `repaired=true`.
-* **American options use Bjerksund–Stensland 2002**, validated at ≤1.7% vs
-  1000-step CRR across the envelope (q to 25%, r to 0%, T to 3y). BAW stays
-  in the codebase as the tested challenger.
-* **IV inversion uses Brent's method.** European Black for OTM quotes,
-  BS-2002 for ITM.
-
-## SSVI volatility surfaces (PCA-based IV shocks)
-
-Pure-OCaml constrained-SSVI pipeline (`lib/engine/ssvi.ml`,
-`surface_constraints.ml`, `quotes.ml`, `optim.ml`, `ssvi_calibration.ml`,
-`pca_latent.ml`; CLI: `bin/surface.exe`):
-
-```bash
-# 1. daily fits from the CSV data contract (outside-repo conversion first)
-dune exec bin/surface.exe -- calibrate --quotes quotes.csv --out fits.json --underlying SOXX
-# 2. refit onto the fixed expiry×moneyness grid latent PCA needs
-#    (listed expiries roll daily, so raw fits have incompatible latent dims)
+dune exec bin/main.exe -- check
+dune exec bin/main.exe -- parity --fixture fixtures/mini-v1
+dune exec bin/api.exe -- --port 8080
+dune exec bin/db_smoke.exe -- --db-url postgresql://riskai:riskai@127.0.0.1:5432/riskai
+dune exec bin/dev.exe -- book --fixture fixtures/mini-v1 --base EUR
+dune exec bin/dev.exe -- stress-fit --fixture fixtures/mini-v1 --panel fixtures/stress-synthetic-v1
+dune exec bin/surface.exe -- calibrate --quotes quotes.csv --out fits.json
 dune exec bin/surface.exe -- recanon --fits fits.json --out canon.json
-# 3. full run; results.json is the frontend contract (rows, pnl, diagnostics)
-dune exec bin/surface.exe -- run --fixture fixtures/soxx-v1 --fits canon.json \
-  --out results.json --vol bootstrap --vol-pcs 0
+dune exec bin/surface.exe -- run --fixture fixtures/mini-v1 --fits canon.json --out results.json --vol bootstrap
 ```
 
-`--vol frozen` reproduces the status quo ante exactly (per-option ATM sigma);
-`bootstrap` replays same-date latent diffs (exact equity/vol dependence;
-requires historical method); `gaussian` draws jointly with market factors
-(Monte Carlo only). `vol_pcs 0` keeps full rank; truncation drops residuals
-loudly (`residual_share` in diagnostics).
+`bin/dev.exe` is a non-production playground: `book`, `price`, `option`, `bench-run`, `stress-fit`, and `stress-validate`. `surface.exe` supports `calibrate`, `recanon`, and `run` (`--vol` accepts `frozen`, `bootstrap`, or `gaussian`; `--vol-pcs` sets retained PCs; `--asof` overrides the fixture date).
 
-Reference run (SOXX, 491 sessions 2024-08 → 2026-08, 5 options incl. short
-calls/puts; 99%/1d VaR): frozen 4165 → bootstrap-full-rank 4788 (+15%) →
-bootstrap-2PCs 4635 → gaussian-MC-3PCs 5029.
+## Running the API locally
 
-Assumptions (documented, all revisit-able): flat 4% USD curve (no rate
-history in the store), 0.5% dividend, OTM-European/ITM-BS2002 inversion,
-forward-filled TARGET2 holidays, mid quotes as observations. Known limits:
-γ pins at the 0.5 conservative bound on ~2/3 of days (fit RMSE mean 1.4%,
-concentrated short-end wings) — widening needs re-derived no-arbitrage
-conditions, deliberately not done here.
+The API binary is `bin/api.exe` (installed alias `risk-ai-api`):
+
+```bash
+dune exec bin/api.exe -- --port 8080
+# memory store (no Postgres)
+```
+
+Flags (parsed by `bin/api.ml`, defaults shown):
+
+| Flag | Meaning |
+|---|---|
+| `--port N` | listen port, default `8080` |
+| `--db-url URL` | Postgres connection string; empty (default) uses the in-memory store |
+| `--cors-origin ORIGIN` | allowed browser origin; repeatable; overrides `CORS_ALLOWED_ORIGINS` |
+
+When `--db-url` is non-empty, the worker connects with Caqti and runs `Pg.migrate` at startup (creates/updates `risk_runs` and the embedded stress-table subset). It also installs the Postgres-backed macro panel loader, so `config.stress_macro` can read persisted factor observations. With the memory store, a request containing `stress_macro` fails with a `Macro_error` whose message is `config.stress_macro: no macro panel source is configured on this server`.
+
+For a full schema, migrate first with `make db-migrate` (see below). For Postgres + browser CORS:
+
+```bash
+export CORS_ALLOWED_ORIGINS="http://localhost:5173,https://app.example.com"
+dune exec bin/api.exe -- --port 8080 \
+  --db-url postgresql://riskai:riskai@127.0.0.1:5432/riskai
+# or override the env var with repeated flags:
+dune exec bin/api.exe -- --port 8080 --cors-origin http://localhost:5173
+```
+
+Startup prints `risk-ai-api listening on :PORT (store=memory|postgres)`. Invalid CORS configuration exits with status `2` and an error on stderr.
+
+### CORS (`CORS_ALLOWED_ORIGINS` / `--cors-origin`)
+
+- If any `--cors-origin` flag is passed, those flag values are used and `CORS_ALLOWED_ORIGINS` is ignored entirely. Otherwise `CORS_ALLOWED_ORIGINS` is read as a comma-separated list. Unset/empty/whitespace disables cross-origin access.
+- Origins must be exact `http(s)://host[:port]` strings with lowercase scheme/host, no path/query/fragment/userinfo, port `1..65535`, and no `*` wildcard or whitespace inside an origin.
+- When enabled, an allowed request `Origin` is echoed in `Access-Control-Allow-Origin` and responses carry `Vary: Origin`. Disallowed origins receive no `Access-Control-Allow-Origin`. No `Access-Control-Allow-Credentials` header is emitted.
+- `OPTIONS` preflight is handled globally before routing for every path (including `/health`, `/api`, `/v1`, and arbitrary unknown paths) and returns `204` with `Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS`, `Access-Control-Allow-Headers: Content-Type, Authorization, Idempotency-Key`, and `Access-Control-Max-Age: 600`.
+- CORS headers are also applied to error responses.
+
+### Database URL env vars: precedence as implemented
+
+There is no single global env precedence; each component reads what is listed below:
+
+- **API worker (`bin/api.exe`)**: reads neither `RISK_AI_PG_URL` nor `DATABASE_URL`. Only `--db-url` selects Postgres; the default is memory. If you want to reuse an env var, pass it explicitly, for example `--db-url "$DATABASE_URL"` or `--db-url "$RISK_AI_PG_URL"`.
+- **`bin/db_smoke.exe`**: `--db-url` wins; if omitted it falls back to `DATABASE_URL`; if both are missing it fails.
+- **`scripts/e2e_smoke.sh`**: loads `.env` if present, defaults `DATABASE_URL` to `postgresql://riskai:riskai@127.0.0.1:5432/riskai`, then passes it to `db_smoke.exe --db-url`.
+- **`db/migrate.sh`**: loads `.env`; `RISKAI_MIGRATE_VIA=docker` forces docker compose; otherwise a non-empty `DATABASE_URL` uses `psql -d "$DATABASE_URL"`; otherwise, when `psql` is available, it uses `PGHOST`/`PGPORT`/`PGUSER`/`PGPASSWORD`/`PGDATABASE`, with any unset `PG*` variable falling back to `POSTGRES_HOST`/`POSTGRES_PORT`/`POSTGRES_USER`/`POSTGRES_PASSWORD`/`POSTGRES_DB` (defaults `riskai`/`riskai`/`127.0.0.1`/`5432`/`riskai`), so explicit `PG*` variables take precedence over `POSTGRES_*`; it falls back to docker compose if `psql` is unavailable or cannot connect.
+- **`scripts/seed_demo.py`**: loads `.env` without overriding already-set environment variables; uses `DATABASE_URL` when set, otherwise `PG*` / `POSTGRES_*` defaults matching the values above.
+- **Data platform (`data/src/riskai_data/resources.py`, `dbt_project.py`)**: `DATABASE_URL` if set, else builds a URL from `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_DB`.
+- **DB-gated OCaml tests**: `test/test_ris_26.ml` uses `RISK_AI_PG_URL` only; `test/test_ris23_portfolio_seed.ml` uses `DATABASE_URL` only. Neither reads the other variable.
+
+## Database migrations and Demo seed
+
+`.env.example` contains local defaults (`POSTGRES_USER=riskai`, `POSTGRES_PASSWORD=riskai`, `POSTGRES_DB=riskai`, `POSTGRES_PORT=5432`) and optional commented `DATABASE_URL` and `CORS_ALLOWED_ORIGINS` examples. Copy it to `.env` to override defaults; `.env` is gitignored.
+
+```bash
+cp .env.example .env          # optional; compose defaults match it
+make db-up                    # docker compose up -d --wait; first boot applies db/*.sql
+make db-migrate               # re-apply migrations (idempotent)
+make db-seed-demo             # idempotent Demo entity/portfolio + fixture market/factor seed
+make db-reset                 # drop the named volume and recreate a fresh migrated DB
+make db-down                  # stop the container; keep the volume
+```
+
+`db/migrate.sh` applies SQL in this order:
+
+1. `db/schema.sql` — Gold market tables and `v_prices`, `v_fx`, `v_curves`, `v_vols`, `v_spreads`, `v_dividends`
+2. `db/runs.sql` — `risk_runs` JSONB run archive (with nullable `entity_id`/`portfolio_id` links)
+3. `db/stress.sql` — factor/model registry, `factor_observations`, `v_factor_observations`
+4. `db/portfolios.sql` — `entities`, `portfolios`, `share_classes`, `instruments`, `portfolio_positions`, and `risk_runs` entity/portfolio constraints
+5. `db/bronze.sql` — append-only `raw.*` vendor tables
+6. `db/timescale.sql` — TimescaleDB hypertables and compression policies
+
+The SQL is written to be safe to re-run. `make db-seed-demo` runs `scripts/seed_demo.py` (needs `psql`). It regenerates `fixtures/demo-v1` with the Gold curve profile and `fixtures/stress-synthetic-v1`, then inserts with deterministic UUIDs and `ON CONFLICT DO NOTHING`:
+
+- the **Demo** entity, **Demo** portfolio (`strategy: Multi-asset`, `base_currency: EUR`, `domicile: LU`, `var_horizons: [1,20]`, `confidence: 0.99`, `horizon_method: sqrt_h`, `var_limit: {type:"pct_nav", value:"0.05", horizon_days:20, confidence:0.99}`, `run_config` containing one `risk_off` macro scenario);
+- one EUR share class (`DEMO-EUR`, accumulating);
+- 16 fixture positions and their 16 shared (`entity_id IS NULL`) instruments;
+- all six market-data sets (`market_prices`, `market_fx`, `market_curves`, `market_vols`, `market_spreads`, `market_dividends`), including true Gold curve ids `GOV:EA:EUR` and `GOV:EA_AAA:EUR`;
+- H1 hierarchy plus `factor_definition`/`factor_observations` rows (spec version `v2`, synthetic vintage) for macro stress.
+
+Re-running never duplicates rows or overwrites edited/conflicting data; conflicts are reported as warnings on stderr. The script prints a summary line with row counts.
+
+## Data model
+
+Client data is scoped by entity. The schema is in `db/portfolios.sql`; all child tables carry `entity_id` and use composite foreign keys `(entity_id, portfolio_id)` so data cannot cross entities.
+
+```text
+entities
+  └── portfolios (settings: var_horizons, horizon_method, confidence, var_limit, ...)
+        ├── share_classes
+        └── portfolio_positions (dated snapshots, optional share_class_id)
+risk_runs.entity_id / risk_runs.portfolio_id ── links to owning entity/portfolio
+instruments: entity_id IS NULL = shared; non-NULL = entity-private
+```
+
+- **`entities`**: `id TEXT PK`, `name`, `created_at`, `updated_at`.
+- **`portfolios`**: `id`, `entity_id`, `name`, `strategy`, `base_currency`, `domicile`, `var_horizons` (JSON array, default `[1,20]`, unique positive integers `1..3650`), `confidence` (`0.5 < confidence < 1`, required), `horizon_method` (`sqrt_h` default or `overlapping`), `var_limit` (nullable JSON object `{type: "amount"|"pct_nav", value, horizon_days, confidence}`; the DB check requires `value >= 1e-6` and within double range, `horizon_days` in `1..3650`, and `confidence` as a JSON number in `(0.5, 1)`, while API config validation requires `value > 0`; cross-column checks require the horizon to be in `var_horizons` and the confidence to match `confidence`), `run_config` (JSON object, default `{}`), `version` (`>= 1`), `archived_at`, timestamps. `var_limit` is separate from `config.ucits_limit`.
+- **`share_classes`**: `id`, `entity_id`, `portfolio_id`, `code`, `name`, `currency`, `distribution_policy` (`accumulating` or `distributing`), `hedged` (default false), timestamps; unique `(portfolio_id, code)`. Composite FK keeps classes inside one entity.
+- **`instruments`**: `instrument_id`, nullable `entity_id`, `type` (`EQUITY`, `ETF`, `FUND`, `FUTURE`, `LISTED_OPTION`, `GOV_BOND`, `CORP_BOND`, `CASH`, `FX_FORWARD`), `currency`, `terms` JSON, `overlay`, `base_instrument_id`, `identifiers` JSON. Unique per global `instrument_id` when `entity_id IS NULL`, and per `(entity_id, instrument_id)` for private rows.
+- **`portfolio_positions`**: dated snapshots keyed by `(portfolio_id, as_of, instrument_id, share_class_id)` (nulls not distinct), with `entity_id`, `quantity NUMERIC`, `market_value_local NUMERIC`, `currency`, nullable `price NUMERIC`, `raw_identifier`, `raw_identifier_type`. Money columns stay `NUMERIC` and are selected as `::text` for exact decimal parsing. Triggers enforce that a position may reference only a shared instrument or one owned by its own entity, and guard instrument deletes/ownership changes against orphaning positions.
+- **`risk_runs`**: `id`, `status`, `updated`, `payload JSONB`, nullable `entity_id`, nullable `portfolio_id`. A check enforces both-or-neither links; the composite FK references `portfolios(entity_id, id)`. Legacy rows with both links NULL remain readable. The current `/runs` endpoint accepts inline holdings and writes run rows without entity/portfolio links; stored-portfolio runs are RIS-28.
+
+**Entity scoping and auth:** the MVP has **no authentication**. Auth is deferred to RIS-49 (post-MVP, unplanned). Entity scoping is enforced in the database schema and is the intended scoping boundary for all client data; the current inline-holdings run endpoints do not yet expose entity lookup or stored-portfolio execution (RIS-28–30).
+
+### Market/read contract and storage
+
+The engine consumes market data through `lib/db` / `lib/api` views:
+
+| View | Backing table | Notes |
+|---|---|---|
+| `v_prices` | `market_prices` | `close` numeric as text |
+| `v_fx` | `market_fx` | `rate_to_eur` numeric as text (EUR per 1 unit of currency) |
+| `v_curves` | `market_curves` | Full Q14 tenor grid per `(date, curve_id)` |
+| `v_vols` | `market_vols` | `atm_vol_30d` |
+| `v_spreads` | `market_spreads` | `spread` |
+| `v_dividends` | `market_dividends` | `dividend_yield` |
+| `v_factor_observations` | `factor_observations` | Built factors, long format, keyed by `data_vintage` |
+
+Curve ids use `GOV:<country>:<ccy>`, `ISSUER:<issuer>:<ccy>`, `RATING:<rating>:<ccy>`, and `SWAP:<ccy>` (derivatives/risk-free discounting). Gold publishes true ids such as `GOV:EA:EUR`, `GOV:EA_AAA:EUR`, `GOV:US:USD`; par yields are never written into `zero_rate`. Q14 tenors are `1M 3M 6M 1Y 2Y 3Y 5Y 7Y 10Y 15Y 20Y 30Y`.
+
+TimescaleDB converts `raw.fred_observations`, `raw.ecb_observations`, `raw.databento_ohlcv`, `market_prices`, `market_curves`, and `factor_observations` to hypertables with compression after 90 days. Daily FX and snapshot tables (`market_fx`, `market_vols`, `market_spreads`, `market_dividends`) stay ordinary Postgres tables.
+
+## HTTP API reference
+
+The server exposes both `/api/runs*` and `/v1/runs*`. The `/v1` dispatcher in `lib/api/routes_v1.ml` strips the leading `v1` segment and routes to the same handlers and request parser as `/api/runs*`; both prefixes are available. There is no authentication.
+
+| Method and path | Behavior |
+|---|---|
+| `GET /health` | liveness: `{"status":"ok","service":"risk-ai-api"}` |
+| `POST /api/runs` or `POST /v1/runs` | validate request/config, enqueue run, return `202` with job summary (no `rows`) |
+| `GET /api/runs` or `GET /v1/runs` | list job summaries (no `rows`); memory store sorts newest-created first, Postgres returns up to 200 ordered by `updated DESC` |
+| `GET /api/runs/:id` or `GET /v1/runs/:id` | full job JSON including `rows`, `pnl_horizons`, diagnostics, and `var_limit` when present |
+| `GET /api/runs/:id/pnl?h=h1` or `/v1/runs/:id/pnl?h=h1` | `{"horizon":"h1","pnl":[...]}` for the requested horizon key (`h` + days, e.g. `h1`, `h10`, `h20`) |
+| `DELETE /api/runs/:id` or `DELETE /v1/runs/:id` | request cooperative cancellation and return current job summary (no `rows`); no-op flag for terminal jobs |
+
+Job status values are `queued`, `running`, `done`, `cancelled`, and `failed`. A job summary has `id`, `status`, `as_of`, `base_currency`, `created`, `finished`, `error`, `diagnostics`, `pnl_horizons`, and optional `var_limit`; the full job adds `rows`. Asynchronous engine failures after submission appear as `status: "failed"` with `error` set, not as an HTTP error response.
+
+### Request body and partial config
+
+`POST /runs` requires:
+
+- `as_of` — ISO date string `YYYY-MM-DD`
+- `base_currency` — string
+- `holdings` — array of holding rows with `instrument_id`, `quantity`, `market_value_local`, `currency`, `price`, `raw_identifier`, `raw_identifier_type` (money fields are decimal strings; `price` may be string or `null`)
+- `instruments` — array in the reference-data JSON shape (`instrument_id`, `type`, `currency`, `terms`, optional `overlay`, optional `base_instrument_id`)
+- `marketdata` — object with `prices`, `fx`, `curves`, `vols`, `spreads`, `dividends`
+- optional `config` — partial run config merged over the defaults
+- optional `surf_fits` — object mapping underlying id to SSVI fit data; omitted or `null` means no surface fits
+
+The fixture files in `fixtures/mini-v1/` (`holdings.json`, `instruments.json`, `marketdata.json`) use these same shapes; `manifest.json` provides `as_of`.
+
+`config` is optional and partial:
+
+- Omitted, `null`, or `{}` all produce `Config.default`: historical method, confidences `[0.95,0.975,0.99]`, horizons `[1,10,20]`, `horizon_method: "sqrt_h"`, `history_days: 500`, starter `stress` library, and empty `stress_macro`.
+- Supplied fields merge over the default. Arrays replace the default array (`stress: []` clears the starter scenarios). Explicit `null` on a top-level field resets it to its default; `backtest: null` and `var_limit: null` clear to `null`/none. Nested nullable fields (`backtest`, `config.stress` shock `target`/`scope`, macro `window`) treat `null` as absent/none. Nested `horizon_days: null` defaults to `1` only for stress scenarios (`config.stress[]` and `config.stress_macro[]`) and `historical_windows[]`; `config.var_limit.horizon_days: null` is rejected as a type error.
+- Unknown fields, wrong types, invalid enum values, and validation failures return `400` with the structured error envelope. Field paths use dotted/indexed notation, for example `config.history_days`, `config.confidences[1]`, `config.stress[0].horizon_days`, `config.var_limit.value`, `holdings[0].quantity`. Unknown top-level request fields use the field name itself (`"surprise"`); malformed JSON uses field `"body"`.
+
+### Error envelope
+
+All HTTP errors have the same shape:
+
+```json
+{"error":{"code":"validation","message":"...","field":"config.history_days"}}
+```
+
+`code` is `validation` (`400`), `not_found` (`404`), or `internal` (`500`). `field` is always present and is `""` when not tied to a field (for example an unknown route or internal error). Example invalid request:
+
+```bash
+curl -sS -X POST http://localhost:8080/v1/runs \
+  -H 'content-type: application/json' \
+  -d '{"as_of":"2024-08-22","base_currency":"EUR","holdings":[],"instruments":[],"marketdata":{"prices":[],"fx":[],"curves":[],"vols":[],"spreads":[],"dividends":[]},"config":{"history_days":200}}'
+# 400 {"error":{"code":"validation","message":"history_days must be >= 250 (Q12)","field":"config.history_days"}}
+```
+
+### curl examples
+
+Health, submit with a partial config, poll, fetch P&L, cancel:
+
+```bash
+curl -sS http://localhost:8080/health
+
+# A partial config merged over defaults (horizons, confidence, horizon method,
+# and a pct_nav limit). Fixtures provide holdings/instruments/marketdata.
+curl -sS -X POST http://localhost:8080/v1/runs \
+  -H 'content-type: application/json' \
+  -d '{
+    "as_of": "2024-08-22",
+    "base_currency": "EUR",
+    "holdings": [],
+    "instruments": [],
+    "marketdata": {
+      "prices": [], "fx": [], "curves": [],
+      "vols": [], "spreads": [], "dividends": []
+    },
+    "config": {
+      "confidences": [0.99],
+      "horizons": [1, 5, 20],
+      "horizon_method": "sqrt_h",
+      "var_limit": {
+        "type": "pct_nav",
+        "value": "0.05",
+        "horizon_days": 20,
+        "confidence": 0.99
+      }
+    }
+  }'
+# 202 {"id":"run-...","status":"running",...}
+# (With the empty marketdata above, this job then fails asynchronously;
+# use the fixture-backed request below to obtain P&L vectors.)
+
+curl -sS http://localhost:8080/v1/runs/RUN_ID
+curl -sS 'http://localhost:8080/v1/runs/RUN_ID/pnl?h=h1'
+curl -sS http://localhost:8080/api/runs
+curl -sS -X DELETE http://localhost:8080/v1/runs/RUN_ID
+
+# CORS preflight example (when the origin is allowed)
+curl -sS -X OPTIONS http://localhost:8080/v1/runs \
+  -H 'Origin: http://localhost:5173' \
+  -H 'Access-Control-Request-Method: POST'
+# 204 with Access-Control-Allow-Origin: http://localhost:5173
+```
+
+To drive a real run from the generated fixture files, assemble the request body from `fixtures/mini-v1/` (the inline empty-book body above is for illustrating the request shape). The generated fixture has 299 daily returns (`history_days: 299`), while `Config.default.history_days` is 500, so pass it explicitly:
+
+```bash
+python3 - <<'PY'
+import json, pathlib
+d = pathlib.Path("fixtures/mini-v1")
+manifest = json.loads((d / "manifest.json").read_text())
+body = {
+    "as_of": manifest["as_of"],
+    "base_currency": "EUR",
+    "holdings": json.loads((d / "holdings.json").read_text()),
+    "instruments": json.loads((d / "instruments.json").read_text()),
+    "marketdata": json.loads((d / "marketdata.json").read_text()),
+    "config": {
+        "history_days": 299,
+        "confidences": [0.99],
+        "horizons": [1, 5, 20],
+        "var_limit": {
+            "type": "pct_nav", "value": "0.05",
+            "horizon_days": 20, "confidence": 0.99,
+        },
+    },
+}
+pathlib.Path("run.json").write_text(json.dumps(body))
+PY
+curl -sS -X POST http://localhost:8080/v1/runs \
+  -H 'content-type: application/json' --data-binary @run.json
+```
+
+### Macro stress (`config.stress_macro`)
+
+`config.stress_macro` is a list of macro scenarios. Each scenario has:
+
+```json
+{
+  "id": "risk_off",
+  "label": "Risk-off",
+  "kind": "hypothetical",
+  "horizon_days": 1,
+  "shocks": [
+    {"factor_id": "EQ_WORLD", "value": -0.10, "unit": "decimal"},
+    {"factor_id": "RATE_EUR_LEVEL", "value": -0.005, "unit": "diff"},
+    {"factor_id": "CRED_IG", "value": 0.0015, "unit": "diff"},
+    {"factor_id": "VOL_EQ_VIX", "value": 10.0, "unit": "vol_pts"}
+  ],
+  "window": null
+}
+```
+
+`kind` is `hypothetical` (S1 completion) or `historical` (S2; `window` is `[start, end]` date strings and is inclusive). Accepted shock units and conversions are documented in `docs/stress-testing.md`; unknown units or mismatched factor families fail loudly. Scenario ids must be unique and `horizon_days >= 1`.
+
+When `stress_macro` is non-empty, the API worker:
+
+1. loads persisted rows from `v_factor_observations` in Postgres (requires a Postgres `--db-url` and seeded/persisted factor data, for example via `make db-seed-demo`);
+2. selects a vintage available at the run's `as_of` and only rows dated on or before `as_of`;
+3. builds and validates a contract-v1 stress panel, fits the macro model server-side, and emits `view: "stress"` rows with `measure: "pnl"` and `measure: "pnl_pct_nav"` keyed by scenario id; an optional portfolio target adds `beta_pnl`;
+4. writes `diagnostics.stress_model` (lambda, hierarchy version, data vintage, CV scheme, hierarchy, window, `v`, `r_matrix`, fits, specs) plus `credit_tenor_counts`, and persists normalized stress-model rows best-effort when using Postgres.
+
+Runs with `stress_macro: []` are unchanged. Missing panel data, fit failures, and an unavailable panel source fail the run with an error naming `config.stress_macro`. Scenario application errors, such as an unknown factor or a future-dated/absent historical window, fail loudly without that prefix; a missing historical date reports `stress: historical date <date> not in factor panel`. A macro request against the default memory store fails with a `Macro_error` whose message is `config.stress_macro: no macro panel source is configured on this server`.
+
+Example (using `run.json` above plus a `stress_macro` scenario, against a Postgres-backed API):
+
+```bash
+python3 - <<'PY'
+import json, pathlib
+body = json.loads(pathlib.Path("run.json").read_text())
+body["config"]["stress_macro"] = [{
+    "id": "risk_off",
+    "label": "Risk-off",
+    "kind": "hypothetical",
+    "horizon_days": 1,
+    "shocks": [
+        {"factor_id": "EQ_WORLD", "value": -0.10, "unit": "decimal"},
+    ],
+    "window": None,
+}]
+pathlib.Path("run-macro.json").write_text(json.dumps(body))
+PY
+curl -sS -X POST http://localhost:8080/v1/runs \
+  -H 'content-type: application/json' --data-binary @run-macro.json
+```
+
+### Multi-horizon VaR and limit utilisation
+
+`config.horizons` is a non-empty list of unique positive integers (default `[1, 10, 20]`). One run computes VaR, ES, component VaR/ES, and a P&L vector per horizon. `config.horizon_method` is `sqrt_h` (default) or `overlapping`; `overlapping` uses summed consecutive historical 1-day returns and fails loudly when history is shorter than the requested horizon.
+
+- `job.rows` contains `view: "summary"` rows for `measure: "nav"` (empty slice), `measure: "var"`, and `measure: "es"` (slice fields `method`, `confidence`, and `horizon_days`). A UCITS summary row `ucits_var_pct_nav` is emitted when confidence `0.99` and horizon `20` are in the computed set.
+- `job.pnl_horizons` lists the stored horizon keys, e.g. `["h1","h10","h20"]`. Fetch each vector with `GET /runs/:id/pnl?h=h1` (the persisted payload stores the arrays under `pnl`).
+- With `config.var_limit` set, results include a top-level `var_limit` object with `type`, `value`, `limit_amount`, `currency`, `horizon_days`, `confidence`, `var`, `utilisation`, `remaining`, and `breach`. A summary row with `measure: "var_limit_utilisation"` is also emitted; its `value` is utilisation and its slice carries `type`, `value`, `limit_amount`, `currency`, `var`, `remaining`, and `breach` plus the summary fields.
+
+`config.var_limit` shape:
+
+```json
+{
+  "type": "pct_nav",
+  "value": "0.05",
+  "horizon_days": 20,
+  "confidence": 0.99
+}
+```
+
+- `type` is `amount` (base-currency amount) or `pct_nav` (fraction of NAV). `value` and `confidence` accept JSON numbers or decimal strings. Validation requires `value > 0` and finite, `horizon_days >= 1`, `confidence` in `(0.5, 1)`, `horizon_days` included in `config.horizons`, and `confidence` included in `config.confidences`.
+- `var` is positive-loss VaR at the configured horizon and confidence; `limit_amount` is `value` for `amount` or `value * NAV` for `pct_nav` (positive NAV is required for `pct_nav`); `utilisation = var / limit_amount`; `remaining = limit_amount - var` (negative on breach); `breach = var > limit_amount` (strict; equality is not a breach).
+- With no `config.var_limit`, neither the `var_limit` field nor the `var_limit_utilisation` row is present.
+
+## Data platform (Dagster + dbt)
+
+`data/` is a `uv` Python package (`riskai-data`) behind the Postgres contract:
+
+```bash
+make data-sync     # cd data && uv sync --group dev
+make data-test     # ruff, sqlfluff, dbt parse, pytest, dagster definitions validate
+make dagster-dev   # Dagster UI at http://127.0.0.1:3000
+```
+
+- **Registry**: `data/sources.yaml` maps FRED, ECB, and Databento vendor ids onto canonical curve/FX/macro/price ids. `load_sources_registry()` validates vendors, canonical ids, Q14 tenors, and duplicates.
+- **Extractors**: FRED, ECB, and Databento extractors load append-only Bronze rows into `raw.fred_observations`, `raw.ecb_observations`, and `raw.databento_ohlcv` with `source`, `data_vintage`, and `ingested_at`. `FRED_API_KEY` is needed only when a FRED fetch runs; `DATABENTO_API_KEY` is needed only for a live Databento fetch; ECB needs no key.
+- **Dagster assets/jobs**: `sources_registry_health`, `postgres_contract_ping`, `raw_fred_observations`, `raw_ecb_observations`, `databento_ohlcv_bronze`, and the dbt asset group `riskai_dbt_assets`; jobs `bronze_gold_fixture_job` (test/dev only: loads deterministic Bronze fixtures then runs `dbt build`), `fred_bronze_job`, `ecb_bronze_job`, `macro_bronze_job`, and `databento_daily_ohlcv_job`.
+- **dbt Core** (`data/dbt/`): staging/intermediate/mart models publish Bronze → Gold `market_prices`, `market_fx`, and `market_curves` (preserving `NUMERIC` money/FX precision and zero-rate curve conventions), with tests for Q14 grid completeness, non-null FX, primary keys, numeric types, curve identity, and Gold table contracts. Snapshot tables `market_vols`, `market_spreads`, and `market_dividends` remain unpublished by dbt until real sources exist; `make db-seed-demo` writes fixture values for them.
+
+See `data/README.md`, `data/dbt/README.md`, and `docs/data-architecture.md` for details.
+
+## Testing
+
+### OCaml test suites
+
+```bash
+# Full unit suite (fixture- and oracle-gated cases skip when data is absent)
+make test        # opam exec --switch=5.3.0 -- dune runtest
+
+# Fixture-backed suite (recommended before claiming fixture/stress coverage)
+make fixtures && make stress-panel && \
+  RISK_AI_FIXTURES=$PWD/fixtures/mini-v1 opam exec -- dune runtest --force
+
+# Full parity run: build + fixtures + fixture-backed tests + CLI check
+make parity
+```
+
+Suites in `test/dune`: `test_all`, `test_p3`, `test_p4`, `test_p5`, the `test_ris_*` suites, plus `test_ris13_pca_sign` and `test_ris23_portfolio_seed` (including RIS-24 partial config/errors/`/v1`, RIS-25 CORS, RIS-26 macro stress, RIS-27 multi-horizon/limits, and RIS-23 portfolio seed). Gating:
+
+- Fixture tests use `RISK_AI_FIXTURES` (set it to `$PWD/fixtures/mini-v1`) and skip when unset. Stress smoke tests need `fixtures/stress-synthetic-v1` (from `make stress-panel`). Some optional external oracle golden files are absent from this repo; those cases skip. The SSVI reference check also skips when its reference JSON is missing.
+- Thrust-domain determinism compares `RISK_AI_DOMAINS=1` vs `8` output in `test_p4`; `RISK_AI_DOMAINS` also controls chunk parallelism in the engine (default: machine domain count).
+- **DB-gated OCaml tests**:
+  - `test/test_ris_26.ml` Postgres round-trip test is gated on **`RISK_AI_PG_URL`** and also needs fixture + stress-panel data. It creates a scratch schema, round-trips a macro-stress run, and reloads it.
+  - `test/test_ris23_portfolio_seed.ml` live seeded-DB checks are gated on **`DATABASE_URL`** (run `make db-seed-demo` and `make stress-panel` first; the raw macro check reads the synthetic panel and expects the seeded rows).
+
+Run both DB-gated suites after a migrated/seeded database:
+
+```bash
+DATABASE_URL=postgresql://riskai:riskai@127.0.0.1:5432/riskai \
+RISK_AI_PG_URL=postgresql://riskai:riskai@127.0.0.1:5432/riskai \
+RISK_AI_FIXTURES=$PWD/fixtures/mini-v1 \
+opam exec -- dune runtest --force
+```
+
+In GitHub Actions, the `Build and test` CI job also runs the DB-gated tests against a Postgres service (added in PR #40).
+
+### Data tests (Python / dbt)
+
+```bash
+make data-sync
+make data-test
+```
+
+`make data-test` runs `ruff check`, `sqlfluff lint dbt/models dbt/tests`, `dbt parse`, `pytest`, and `dagster definitions validate`. Database integration tests (Gold/connector e2e, portfolio schema, vintage ordering, Databento DB, and `Pg.migrate` startup-order checks) connect using `DATABASE_URL` or `POSTGRES_*` via `database_url_from_env()`. They skip when TimescaleDB is unreachable unless **`RISKAI_REQUIRE_DB=1`** is set, in which case unreachable DB fails the test run. Apply migrations first (`make db-up && make db-migrate`) for DB tests.
+
+### End-to-end smoke
+
+```bash
+make db-up && make db-migrate
+make e2e-smoke
+# equivalent with an explicit dune command:
+DUNE_CMD="opam exec -- dune" bash scripts/e2e_smoke.sh
+```
+
+`scripts/e2e_smoke.sh` loads `.env`, defaults `DATABASE_URL` to `postgresql://riskai:riskai@127.0.0.1:5432/riskai`, applies `db/migrate.sh`, runs `dbt parse`, executes `dagster job execute -m riskai_data.definitions -j bronze_gold_fixture_job` (Bronze fixture load + dbt build), builds `bin/db_smoke.exe`, and runs it against the live views via `--db-url`. The smoke verifies the Q14 curve grid, true curve identities, exact money precision on `v_prices`/`v_fx`, engine revaluation, and stress-scenario round trip. It expects a clean/fixture database (for example after `make db-reset`) so live rows dated after the fixture `as_of` do not shift the default valuation date. `DUNE_CMD` overrides the dune invocation. Requires Docker/TimescaleDB, `uv` + `data/` dependencies, the OCaml toolchain, and host `psql` unless `RISKAI_MIGRATE_VIA=docker` is set (the script exports a non-empty `DATABASE_URL`, so `db/migrate.sh` takes its `psql` branch).
+
+## Engine conventions (summary)
+
+- **Money is exact at the boundary and float64 in the core.** `Money.t` carries an exact rational plus a float image; JSON/CSV/SQL money is decimal text and SQL `NUMERIC` columns are selected `::text`. Quantization is exact half-up.
+- **Determinism:** fixed-order loops and `RISK_AI_DOMAINS` chunk parallelism produce bit-identical results. Monte Carlo uses SplitMix64 with plain-int seeds.
+- **Options:** European Black; American production pricing uses Bjerksund–Stensland 2002 with Brent implied-vol inversion. BAW remains a tested challenger.
+- **Time basis:** one Act/365 calendar-time `t` per instrument path, with horizon ageing in TARGET2 business days; bonds retain Act/365 cashflow times and FX forwards retain Act/365 to settlement.
+- **Bonds:** curves keyed by `curve_id` with Q14 grid interpolation (linear on zeros, flat outside); exposures include `ytm`, `mac_duration`, `mod_duration_ytm`, `convexity`, `convexity_eff`, `dv01`, `mod_duration`, plus `clean_value` and `accrued` alongside dirty model value.
+- **Equity/ETF/fund carry:** treated as excess returns (`S0 × exp(log_shock)`, no risk-free/dividend carry over the horizon); option/future carries use rates and dividends.
+- **Macro stress:** panel contract v1 → factor specs → modified Gram–Schmidt in frozen H1 hierarchy order → ridge betas with expanding-window CV → S1 hypothetical completion / S2 historical windows → engine shocks; credit-curve targets route through `spread_shift`, and `VOL_EQ_VIX` maps to a uniform sigma shift.
+- **Volatility surfaces:** constrained SSVI with latent PCA implied-vol shocks (`frozen`, `bootstrap`, `gaussian`), with residuals/explained variance reported in diagnostics.
+
+## Roadmap
+
+Wave A of the **RIskAIO API v1 plan** is partially implemented on this branch: RIS-23 (entity/portfolio/share-class/position schema + Demo seed), RIS-24 (partial run configs + field-level errors + `/v1` dispatch), RIS-25 (CORS), RIS-26 (macro stress execution in API runs), and RIS-27 (multi-horizon VaR + limit utilisation).
+
+Next are **RIS-28–RIS-30**:
+
+- **RIS-28** — run a stored portfolio as of a date using server-side market data;
+- **RIS-29** — read Demo portfolio discovery data, VaR, components, and exposures;
+- **RIS-30** — read stress results, P&L vectors, and portfolio run history.
+
+After Wave A are **Wave B** (entity/portfolio/share-class CRUD, CSV/JSON holdings import, default run configuration/schema/currencies, market curves, close history, OHLCV, factor catalog/time series, instrument search/details, scenario library/named scenarios) and **Wave C** (standardised errors, pagination/filtering, response formatting, FX/vol/credit/dividend data, reproducible reruns/cancellation responses, factor exposures/attribution, queueing/idempotency/progress, readiness/logging/compression, OpenAPI/docs). Auth (RIS-49) is post-MVP and unplanned. See the API v1 plan for issue keys, dependencies, and merge order.
