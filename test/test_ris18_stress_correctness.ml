@@ -379,8 +379,22 @@ let test_units () =
     (fun (s : Stress.macro_shock) ->
       Alcotest.check Alcotest.string "normalised unit" "decimal" s.unit)
     out;
+  (* EQ_*/FX_*_BASKET/CMD_OIL are log-return factors (RIS-21b): pct shocks
+     convert via log1p, simple_return via log1p, log_return passes through. *)
   let expected =
-    [ 0.01; 0.005; 10.; 3.; 0.05; -0.02; 0.001; 0.002; 7.; 0.03; 0.04 ]
+    [
+      0.01;
+      0.005;
+      10.;
+      3.;
+      Float.log1p 0.05;
+      Float.log1p (-0.02);
+      0.001;
+      0.002;
+      7.;
+      0.03;
+      Float.log1p 0.04;
+    ]
   in
   List.iter2
     (fun (s : Stress.macro_shock) e -> Alcotest.check eps "unit-value" e s.value)
@@ -465,7 +479,8 @@ let test_generate_units () =
   let gen = Stress.generate orth fp sc in
   Alcotest.check eps9 "generate rate bp" 0.01 gen.dx.(0);
   Alcotest.check eps9 "generate vol pts" 10. gen.dx.(1);
-  Alcotest.check eps9 "generate equity pct" 0.05 gen.dx.(2);
+  (* EQ_WORLD is a log-return factor (RIS-21b): pct_change 5 -> log1p(0.05). *)
+  Alcotest.check eps9 "generate equity pct" (Float.log1p 0.05) gen.dx.(2);
   let spec_eq_as_vol =
     Factors.spec_of "EQ_WORLD" "vol" (Factors.Diff_series "VOL:X")
       Factors.Diff

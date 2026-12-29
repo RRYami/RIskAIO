@@ -87,10 +87,26 @@ type distribution = Gaussian | Student_t
       Monte Carlo only (requires [surf_fits]). *)
 type vol_model = Frozen | Bootstrap | Gaussian
 
+(** Multi-day horizon shock method (RIS-21 / D11).
+    - [Sqrt_h]: scale 1-day shocks by √h (legacy default).
+    - [Overlapping]: sum h consecutive 1-day historical factor returns into
+      overlapping windows (scale 1, repriced at [horizon_days = h]). *)
+type horizon_method = Sqrt_h | Overlapping
+
+let horizon_method_to_string = function
+  | Sqrt_h -> "sqrt_h"
+  | Overlapping -> "overlapping"
+
+let horizon_method_of_string = function
+  | "sqrt_h" -> Sqrt_h
+  | "overlapping" -> Overlapping
+  | s -> invalid_arg ("unknown horizon_method: " ^ s)
+
 type run_config = {
   method_ : method_;
   confidences : float list;
   horizons : int list;
+  horizon_method : horizon_method;
   history_days : int;
   weighting : weighting;
   brw_lambda : float;
@@ -120,6 +136,7 @@ let default =
     method_ = Historical;
     confidences = [ 0.95; 0.975; 0.99 ];
     horizons = [ 1; 10; 20 ];
+    horizon_method = Sqrt_h;
     history_days = 500;
     weighting = Equal;
     brw_lambda = 0.99;
@@ -306,6 +323,13 @@ let to_yojson c =
               [ ("days", `Int b.days); ("confidence", `Float b.confidence) ] );
         ]
   in
+  (* RIS-21a: omit the new field while it equals the default so default
+     config JSON and its hash stay bit-identical. *)
+  let horizon_method =
+    match c.horizon_method with
+    | Sqrt_h -> []
+    | m -> [ ("horizon_method", `String (horizon_method_to_string m)) ]
+  in
   `Assoc
     ([
        ( "method",
@@ -346,7 +370,7 @@ let to_yojson c =
        ("vol_pcs", `Int c.vol_pcs);
        ("vol_universe", `List (List.map (fun s -> `String s) c.vol_universe));
      ]
-    @ backtest)
+    @ horizon_method @ backtest)
 
 let of_yojson j =
   let method_ =
@@ -387,6 +411,10 @@ let of_yojson j =
     method_;
     confidences = j |> member "confidences" |> to_list |> List.map to_number;
     horizons = j |> member "horizons" |> to_list |> List.map to_int;
+    horizon_method =
+      (match j |> member "horizon_method" with
+      | `Null -> Sqrt_h
+      | v -> v |> to_string |> horizon_method_of_string);
     history_days = j |> member "history_days" |> to_int;
     weighting;
     brw_lambda = j |> member "brw_lambda" |> to_number;

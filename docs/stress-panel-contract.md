@@ -36,6 +36,17 @@ panel-v1/<vintage>/
   cf. `python/export_fixtures.py` verify); the OCaml loader validates
   `contract_version = 1` and the structural rules above.
 
+## Factor return conventions
+
+- `EQ_*`, `FX_*_BASKET` and `CMD_OIL` factors are **log returns** of their
+  (weighted) constituents. A −20% level move maps to `ln(0.8) = −0.22314`
+  (to 1e-5), and these macro factors share log-return units with the
+  instrument/FX stress targets so a macro shock is directly a log shock.
+- `RATE_*` / `CRED_*` factors are daily yield/spread differences; `VOL_*` are
+  level differences in vol points.
+- Equity, ETF and fund positions are valued as excess returns (`S = S0 ×
+  exp(log_shock)`, no risk-free/dividend carry over the horizon).
+
 ## Curve principal-component sign conventions
 
 `Curve_pc` factors are the leading principal components of daily yield diffs.
