@@ -259,8 +259,8 @@ let test_http_config_merge () =
     in
     Alcotest.check Alcotest.int "v1 accepted" 202 code;
     let id = Yojson.Basic.Util.(resp |> member "id" |> to_string) in
-    let code, _ = call svc `GET ("/v1/runs/" ^ id) in
-    Alcotest.check Alcotest.int "v1 get run" 200 code;
+    let code, _ = call svc `GET "/v1/runs" in
+    Alcotest.check Alcotest.int "v1 list runs" 200 code;
     match Lwt_main.run (Risk_api.Service.get svc id) with
     | Some job -> job.Risk_api.Job.config
     | None -> Alcotest.fail "v1 run missing"

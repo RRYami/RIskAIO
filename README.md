@@ -242,11 +242,25 @@ The server exposes both `/api/runs*` and `/v1/runs*`. The `/v1` dispatcher in `l
 | `GET /health` | liveness: `{"status":"ok","service":"risk-ai-api"}` |
 | `POST /api/runs` or `POST /v1/runs` | validate request/config, enqueue run, return `202` with job summary (no `rows`) |
 | `GET /api/runs` or `GET /v1/runs` | list job summaries (no `rows`); memory store sorts newest-created first, Postgres returns up to 200 ordered by `updated DESC` |
-| `GET /api/runs/:id` or `GET /v1/runs/:id` | full job JSON including `rows`, `pnl_horizons`, diagnostics, and `var_limit` when present |
+| `GET /api/runs/:id` | full legacy job JSON including `rows`, `portfolio_settings`, snapshots, `pnl_horizons`, diagnostics, and `var_limit` when present |
+| `GET /v1/runs/:id?entity_id=...` | structured persisted run summary (`id`, `entity_id`, `portfolio_id`, `status`, `as_of`, `base_currency`, `created`, `finished`, `error`, `config`, `diagnostics`, `pnl_horizons`); no generic `rows` |
+| `GET /v1/runs/:id/var?entity_id=...` | persisted NAV, VaR/ES per confidence and horizon (with `var_pct_nav`/`es_pct_nav`), `horizon_method`, `var_limit`, and optional `ucits` from the stored run; `nav` and `base_currency` are top-level |
+| `GET /v1/runs/:id/component-var?entity_id=...&dimension=position&horizon=20` | persisted component VaR/ES items (with `var_pct_nav`/`es_pct_nav`) for one dimension and horizon (`next_cursor: null`) |
+| `GET /v1/runs/:id/exposures?entity_id=...&instrument_id=...` | persisted exposure items grouped by dimension/key with `measures`; optional instrument filter (`next_cursor: null`) |
 | `GET /api/runs/:id/pnl?h=h1` or `/v1/runs/:id/pnl?h=h1` | `{"horizon":"h1","pnl":[...]}` for the requested horizon key (`h` + days, e.g. `h1`, `h10`, `h20`) |
 | `DELETE /api/runs/:id` or `DELETE /v1/runs/:id` | request cooperative cancellation and return current job summary (no `rows`); no-op flag for terminal jobs |
+| `GET /v1/entities` | discover entities: `{"items":[{"id","name"}]}` |
+| `GET /v1/entities/:entity_id/portfolios` | list an entity's active portfolios: `{"items":[{"id","entity_id","name","strategy","base_currency","positions_count"}]}` |
+| `GET /v1/portfolios/:id?entity_id=...` | portfolio settings, share classes, and latest position snapshot; `entity_id` is optional and derived from the portfolio, mismatch returns `404` |
+| `POST /v1/portfolios/:id/runs?entity_id=...` | run a stored portfolio as of a date with server-side portfolio/market data; body `{"as_of":"YYYY-MM-DD","config":{...}}`; `202` job summary (Postgres mode; `503` in memory mode) |
 
 Job status values are `queued`, `running`, `done`, `cancelled`, and `failed`. A job summary has `id`, `status`, `as_of`, `base_currency`, `created`, `finished`, `error`, `diagnostics`, `pnl_horizons`, and optional `var_limit`; the full job adds `rows`. Asynchronous engine failures after submission appear as `status: "failed"` with `error` set, not as an HTTP error response.
+
+The `/v1/runs/:id*` result routes read only the persisted run payload and never rerun the engine. They return `200` only for `done` runs; non-`done` runs return `409` with `error.code = "run_<status>"` (`run_queued`, `run_running`, `run_failed`, `run_cancelled`). Unknown runs and reads under another entity return `404`; invalid filters (unknown `dimension`, non-positive/not-computed `horizon`, empty `instrument_id`) return `400` validation errors. The `entity_id` query parameter is optional on run routes and defaults to the run's stored entity; a mismatch returns `404`.
+
+### Numeric conventions
+
+Input money remains exact decimal strings: holding and position fields such as `quantity`, `market_value_local`, and `price` are JSON strings at request/response boundaries (and SQL `NUMERIC` is selected `::text`). Result analytics served by `/v1/runs/:id/var`, `/v1/runs/:id/component-var`, and `/v1/runs/:id/exposures` are JSON numbers, with explicit currency (`base_currency` on the summary, `value_currency` / `currency` on items) so consumers never infer a unit from formatting. `var_pct_nav` and `es_pct_nav` are fractions of NAV, not percentages: `0.0123` means `1.23%`. They are computed only from the persisted `var`/`es` values divided by the persisted `nav` (never recomputed); when `nav` is missing or `0`, both fields are `null`. `var_limit.value` in portfolio settings is returned as stored.
 
 ### Request body and partial config
 
@@ -276,7 +290,7 @@ All HTTP errors have the same shape:
 {"error":{"code":"validation","message":"...","field":"config.history_days"}}
 ```
 
-`code` is `validation` (`400`), `not_found` (`404`), or `internal` (`500`). `field` is always present and is `""` when not tied to a field (for example an unknown route or internal error). Example invalid request:
+`code` is `validation` (`400`), `not_found` (`404`), `run_<status>` (`409` for non-done result reads), `unavailable` (`503` for Postgres-only routes in memory mode), or `internal` (`500`). `field` is always present and is `""` when not tied to a field (for example an unknown route or internal error). Example invalid request:
 
 ```bash
 curl -sS -X POST http://localhost:8080/v1/runs \
@@ -331,6 +345,29 @@ curl -sS -X OPTIONS http://localhost:8080/v1/runs \
   -H 'Origin: http://localhost:5173' \
   -H 'Access-Control-Request-Method: POST'
 # 204 with Access-Control-Allow-Origin: http://localhost:5173
+```
+
+Discover the seeded Demo entity and portfolio, submit a stored-portfolio run, and read persisted results:
+
+```bash
+# Discovery
+curl -sS http://localhost:8080/v1/entities
+curl -sS http://localhost:8080/v1/entities/ENTITY_ID/portfolios
+curl -sS 'http://localhost:8080/v1/portfolios/PORTFOLIO_ID?entity_id=ENTITY_ID'
+
+# Run the stored portfolio as of a date (server-side holdings + market data;
+# requires --db-url). entity_id is optional and derived from the portfolio.
+curl -sS -X POST 'http://localhost:8080/v1/portfolios/PORTFOLIO_ID/runs?entity_id=ENTITY_ID' \
+  -H 'content-type: application/json' \
+  -d '{"as_of":"2026-09-22"}'
+# 202 {"id":"run-...","status":"queued",...}
+
+# Read persisted results after the run is done. While queued/running (or if
+# failed/cancelled) these return 409 {"error":{"code":"run_running",...}}.
+curl -sS 'http://localhost:8080/v1/runs/RUN_ID?entity_id=ENTITY_ID'
+curl -sS 'http://localhost:8080/v1/runs/RUN_ID/var?entity_id=ENTITY_ID'
+curl -sS 'http://localhost:8080/v1/runs/RUN_ID/component-var?entity_id=ENTITY_ID&dimension=position&horizon=20'
+curl -sS 'http://localhost:8080/v1/runs/RUN_ID/exposures?entity_id=ENTITY_ID&instrument_id=INSTRUMENT_ID'
 ```
 
 To drive a real run from the generated fixture files, assemble the request body from `fixtures/mini-v1/` (the inline empty-book body above is for illustrating the request shape). The generated fixture has 299 daily returns (`history_days: 299`), while `Config.default.history_days` is 500, so pass it explicitly:
