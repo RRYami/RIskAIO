@@ -337,12 +337,12 @@ let test_snapshot_response_shape () =
   in
   let job =
     Lwt_main.run
-      (Risk_api.Service.submit
-         ~runner:(fun _ _ ~should_cancel:_ -> failwith "shape only")
-         ~positions_snapshot:positions ~instruments_snapshot:instruments svc
-         ~inputs ~config:Config.default
+      ( Risk_api.Service.submit
+          ~runner:(fun _ _ ~should_cancel:_ -> failwith "shape only")
+          ~positions_snapshot:positions ~instruments_snapshot:instruments svc
+          ~inputs ~config:Config.default
       >>= fun job ->
-      Risk_api.Service.await ~timeout_s:10. svc job.Risk_api.Job.id)
+        Risk_api.Service.await ~timeout_s:10. svc job.Risk_api.Job.id )
   in
   let short_json = Risk_api.Job.to_yojson ~with_rows:false job in
   let detail_json = Risk_api.Job.to_yojson job in
@@ -418,8 +418,7 @@ let test_malformed_snapshot_fails_loud () =
     `Assoc
       (base_fields
       @ (match positions with Some p -> [ ("positions", p) ] | None -> [])
-      @
-      match instruments with Some i -> [ ("instruments", i) ] | None -> [])
+      @ match instruments with Some i -> [ ("instruments", i) ] | None -> [])
   in
   let check label j needle =
     match Risk_api.Job.payload_of_yojson j with
@@ -548,12 +547,11 @@ let run_seed_script ~url =
   in
   let env =
     Array.of_list
-      (("DATABASE_URL=" ^ url)
-      :: "RISK_AI_SEED_SKIP_GENERATE=1" :: base_env)
+      (("DATABASE_URL=" ^ url) :: "RISK_AI_SEED_SKIP_GENERATE=1" :: base_env)
   in
   let pid =
-    Unix.create_process_env "python3" [| "python3"; script |] env Unix.stdin
-      fd fd
+    Unix.create_process_env "python3" [| "python3"; script |] env Unix.stdin fd
+      fd
   in
   Unix.close fd;
   let _, status = Unix.waitpid [] pid in
@@ -638,9 +636,7 @@ let test_demo_e2e () =
           | None -> Lwt.fail_with "seeded Demo portfolio not found"
           | Some (portfolio_id, entity_id, as_of) ->
               let svc = service_of_conn conn in
-              let path =
-                Printf.sprintf "/v1/portfolios/%s/runs" portfolio_id
-              in
+              let path = Printf.sprintf "/v1/portfolios/%s/runs" portfolio_id in
               let body =
                 Yojson.Basic.to_string (`Assoc [ ("as_of", `String as_of) ])
               in
@@ -649,7 +645,8 @@ let test_demo_e2e () =
               Alcotest.check Alcotest.bool "202 omits positions snapshot" false
                 (has_key "positions" submitted);
               Alcotest.check Alcotest.bool "202 omits instruments snapshot"
-                false (has_key "instruments" submitted);
+                false
+                (has_key "instruments" submitted);
               Alcotest.check Alcotest.bool "202 omits nested snapshot" false
                 (has_key "snapshot" submitted);
               Alcotest.check Alcotest.string "202 entity_id" entity_id
@@ -872,8 +869,8 @@ let test_db_scoping_and_validation () =
                 "not_found" c;
               call_lwt ~body svc `POST "/v1/portfolios/no-such-portfolio/runs"
               >>= fun (code, text) ->
-              Alcotest.check Alcotest.int
-                "unknown portfolio without entity 404" 404 code;
+              Alcotest.check Alcotest.int "unknown portfolio without entity 404"
+                404 code;
               let c, _, _ = error_parts (Yojson.Basic.from_string text) in
               Alcotest.check Alcotest.string "unknown portfolio no entity code"
                 "not_found" c;
@@ -931,8 +928,7 @@ let test_db_scoping_and_validation () =
                     "validation" c;
                   Alcotest.check Alcotest.string "missing market field"
                     "marketdata" field;
-                  Alcotest.check Alcotest.bool
-                    "exact market date message" true
+                  Alcotest.check Alcotest.bool "exact market date message" true
                     (contains msg "as_of must match a market date exactly");
                   Lwt.return_unit)
               >>= fun () ->
@@ -1066,9 +1062,7 @@ let test_reseed_upgrade () =
                   let cfg = Yojson.Basic.from_string txt in
                   Alcotest.check Alcotest.bool
                     "old-style row lacks history_days" false
-                    (match
-                       Yojson.Basic.Util.member "history_days" cfg
-                     with
+                    (match Yojson.Basic.Util.member "history_days" cfg with
                     | `Null -> false
                     | _ -> true)
               | None -> Alcotest.fail "Demo portfolio missing before reseed");
@@ -1087,9 +1081,7 @@ let test_reseed_upgrade () =
                   Alcotest.check Alcotest.int "reseeded history_days" 299 hd
               | None -> Alcotest.fail "Demo portfolio missing after reseed");
               let svc = service_of_conn conn in
-              let path =
-                Printf.sprintf "/v1/portfolios/%s/runs" portfolio_id
-              in
+              let path = Printf.sprintf "/v1/portfolios/%s/runs" portfolio_id in
               let body =
                 Yojson.Basic.to_string (`Assoc [ ("as_of", `String as_of) ])
               in
@@ -1197,6 +1189,93 @@ let test_historical_immutability () =
                 ps_horizons;
               Lwt.return_unit)
 
+let test_bad_payload_listing () =
+  match db_url () with
+  | None | Some "" -> Alcotest.skip ()
+  | Some url ->
+      with_conn url (fun conn ->
+          let open Lwt.Infix in
+          let svc = service_of_conn conn in
+          let suffix = unique_suffix () in
+          let good_id = "ris28-good-" ^ suffix in
+          let bad_id = "ris28-bad-" ^ suffix in
+          let good_payload =
+            `Assoc
+              [
+                ("id", `String good_id);
+                ("created", `Float 1.0);
+                ("finished", `Float 2.0);
+                ("status", `String "done");
+                ("error", `Null);
+                ("as_of", `String "2024-08-22");
+                ("base_currency", `String "EUR");
+                ("config", Config.to_yojson Config.default);
+                ("diagnostics", `Assoc []);
+                ("rows", `List []);
+                ("pnl", `Assoc []);
+              ]
+          in
+          let bad_payload =
+            `Assoc
+              [
+                ("id", `String bad_id);
+                ("status", `String "done");
+                ("positions", `List [ `Int 1 ]);
+              ]
+          in
+          let insert id status payload =
+            exec conn
+              (Printf.sprintf
+                 "INSERT INTO risk_runs (id, status, updated, payload) VALUES \
+                  ('%s', '%s', extract(epoch from now()), '%s'::jsonb)"
+                 id status
+                 (Yojson.Basic.to_string payload))
+          in
+          exec conn "BEGIN" >>= fun () ->
+          Lwt.finalize
+            (fun () ->
+              insert good_id "done" good_payload >>= fun () ->
+              insert bad_id "done" bad_payload >>= fun () ->
+              call_lwt svc `GET "/v1/runs" >>= fun (code, text) ->
+              Alcotest.check Alcotest.int "v1 list status" 200 code;
+              let listed =
+                match Yojson.Basic.from_string text with
+                | `List xs -> xs
+                | _ -> Alcotest.fail "expected run list"
+              in
+              let find id =
+                List.find_opt
+                  (fun j ->
+                    match Yojson.Basic.Util.member "id" j with
+                    | `String s -> String.equal s id
+                    | _ -> false)
+                  listed
+              in
+              (match find good_id with
+              | None -> Alcotest.fail "good run missing from listing"
+              | Some job ->
+                  Alcotest.check Alcotest.string "good run status" "done"
+                    (json_string job "status"));
+              (match find bad_id with
+              | None -> Alcotest.fail "bad run missing from listing"
+              | Some job ->
+                  Alcotest.check Alcotest.string "bad run status" "failed"
+                    (json_string job "status");
+                  Alcotest.check Alcotest.string "bad run error"
+                    "stored payload unreadable" (json_string job "error"));
+              call_lwt svc `GET ("/v1/runs/" ^ bad_id) >>= fun (code, text) ->
+              Alcotest.check Alcotest.int "bad run GET status" 500 code;
+              let err_code, _, _ =
+                error_parts (Yojson.Basic.from_string text)
+              in
+              Alcotest.check Alcotest.string "bad run GET code" "internal"
+                err_code;
+              Lwt.return_unit)
+            (fun () ->
+              Lwt.catch
+                (fun () -> exec conn "ROLLBACK")
+                (fun _ -> Lwt.return_unit)))
+
 let () =
   Alcotest.run "risk-ai-ris-28"
     [
@@ -1226,5 +1305,7 @@ let () =
           Alcotest.test_case "market-cutoff" `Quick test_market_cutoff;
           Alcotest.test_case "historical-immutability" `Quick
             test_historical_immutability;
+          Alcotest.test_case "bad-payload-listing" `Quick
+            test_bad_payload_listing;
         ] );
     ]
