@@ -164,32 +164,6 @@ let find_portfolio_req =
        p.entity_id WHERE e.name = 'Demo' AND p.name = 'AI Tech Hedged' ORDER \
        BY p.id LIMIT 1")
 
-let find_summary_row ~view ~measure ?horizon rows =
-  List.find_opt
-    (fun row ->
-      match row with
-      | `Assoc fields -> (
-          let field key = List.assoc_opt key fields in
-          let m = match field "view" with Some (`String s) -> s | _ -> "" in
-          let measure_s =
-            match field "measure" with Some (`String s) -> s | _ -> ""
-          in
-          if m <> view || measure_s <> measure then false
-          else
-            match horizon with
-            | None -> true
-            | Some h -> (
-                match field "slice" with
-                | Some (`Assoc sl) -> (
-                    match List.assoc_opt "horizon_days" sl with
-                    | Some (`Int i) -> i = h
-                    | Some (`Float f) -> int_of_float f = h
-                    | Some (`String s) -> int_of_string s = h
-                    | _ -> false)
-                | _ -> false))
-      | _ -> false)
-    rows
-
 let submit_and_poll_lwt svc path body =
   let open Lwt.Infix in
   call_lwt ~body svc `POST path >>= fun (code, text) ->
@@ -268,18 +242,27 @@ let run_isolated ~url ~root =
       failf "submitted entity_id mismatch";
     if json_string submitted "as_of" <> "2026-12-15" then
       failf "submitted as_of mismatch";
-    let rows = json_list job "rows" in
-    let nav =
-      match find_summary_row ~view:"summary" ~measure:"nav" rows with
-      | None -> failf "run summary missing nav row"
-      | Some row -> (
-          match Yojson.Basic.Util.member "value" row with v -> to_float v)
-    in
+    let run_id = json_string submitted "id" in
+    call_lwt svc `GET
+      (Printf.sprintf "/v1/runs/%s/var?entity_id=%s" run_id entity_id)
+    >>= fun (var_code, var_text) ->
+    if var_code <> 200 then
+      failf "GET /v1/runs/%s/var returned %d: %s" run_id var_code var_text;
+    let var_json = Yojson.Basic.from_string var_text in
+    let nav = to_float (Yojson.Basic.Util.member "nav" var_json) in
+    let var_results = json_list var_json "results" in
     let var_for h =
-      match find_summary_row ~view:"summary" ~measure:"var" ~horizon:h rows with
-      | None -> failf "run summary missing var row for h=%d" h
-      | Some row -> (
-          match Yojson.Basic.Util.member "value" row with v -> to_float v)
+      let matches =
+        List.find_opt
+          (fun row ->
+            int_of_float
+              (to_float (Yojson.Basic.Util.member "horizon_days" row))
+            = h)
+          var_results
+      in
+      match matches with
+      | None -> failf "run var results missing horizon_days=%d" h
+      | Some row -> to_float (Yojson.Basic.Util.member "var" row)
     in
     let var_1d = var_for 1 in
     let var_20d = var_for 20 in
