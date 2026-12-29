@@ -687,6 +687,15 @@ let cfg_number path = function
   | `Float f -> Ok f
   | _ -> cfg_error path "expected number"
 
+let cfg_decimal_number path = function
+  | `Int i -> Ok (float_of_int i)
+  | `Float f -> Ok f
+  | `String s -> (
+      try Ok (float_of_string s)
+      with Failure _ | Invalid_argument _ ->
+        cfg_error path "expected number or decimal string")
+  | _ -> cfg_error path "expected number or decimal string"
+
 let cfg_int path = function
   | `Int i -> Ok i
   | _ -> cfg_error path "expected integer"
@@ -897,20 +906,15 @@ let cfg_var_limit path j : (var_limit, field_error) result =
     | _ -> cfg_error (cfg_path path "type") "expected string"
   in
   let* value =
-    match cfg_get fields "value" with
-    | `Int i -> Ok (float_of_int i)
-    | `Float f -> Ok f
-    | `String s -> (
-        try Ok (float_of_string s)
-        with Failure _ | Invalid_argument _ ->
-          cfg_error (cfg_path path "value") "expected number or decimal string")
-    | _ -> cfg_error (cfg_path path "value") "expected number or decimal string"
+    cfg_decimal_number (cfg_path path "value") (cfg_get fields "value")
   in
   let* horizon_days =
     cfg_int (cfg_path path "horizon_days") (cfg_get fields "horizon_days")
   in
   let* confidence =
-    cfg_number (cfg_path path "confidence") (cfg_get fields "confidence")
+    cfg_decimal_number
+      (cfg_path path "confidence")
+      (cfg_get fields "confidence")
   in
   Ok { limit_type; value; horizon_days; confidence }
 
