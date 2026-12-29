@@ -1,0 +1,176 @@
+{
+  "files": {
+    "config.json": {
+      "bytes": 2420,
+      "sha256": "fb13468356a11fe6c3eed3c5e8102d84e9860ce81e8e9b7e1dc91db314082b38"
+    },
+    "holdings.csv": {
+      "bytes": 919,
+      "sha256": "308c396645b9311897bdfe01ed4f61482a96f9d98a8ba196ee81bbd89b000920"
+    },
+    "holdings.json": {
+      "bytes": 3210,
+      "sha256": "84555669a54b60dbedddadede6e6ed2b5b55d143cbd6cd652b94acf6ca906ddc"
+    },
+    "instruments.json": {
+      "bytes": 7657,
+      "sha256": "c502b42c411ce3d786b08a43bc7e15b3d1702e9f627e2546da45ee1ef169d8af"
+    },
+    "marketdata.json": {
+      "bytes": 2145227,
+      "sha256": "9719bdfdbd47b242e532a225428b62216b7984b995a253a02b7b8972c8b1f7c8"
+    },
+    "marketdata/curves.csv": {
+      "bytes": 444058,
+      "sha256": "63ae82170ba955b732d976eb602a5f6b534e0220bfec23d0a76bb8f45b2e0b2f"
+    },
+    "marketdata/dividends.csv": {
+      "bytes": 210,
+      "sha256": "7fe78abaa9239201b6430ecc97d8362e2592c8168b82b89c7840f726025040fc"
+    },
+    "marketdata/fx.csv": {
+      "bytes": 19052,
+      "sha256": "e12a9aa4896b0fee28a542fb62892c5014dfe3d66ba1f6b3fc1608ed32d2fa41"
+    },
+    "marketdata/prices.csv": {
+      "bytes": 167654,
+      "sha256": "79ea5ee422f654ac33f4c6c7e0e757712bbfe13f9405663b5db9e48e0bc3a2be"
+    },
+    "marketdata/spreads.csv": {
+      "bytes": 163,
+      "sha256": "e99f6c6928d3e70a93fad48085c90b0fb6907ab49d582d0b145a6b1a00be36d1"
+    },
+    "marketdata/vols.csv": {
+      "bytes": 210,
+      "sha256": "a5da93fa28df0a2d20a74478e63dc43a0b60a7c2aaec71625d5ab9a435bd8089"
+    }
+  },
+  "engine_pricing": {
+    "pricer": "Risk_engine.Pricing (build_book + make_pricer + base_values)",
+    "as_of": "2026-12-15",
+    "base_currency": "EUR",
+    "usd_rate_to_eur": "0.930819946554",
+    "options": {
+      "OPT01": {
+        "instrument_id": "OPT01",
+        "underlying": "NDX",
+        "call_put": "PUT",
+        "style": "EUROPEAN",
+        "strike": 24400.0,
+        "expiry": "2027-06-18",
+        "quantity": 4.0,
+        "multiplier": 100.0,
+        "per_unit_premium_usd": "1453.834301734498",
+        "market_value_usd": "581533.720693799085",
+        "market_value_eur": "541303.186815468245"
+      },
+      "OPT02": {
+        "instrument_id": "OPT02",
+        "underlying": "NDX",
+        "call_put": "PUT",
+        "style": "EUROPEAN",
+        "strike": 22000.0,
+        "expiry": "2027-06-18",
+        "quantity": -4.0,
+        "multiplier": 100.0,
+        "per_unit_premium_usd": "669.188682068708",
+        "market_value_usd": "-267675.472827483085",
+        "market_value_eur": "-249157.669311056437"
+      },
+      "OPT03": {
+        "instrument_id": "OPT03",
+        "underlying": "NDX",
+        "call_put": "CALL",
+        "style": "EUROPEAN",
+        "strike": 29600.0,
+        "expiry": "2027-06-18",
+        "quantity": -4.0,
+        "multiplier": 100.0,
+        "per_unit_premium_usd": "1178.470280179729",
+        "market_value_usd": "-471388.112071891723",
+        "market_value_eur": "-438777.457284882257"
+      },
+      "OPT04": {
+        "instrument_id": "OPT04",
+        "underlying": "NVDA",
+        "call_put": "PUT",
+        "style": "AMERICAN",
+        "strike": 105.0,
+        "expiry": "2027-06-18",
+        "quantity": 99.0,
+        "multiplier": 100.0,
+        "per_unit_premium_usd": "9.373830466102",
+        "market_value_usd": "92800.921614409308",
+        "market_value_eur": "86380.948897273236"
+      }
+    },
+    "net_option_premium_usd": "-64728.942591166415",
+    "net_option_premium_eur": "-60250.990883197213",
+    "fx_forward_market_value_eur": "-607429.473228674382",
+    "cash_eur_balance": "60250.990883197213",
+    "nav_eur_before_cash_update": "9392123.953942958266",
+    "nav_eur": "9392123.953942958266"
+  },
+  "as_of": "2026-12-15",
+  "business_days": 360,
+  "counts": {
+    "curves": 8640,
+    "dividends": 15,
+    "fx": 720,
+    "holdings": 14,
+    "instruments": 15,
+    "prices": 5400,
+    "spreads": 15,
+    "vols": 15
+  },
+  "date_axis": {
+    "business_days": 360,
+    "calendar": "TARGET2",
+    "end": "2026-12-15",
+    "start": "2025-07-22"
+  },
+  "fx_cross_check": {
+    "abs_diff": 0.0010216276168824034,
+    "date": "2026-12-15",
+    "ecb_reference_rate": 1.0733,
+    "ecb_series": "EXR/D.USD.EUR.SP00.A",
+    "market_fx_rate_to_eur_usd": "0.9308199465538579",
+    "pair": "EURUSD",
+    "rel_diff": 0.0009518565330125813,
+    "yfinance_close": 1.0743216276168823,
+    "yfinance_ticker": "EURUSD=X"
+  },
+  "generator": "risk-ai/fetch_ai_tech_hedged.py",
+  "method": {
+    "date_axis": "TARGET2 business days 2025-07-22..2026-12-15 (360 days; superset of Demo's 300 days). On closed-exchange holidays prior real observations are carried forward.",
+    "dividends": "ln(1 + sum(dividends in (2025-12-15, 2026-12-15]) / unadjusted close on 2026-12-15)",
+    "ecb_curve": "GOV:EA_AAA:EUR (1M = SR_3M flat short-end)",
+    "fx": "rate_to_eur = EUR per 1 unit; USD = 1 / EURUSD close",
+    "realised_vol": "sample stdev (ddof=1) of 252 observed trading-day log returns * sqrt(252)",
+    "us_treasury_zero_curve": "GOV:US:USD"
+  },
+  "sources": {
+    "ecb_curve": "ECB Data Portal YC/B.U2.EUR.4F.G_N_A.SV_C_YM (AAA government bond Svensson continuous spot rates)",
+    "ecb_exr": "ECB Data Portal EXR/D.USD.EUR.SP00.A",
+    "equities_ndx_vxn_fx": "Yahoo Finance via yfinance (auto_adjust=False), daily closes 2025-07-01..2026-12-15",
+    "us_treasury": "US Treasury daily Treasury par yield curve rates (2025, 2026), bootstrapped to continuous zeros with data/src/riskai_data/curves.py::treasury_zero_from_dgs"
+  },
+  "version": "ai-tech-hedged-2026-12-15",
+  "vol_sources": {
+    "AMD": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "AVGO": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "CASH-EUR": "non-vol instrument: 0.0",
+    "FXFWD01": "non-vol instrument: 0.0",
+    "GOOGL": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "MRVL": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "MSFT": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "MU": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)",
+    "NDX": "Yahoo Finance ^VXN close on 2026-12-15 (CBOE Nasdaq-100 Volatility Index)",
+    "NVDA": "1-year realised volatility (252 trading-day log returns ending 2026-12-15; yfinance live option chain reflects today, not 2026-12-15)",
+    "OPT01": "non-vol instrument: 0.0",
+    "OPT02": "non-vol instrument: 0.0",
+    "OPT03": "non-vol instrument: 0.0",
+    "OPT04": "non-vol instrument: 0.0",
+    "TXN": "1-year realised volatility (252 trading-day log returns ending 2026-12-15)"
+  }
+}

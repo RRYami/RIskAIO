@@ -25,3 +25,7 @@
  (name db_smoke)
  (public_name risk-ai-db-smoke)
  (libraries risk_core risk_engine risk_db risk_api lwt lwt.unix))
+
+(executable
+ (name price_ai_tech_hedged)
+ (libraries risk_core risk_engine yojson unix))

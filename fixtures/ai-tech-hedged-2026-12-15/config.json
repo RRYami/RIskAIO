@@ -1,0 +1,121 @@
+{
+  "brw_lambda": 0.99,
+  "chunk_size": 2000,
+  "component_confidence": 0.99,
+  "confidences": [
+    0.99
+  ],
+  "covariance": "ewma",
+  "curve_pcs": 3,
+  "distribution": "gaussian",
+  "ewma_lambda": 0.97,
+  "historical_windows": [],
+  "history_days": 359,
+  "horizon_method": "sqrt_h",
+  "horizons": [
+    1,
+    20
+  ],
+  "method": "historical",
+  "n_scenarios": 10000,
+  "nu": 5.0,
+  "seed": 0,
+  "stress": [
+    {
+      "horizon_days": 1,
+      "id": "EQ_DOWN_20",
+      "label": "Equities \u221220%",
+      "shocks": [
+        {
+          "kind": "equity",
+          "scope": "all",
+          "size": -0.2,
+          "target": null
+        }
+      ]
+    },
+    {
+      "horizon_days": 1,
+      "id": "RATES_UP_100",
+      "label": "Rates +100bp parallel",
+      "shocks": [
+        {
+          "kind": "rates",
+          "scope": "all",
+          "size": 100.0,
+          "target": null
+        }
+      ]
+    },
+    {
+      "horizon_days": 1,
+      "id": "EUR_UP_10",
+      "label": "EUR +10% vs all",
+      "shocks": [
+        {
+          "kind": "fx",
+          "scope": "all",
+          "size": -0.09090909090909094,
+          "target": null
+        }
+      ]
+    },
+    {
+      "horizon_days": 1,
+      "id": "RISK_OFF",
+      "label": "Risk-off: equities \u221215%, rates \u221250bp, vol +10pts, safe havens +5% vs EUR",
+      "shocks": [
+        {
+          "kind": "equity",
+          "scope": "all",
+          "size": -0.15,
+          "target": null
+        },
+        {
+          "kind": "rates",
+          "scope": "all",
+          "size": -50.0,
+          "target": null
+        },
+        {
+          "kind": "vol",
+          "scope": "all",
+          "size": 10.0,
+          "target": null
+        },
+        {
+          "kind": "fx",
+          "scope": "currency",
+          "size": 0.05,
+          "target": "USD"
+        },
+        {
+          "kind": "fx",
+          "scope": "currency",
+          "size": 0.05,
+          "target": "CHF"
+        },
+        {
+          "kind": "fx",
+          "scope": "currency",
+          "size": 0.05,
+          "target": "JPY"
+        }
+      ]
+    }
+  ],
+  "stress_macro": [],
+  "ucits_limit": 0.2,
+  "var_limit": {
+    "confidence": 0.99,
+    "horizon_days": 20,
+    "type": "pct_nav",
+    "value": "0.05"
+  },
+  "vol_model": "frozen",
+  "vol_pcs": 0,
+  "vol_universe": [],
+  "weighting": "equal",
+  "worst_window_days": 20,
+  "worst_window_horizon_days": 1
+}

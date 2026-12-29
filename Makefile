@@ -2,7 +2,7 @@ SWITCH ?= 5.3.0
 DUNE := opam exec --switch=$(SWITCH) -- dune
 
 .PHONY: switch deps build test test-unit fixtures fixtures-gold parity api fmt clean stress-panel \
-	db-up db-migrate db-seed-demo db-reset db-down data-sync data-test dagster-dev e2e-smoke
+	db-up db-migrate db-seed-demo db-seed-ai-tech-hedged db-reset db-down data-sync data-test dagster-dev e2e-smoke
 
 switch: # one-time: create the OCaml 5.3.0 opam switch
 	opam switch create $(SWITCH) ocaml-base-compiler.5.3.0
@@ -61,6 +61,9 @@ db-migrate: # idempotent apply of schema/runs/stress/portfolios/bronze/timescale
 
 db-seed-demo: # idempotently seed Demo entity/portfolio, fixture market data and factor inputs
 	python3 scripts/seed_demo.py
+
+db-seed-ai-tech-hedged: # idempotently seed AI Tech Hedged portfolio from the committed real-market snapshot
+	python3 scripts/seed_ai_tech_hedged.py
 
 db-reset: # drop the named volume and recreate a fresh migrated database
 	docker compose down -v

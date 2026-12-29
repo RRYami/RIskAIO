@@ -2,7 +2,9 @@ _build/
 *.install
 *.byte
 *.native
-fixtures/
+fixtures/*
+!fixtures/ai-tech-hedged-2026-12-15/
+!fixtures/ai-tech-hedged-2026-12-15/**
 __pycache__/
 *.pyc
 .DS_Store
