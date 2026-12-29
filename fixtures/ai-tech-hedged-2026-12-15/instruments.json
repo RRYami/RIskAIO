@@ -325,7 +325,7 @@
       "buy_currency": "EUR",
       "buy_notional": 10000000.0,
       "sell_currency": "USD",
-      "sell_notional": 11500000.0,
+      "sell_notional": 10828036.8,
       "settlement_date": "2027-06-15"
     },
     "type": "FX_FORWARD"

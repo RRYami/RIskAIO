@@ -59,6 +59,8 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT_DIR = ROOT / "fixtures" / "ai-tech-hedged-2026-12-15"
 
 AS_OF = "2026-12-15"
+FX_SETTLE = date(2027, 6, 15)
+FX_BUY_NOTIONAL = 10_000_000.0
 YAHOO_START = "2025-07-01"
 YAHOO_END = "2026-12-16"  # exclusive; all rows are filtered <= 2026-12-15
 
@@ -535,6 +537,20 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def linear_zero_rate(tenor_rates: dict[str, float], t_years: float) -> float:
+    """Engine Market.linear_zero_weights: linear on zeros, flat outside."""
+    labels = [tenor for tenor, _years in TENORS]
+    times = [years for _tenor, years in TENORS]
+    tc = min(max(t_years, times[0]), times[-1])
+    j = 0
+    while j < len(times) and times[j] < tc:
+        j += 1
+    hi = min(max(j, 1), len(times) - 1)
+    lo = hi - 1
+    frac = (tc - times[lo]) / (times[hi] - times[lo])
+    return tenor_rates[labels[lo]] * (1.0 - frac) + tenor_rates[labels[hi]] * frac
+
+
 def build_snapshot() -> dict[str, Any]:
     axis = target2_axis(AXIS_START, AXIS_END)
     if len(axis) != EXPECTED_AXIS_DAYS:
@@ -575,6 +591,95 @@ def build_snapshot() -> dict[str, Any]:
     vxn_close = aligned_yahoo["^VXN"][AS_OF]
     nvda_close = aligned_yahoo["NVDA"][AS_OF]
     qqq_close = aligned_yahoo["QQQ"][AS_OF]
+
+    # --- at-market six-month EURUSD forward via covered interest parity ---
+    # No quoted EURUSD 6M forward/swap points dated <= 2026-12-15 were
+    # available (Yahoo EURUSD6M=X and other forward tickers return no data;
+    # 6E=F is a nearby CME futures contract, not a 2027-06-15 forward).  Use
+    # F = S * exp((r_USD - r_EUR) * T) on the committed snapshot curves with
+    # the engine's linear-zero grid interpolation and ACT/365 day count.
+    fx_days = (FX_SETTLE - AXIS_END).days
+    fx_t = fx_days / 365.0
+    us_zero_asof = treasury_zero_curve(aligned_treasury_par[AS_OF])
+    ecb_asof = aligned_ecb_curve[AS_OF]
+    eu_zero_asof = {"1M": ecb_asof["3M"]}
+    for tenor, _years in TENORS:
+        if tenor != "1M":
+            eu_zero_asof[tenor] = ecb_asof[tenor]
+    r_usd = linear_zero_rate(us_zero_asof, fx_t)
+    r_eur = linear_zero_rate(eu_zero_asof, fx_t)
+    fx_spot = 1.074322  # 2026-12-15 EURUSD close (Yahoo 1.0743216276168823)
+    fair_forward = fx_spot * math.exp((r_usd - r_eur) * fx_t)
+    fx_sell_notional = round(FX_BUY_NOTIONAL * fair_forward, 2)
+    fx_forward_info = {
+        "instrument_id": "FXFWD01",
+        "pair": "EURUSD",
+        "as_of": AS_OF,
+        "settlement_date": FX_SETTLE.isoformat(),
+        "buy_currency": "EUR",
+        "buy_notional": FX_BUY_NOTIONAL,
+        "sell_currency": "USD",
+        "sell_notional": fx_sell_notional,
+        "contract_rate": fx_sell_notional / FX_BUY_NOTIONAL,
+        "fair_forward_rate": fair_forward,
+        "source": (
+            "Covered interest parity on the committed 2026-12-15 snapshot; "
+            "no quoted EURUSD 6M forward or swap points dated on or before "
+            "2026-12-15 available"
+        ),
+        "quoted_sources_tried": [
+            {
+                "source": "Yahoo Finance via yfinance",
+                "tickers": [
+                    "EURUSD6M=X",
+                    "EURUSD3M=X",
+                    "EURUSD1M=X",
+                    "EURUSD12M=X",
+                    "EURUSD1Y=X",
+                    "EUR6M=X",
+                    "EURUSD=F",
+                ],
+                "result": "no data / delisted",
+            },
+            {
+                "source": "Yahoo Finance via yfinance",
+                "tickers": ["6E=F"],
+                "result": (
+                    "CME Euro FX nearby quarterly futures close 1.07890 on "
+                    "2026-12-15; not a six-month 2027-06-15 forward, not used"
+                ),
+            },
+            {
+                "source": "Yahoo Finance symbol search",
+                "query": "EURUSD6M / EURUSD forward",
+                "result": "no matching quotes",
+            },
+            {
+                "source": "Stooq",
+                "url": "https://stooq.com/q/d/l/?s=eurusd&i=d",
+                "result": "JavaScript challenge, no forward quote",
+            },
+        ],
+        "formula": "F = S * exp((r_USD - r_EUR) * T)",
+        "inputs": {
+            "S_eurusd": fx_spot,
+            "S_source": (
+                "Yahoo Finance EURUSD=X close 2026-12-15 1.0743216276168823 "
+                "rounded to 1.074322 (ECB EXR D.USD.EUR.SP00.A cross-check "
+                "1.0733)"
+            ),
+            "r_USD_cc": r_usd,
+            "r_EUR_cc": r_eur,
+            "US_curve": "GOV:US:USD",
+            "EUR_curve": "GOV:EA_AAA:EUR",
+            "interpolation": (
+                "linear on zero rates over Q14 grid (3M 0.25Y to 6M 0.5Y)"
+            ),
+            "day_count": "ACT/365",
+            "days": fx_days,
+            "T_years": fx_t,
+        },
+    }
 
     # --- currencies: rate_to_eur = EUR per unit of currency ---
     # Align EURUSD on the axis too (carry-forward on TARGET2 days without FX).
@@ -811,10 +916,10 @@ def build_snapshot() -> dict[str, Any]:
             "currency": "EUR",
             "terms": {
                 "buy_currency": "EUR",
-                "buy_notional": 10_000_000.0,
+                "buy_notional": FX_BUY_NOTIONAL,
                 "sell_currency": "USD",
-                "sell_notional": 11_500_000.0,
-                "settlement_date": "2027-06-15",
+                "sell_notional": fx_sell_notional,
+                "settlement_date": FX_SETTLE.isoformat(),
             },
             "overlay": False,
             "base_instrument_id": None,
@@ -933,6 +1038,7 @@ def build_snapshot() -> dict[str, Any]:
             **{k: len(v) for k, v in marketdata.items()},
         },
         "fx_cross_check": fx_cross_check,
+        "fx_forward": fx_forward_info,
         "sources": {
             "equities_ndx_vxn_fx": (
                 "Yahoo Finance via yfinance (auto_adjust=False), daily "
@@ -948,6 +1054,11 @@ def build_snapshot() -> dict[str, Any]:
                 "government bond Svensson continuous spot rates)"
             ),
             "ecb_exr": "ECB Data Portal EXR/D.USD.EUR.SP00.A",
+            "fx_forward": (
+                "Covered interest parity F = S * exp((r_USD - r_EUR) * T) "
+                "on the committed 2026-12-15 snapshot curves; no quoted "
+                "EURUSD 6M forward/swap points dated <= 2026-12-15"
+            ),
         },
         "vol_sources": vol_sources,
         "method": {
@@ -969,6 +1080,13 @@ def build_snapshot() -> dict[str, Any]:
                 "strike); OPT04 (90% NVDA) uses 5-point strikes"
             ),
             "fx": "rate_to_eur = EUR per 1 unit; USD = 1 / EURUSD close",
+            "fx_forward": (
+                "FXFWD01 buys EUR 10,000,000 and sells USD 10,000,000 * F "
+                "rounded to cents; F = S * exp((r_USD - r_EUR) * T) with "
+                "S = 2026-12-15 EURUSD close, r_USD/r_EUR linearly "
+                "interpolated on the Q14 zero grid, T = 182/365 ACT/365 "
+                "to 2027-06-15"
+            ),
             "realised_vol": (
                 "sample stdev (ddof=1) of 252 observed trading-day log "
                 "returns * sqrt(252)"

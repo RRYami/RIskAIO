@@ -637,7 +637,7 @@ let offline_fixture_test () =
   let fxfwd = terms_of "FXFWD01" in
   assert_close_f "FXFWD buy_notional" 10_000_000.0
     (to_float (member "buy_notional" fxfwd));
-  assert_close_f "FXFWD sell_notional" 11_500_000.0
+  assert_close_f "FXFWD sell_notional" 10_828_036.8
     (to_float (member "sell_notional" fxfwd));
   if json_string fxfwd "buy_currency" <> "EUR" then
     failf "FXFWD buy_currency mismatch";
@@ -645,6 +645,38 @@ let offline_fixture_test () =
     failf "FXFWD sell_currency mismatch";
   if json_string fxfwd "settlement_date" <> "2027-06-15" then
     failf "FXFWD settlement_date mismatch";
+  let manifest_fwd = member "fx_forward" manifest in
+  if json_string manifest_fwd "instrument_id" <> "FXFWD01" then
+    failf "manifest fx_forward instrument_id mismatch";
+  if json_string manifest_fwd "settlement_date" <> "2027-06-15" then
+    failf "manifest fx_forward settlement_date mismatch";
+  let fwd_source = json_string manifest_fwd "source" in
+  if not (contains fwd_source "Covered interest parity") then
+    failf "manifest fx_forward source does not record CIP: %s" fwd_source;
+  if json_string manifest_fwd "formula" <> "F = S * exp((r_USD - r_EUR) * T)"
+  then failf "manifest fx_forward formula mismatch";
+  assert_close_f "manifest fx_forward sell_notional" 10_828_036.8
+    (to_float (member "sell_notional" manifest_fwd));
+  assert_close_f "manifest fx_forward contract_rate" 1.08280368
+    (to_float (member "contract_rate" manifest_fwd));
+  let fwd_inputs = member "inputs" manifest_fwd in
+  assert_close_f "FXFWD S" 1.074322 (to_float (member "S_eurusd" fwd_inputs));
+  let fwd_r_usd = to_float (member "r_USD_cc" fwd_inputs) in
+  let fwd_r_eur = to_float (member "r_EUR_cc" fwd_inputs) in
+  let fwd_t = to_float (member "T_years" fwd_inputs) in
+  assert_close_f "FXFWD T ACT/365" (182.0 /. 365.0) fwd_t;
+  let fwd_expected = 1.074322 *. exp ((fwd_r_usd -. fwd_r_eur) *. fwd_t) in
+  assert_close_f "FXFWD fair rate from inputs"
+    (to_float (member "fair_forward_rate" manifest_fwd))
+    fwd_expected;
+  assert_close_f "FXFWD rounded sell notional from fair rate" 10_828_036.8
+    (Float.round (10_000_000.0 *. fwd_expected *. 100.0) /. 100.0);
+  if json_string fwd_inputs "day_count" <> "ACT/365" then
+    failf "FXFWD day_count mismatch";
+  if json_string fwd_inputs "US_curve" <> "GOV:US:USD" then
+    failf "FXFWD US curve mismatch";
+  if json_string fwd_inputs "EUR_curve" <> "GOV:EA_AAA:EUR" then
+    failf "FXFWD EUR curve mismatch";
   let ep = member "engine_pricing" manifest in
   let net_eur = float_of_string (json_string ep "net_option_premium_eur") in
   let net_usd = float_of_string (json_string ep "net_option_premium_usd") in
@@ -672,7 +704,13 @@ let offline_fixture_test () =
     (to_float (member "quantity" cash_row));
   assert_close_f "CASH-EUR market_value_local" cash
     (to_float (member "market_value_local" cash_row));
-  ignore (float_of_string (json_string ep "nav_eur_after_cash_update"));
+  let fx_mtm = float_of_string (json_string ep "fx_forward_market_value_eur") in
+  if abs_float fx_mtm > 5.0 then
+    failf "FX forward MTM %.6f is not near zero" fx_mtm;
+  let nav = float_of_string (json_string ep "nav_eur_after_cash_update") in
+  if not (Float.is_finite nav && nav > 0.) then failf "invalid NAV %.12f" nav;
+  assert_close_f "nav_eur matches nav_eur_after_cash_update" nav
+    (float_of_string (json_string ep "nav_eur"));
   let ep_fields =
     match ep with
     | `Assoc xs -> xs

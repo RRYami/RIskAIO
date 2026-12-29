@@ -202,7 +202,9 @@ Re-running never duplicates rows or overwrites edited/conflicting data; conflict
 
 To keep mixed-vintage history clean, the AI seed upserts its real `GOV:EA_AAA:EUR` / `GOV:US:USD` curves and EUR/USD FX rows with `ON CONFLICT DO UPDATE`, while `scripts/seed_demo.py` keeps `ON CONFLICT DO NOTHING` on those shared tables. Real data therefore wins in either seed order: **Demo runs on the real curves and FX where the dates overlap**, and Demo's synthetic instrument prices (keyed by Demo's own instruments) are unaffected. Re-running the AI seed is idempotent with zero conflicts.
 
-`test/test_ai_tech_hedged.ml` includes an offline fixture-invariant test (sizing, strikes, contract counts, premium/cash identity, curve ids, date ceiling) that runs under `make test`/`dune runtest` without Postgres, plus DB-gated tests for the AI seed/HTTP run and both Demo/AI seed orders in isolated schemas.
+`FXFWD01` is an at-market six-month EURUSD forward settling 2027-06-15: buy €10,000,000 / sell $10,828,036.80 at 1.08280368, set by covered interest parity `F = S × exp((r_USD − r_EUR) × T)` on the committed snapshot (`S = 1.074322`, `r_USD = 4.5273%`, `r_EUR = 2.9502%`, `T = 182/365 = 0.498630` ACT/365; no quoted 6M forward/swap points dated `<= 2026-12-15` were available, and `manifest.fx_forward` records the sources tried and all inputs). Engine pricing gives FX-forward MTM `-€3.42`, net option premium `-€60,250.99`, cash `+€60,250.99`, and NAV `€9,999,550.01`; 1-day / 20-day 99% VaR are `€394,234.00` / `€1,552,611.24` (`3.9425%` / `15.5268%` of NAV).
+
+`test/test_ai_tech_hedged.ml` includes an offline fixture-invariant test (sizing, strikes, contract counts, at-market FX forward formula/rate/MTM near zero, premium/cash identity, curve ids, date ceiling) that runs under `make test`/`dune runtest` without Postgres, plus DB-gated tests for the AI seed/HTTP run and both Demo/AI seed orders in isolated schemas.
 
 ## Data model
 

@@ -5,16 +5,16 @@
       "sha256": "fb13468356a11fe6c3eed3c5e8102d84e9860ce81e8e9b7e1dc91db314082b38"
     },
     "holdings.csv": {
-      "bytes": 919,
-      "sha256": "cacf4e52a73132da6cb31871ad4ddf79790d6baf02136aa61c2de02cfb8f8817"
+      "bytes": 914,
+      "sha256": "ece14584dd85bba8e74c12302d94cbf36156c9f2c2a0400298ec41524cea6913"
     },
     "holdings.json": {
-      "bytes": 3210,
-      "sha256": "9dcca6ccc7be9e85cb7068c2732d0c0319027e024ea221f0cc7853d87c996eec"
+      "bytes": 3205,
+      "sha256": "683abae79670c3f48b241424f948e33e98013cdb813c53fd6ad9a631b8c9f663"
     },
     "instruments.json": {
       "bytes": 7657,
-      "sha256": "c502b42c411ce3d786b08a43bc7e15b3d1702e9f627e2546da45ee1ef169d8af"
+      "sha256": "cfb5b5cc5fe6bcd31df3d95013e1c8cbc50cfe0fe37964e4e1389cb499956e25"
     },
     "marketdata.json": {
       "bytes": 2145739,
@@ -106,10 +106,10 @@
     },
     "net_option_premium_usd": "-64728.942591166415",
     "net_option_premium_eur": "-60250.990883197213",
-    "fx_forward_market_value_eur": "-611518.452353274450",
+    "fx_forward_market_value_eur": "-3.419849023223",
     "cash_eur_balance": "60250.990883197213",
-    "nav_eur_after_cash_update": "9388034.974818358198",
-    "nav_eur": "9388034.974818358198"
+    "nav_eur_after_cash_update": "9999550.007322609425",
+    "nav_eur": "9999550.007322609425"
   },
   "as_of": "2026-12-15",
   "business_days": 360,
@@ -140,12 +140,64 @@
     "yfinance_close": 1.0743216276168823,
     "yfinance_ticker": "EURUSD=X"
   },
+  "fx_forward": {
+    "as_of": "2026-12-15",
+    "buy_currency": "EUR",
+    "buy_notional": 10000000.0,
+    "contract_rate": 1.08280368,
+    "fair_forward_rate": 1.082803679532993,
+    "formula": "F = S * exp((r_USD - r_EUR) * T)",
+    "inputs": {
+      "EUR_curve": "GOV:EA_AAA:EUR",
+      "S_eurusd": 1.074322,
+      "S_source": "Yahoo Finance EURUSD=X close 2026-12-15 1.0743216276168823 rounded to 1.074322 (ECB EXR D.USD.EUR.SP00.A cross-check 1.0733)",
+      "T_years": 0.4986301369863014,
+      "US_curve": "GOV:US:USD",
+      "day_count": "ACT/365",
+      "days": 182,
+      "interpolation": "linear on zero rates over Q14 grid (3M 0.25Y to 6M 0.5Y)",
+      "r_EUR_cc": 0.02950224606869863,
+      "r_USD_cc": 0.04527327834712668
+    },
+    "instrument_id": "FXFWD01",
+    "pair": "EURUSD",
+    "quoted_sources_tried": [
+      {
+        "result": "no data / delisted",
+        "source": "Yahoo Finance via yfinance",
+        "tickers": [
+          "EURUSD6M=X", "EURUSD3M=X", "EURUSD1M=X", "EURUSD12M=X",
+          "EURUSD1Y=X", "EUR6M=X", "EURUSD=F"
+        ]
+      },
+      {
+        "result": "CME Euro FX nearby quarterly futures close 1.07890 on 2026-12-15; not a six-month 2027-06-15 forward, not used",
+        "source": "Yahoo Finance via yfinance",
+        "tickers": [ "6E=F" ]
+      },
+      {
+        "query": "EURUSD6M / EURUSD forward",
+        "result": "no matching quotes",
+        "source": "Yahoo Finance symbol search"
+      },
+      {
+        "result": "JavaScript challenge, no forward quote",
+        "source": "Stooq",
+        "url": "https://stooq.com/q/d/l/?s=eurusd&i=d"
+      }
+    ],
+    "sell_currency": "USD",
+    "sell_notional": 10828036.8,
+    "settlement_date": "2027-06-15",
+    "source": "Covered interest parity on the committed 2026-12-15 snapshot; no quoted EURUSD 6M forward or swap points dated on or before 2026-12-15 available"
+  },
   "generator": "risk-ai/fetch_ai_tech_hedged.py",
   "method": {
     "date_axis": "TARGET2 business days 2025-07-22..2026-12-15 (360 days; superset of Demo's 300 days). On closed-exchange holidays prior real observations are carried forward.",
     "dividends": "ln(1 + sum(dividends in (2025-12-15, 2026-12-15]) / unadjusted close on 2026-12-15)",
     "ecb_curve": "ECB YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_* stored as GOV:EA_AAA:EUR; the ECB 1M point is the 3M value flat-extrapolated (no SR_1M point in this series)",
     "fx": "rate_to_eur = EUR per 1 unit; USD = 1 / EURUSD close",
+    "fx_forward": "FXFWD01 buys EUR 10,000,000 and sells USD 10,000,000 * F rounded to cents; F = S * exp((r_USD - r_EUR) * T) with S = 2026-12-15 EURUSD close, r_USD/r_EUR linearly interpolated on the Q14 zero grid, T = 182/365 ACT/365 to 2027-06-15",
     "ndx_option_strikes": "OPT01 (95%) and OPT03 (115%) NDX strikes round to the nearest 100-point listed strike; OPT02 (85%) uses the 500-point listed grid (21,869.21 -> 22,000, a listed strike); OPT04 (90% NVDA) uses 5-point strikes",
     "realised_vol": "sample stdev (ddof=1) of 252 observed trading-day log returns * sqrt(252)",
     "us_treasury_zero_curve": "GOV:US:USD"
@@ -154,6 +206,7 @@
     "ecb_curve": "ECB Data Portal YC/B.U2.EUR.4F.G_N_C.SV_C_YM (AAA government bond Svensson continuous spot rates)",
     "ecb_exr": "ECB Data Portal EXR/D.USD.EUR.SP00.A",
     "equities_ndx_vxn_fx": "Yahoo Finance via yfinance (auto_adjust=False), daily closes 2025-07-01..2026-12-15",
+    "fx_forward": "Covered interest parity F = S * exp((r_USD - r_EUR) * T) on the committed 2026-12-15 snapshot curves; no quoted EURUSD 6M forward/swap points dated <= 2026-12-15",
     "us_treasury": "US Treasury daily Treasury par yield curve rates (2025, 2026), bootstrapped to continuous zeros with data/src/riskai_data/curves.py::treasury_zero_from_dgs"
   },
   "version": "ai-tech-hedged-2026-12-15",
