@@ -625,7 +625,138 @@ let test_validation_and_portfolio_mapping () =
   expect_invalid_arg ~needle:"horizons" (fun () ->
       Portfolio_settings.to_config bad_empty)
 
-(* --- 7. persistence payload contract (multi-horizon + limit utilisation) --- *)
+(* --- 7. partial-config path (RIS-24 merge) --- *)
+
+let partial_error_field j =
+  match Config.of_partial_yojson j with
+  | Ok _ -> Alcotest.fail "expected partial config error"
+  | Error e -> e.Config.field
+
+let test_partial_config_horizons_and_limit () =
+  let config =
+    match
+      Config.of_partial_yojson
+        (`Assoc
+           [
+             ("confidences", `List [ `Float 0.99 ]);
+             ("horizons", `List [ `Int 1; `Int 5; `Int 20 ]);
+             ( "var_limit",
+               `Assoc
+                 [
+                   ("type", `String "pct_nav");
+                   ("value", `Float 0.05);
+                   ("horizon_days", `Int 20);
+                   ("confidence", `Float 0.99);
+                 ] );
+           ])
+    with
+    | Ok c -> c
+    | Error e ->
+        Alcotest.failf "unexpected partial config error at %s: %s"
+          e.Config.field e.message
+  in
+  Alcotest.check
+    (Alcotest.list Alcotest.int)
+    "partial horizons" [ 1; 5; 20 ] config.Config.horizons;
+  Alcotest.check
+    (Alcotest.list (Alcotest.float 1e-15))
+    "partial confidences" [ 0.99 ] config.Config.confidences;
+  (match config.Config.var_limit with
+  | Some l ->
+      Alcotest.check Alcotest.bool "partial limit type" true
+        (l.limit_type = Config.Pct_nav);
+      Alcotest.check eps "partial limit value" 0.05 l.value;
+      Alcotest.check Alcotest.int "partial limit horizon" 20 l.horizon_days;
+      Alcotest.check eps "partial limit confidence" 0.99 l.confidence
+  | None -> Alcotest.fail "partial var_limit missing");
+  let invalid_value =
+    `Assoc
+      [
+        ( "var_limit",
+          `Assoc
+            [
+              ("type", `String "amount");
+              ("value", `Int (-5));
+              ("horizon_days", `Int 1);
+              ("confidence", `Float 0.99);
+            ] );
+      ]
+  in
+  Alcotest.check Alcotest.string "invalid var_limit.value field"
+    "config.var_limit.value"
+    ("config." ^ partial_error_field invalid_value);
+  let invalid_value_type =
+    `Assoc
+      [
+        ( "var_limit",
+          `Assoc
+            [
+              ("type", `String "amount");
+              ("value", `String "not-a-number");
+              ("horizon_days", `Int 1);
+              ("confidence", `Float 0.99);
+            ] );
+      ]
+  in
+  Alcotest.check Alcotest.string "invalid var_limit.value type field"
+    "config.var_limit.value"
+    ("config." ^ partial_error_field invalid_value_type);
+  let invalid_type =
+    `Assoc
+      [
+        ( "var_limit",
+          `Assoc
+            [
+              ("type", `String "not_a_type");
+              ("value", `Float 10.);
+              ("horizon_days", `Int 1);
+              ("confidence", `Float 0.99);
+            ] );
+      ]
+  in
+  Alcotest.check Alcotest.string "invalid var_limit.type field"
+    "config.var_limit.type"
+    ("config." ^ partial_error_field invalid_type);
+  let duplicate_horizons = `Assoc [ ("horizons", `List [ `Int 1; `Int 1 ]) ] in
+  Alcotest.check Alcotest.string "duplicate horizons field" "config.horizons"
+    ("config." ^ partial_error_field duplicate_horizons);
+  let unbounded_horizon =
+    `Assoc
+      [
+        ("horizons", `List [ `Int 1; `Int 5 ]);
+        ( "var_limit",
+          `Assoc
+            [
+              ("type", `String "amount");
+              ("value", `Float 100.);
+              ("horizon_days", `Int 20);
+              ("confidence", `Float 0.99);
+            ] );
+      ]
+  in
+  Alcotest.check Alcotest.string "var_limit.horizon_days field"
+    "config.var_limit.horizon_days"
+    ("config." ^ partial_error_field unbounded_horizon);
+  let unconfigured_confidence =
+    `Assoc
+      [
+        ("confidences", `List [ `Float 0.99 ]);
+        ("horizons", `List [ `Int 1; `Int 5 ]);
+        ( "var_limit",
+          `Assoc
+            [
+              ("type", `String "amount");
+              ("value", `Float 100.);
+              ("horizon_days", `Int 5);
+              ("confidence", `Float 0.95);
+            ] );
+      ]
+  in
+  Alcotest.check Alcotest.string "var_limit.confidence field"
+    "config.var_limit.confidence"
+    ("config." ^ partial_error_field unconfigured_confidence)
+
+(* --- 8. persistence payload contract (multi-horizon + limit utilisation) --- *)
 
 let test_persistence_roundtrip () =
   let cfg =
@@ -738,6 +869,11 @@ let () =
             test_limit_pct_nav_utilisation;
           Alcotest.test_case "validation-and-portfolio-mapping" `Quick
             test_validation_and_portfolio_mapping;
+        ] );
+      ( "partial-config",
+        [
+          Alcotest.test_case "horizons-and-var-limit" `Quick
+            test_partial_config_horizons_and_limit;
         ] );
       ( "persistence",
         [
