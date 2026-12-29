@@ -421,8 +421,16 @@ let test_malformed_snapshot_fails_loud () =
       @ match instruments with Some i -> [ ("instruments", i) ] | None -> [])
   in
   let check label j needle =
-    match Risk_api.Job.payload_of_yojson j with
-    | _ -> Alcotest.failf "%s: expected malformed snapshot failure" label
+    let job =
+      try Risk_api.Job.payload_of_yojson j
+      with exn ->
+        Alcotest.failf "%s: payload load must tolerate malformed snapshot (%s)"
+          label (Printexc.to_string exn)
+    in
+    ignore (Risk_api.Job.to_yojson ~with_rows:false job);
+    ignore (Risk_api.Job.to_yojson job);
+    match Risk_api.Job.snapshot_inputs job with
+    | _ -> Alcotest.failf "%s: expected malformed snapshot failure on use" label
     | exception Invalid_argument msg ->
         Alcotest.check Alcotest.bool (label ^ " message") true
           (contains msg needle)
@@ -432,7 +440,10 @@ let test_malformed_snapshot_fails_loud () =
     "positions snapshot";
   check "bad instruments"
     (make ~instruments:(`List [ `Int 1 ]) ())
-    "instruments snapshot"
+    "instruments snapshot";
+  check "non-list positions"
+    (make ~positions:(`String "oops") ())
+    "positions snapshot"
 
 (* --- Postgres-gated helpers and tests --- *)
 
@@ -1199,6 +1210,8 @@ let test_bad_payload_listing () =
           let suffix = unique_suffix () in
           let good_id = "ris28-good-" ^ suffix in
           let bad_id = "ris28-bad-" ^ suffix in
+          let entity_id = "ris28-bad-entity-" ^ suffix in
+          let portfolio_id = "ris28-bad-pf-" ^ suffix in
           let good_payload =
             `Assoc
               [
@@ -1223,46 +1236,108 @@ let test_bad_payload_listing () =
                 ("positions", `List [ `Int 1 ]);
               ]
           in
-          let insert id status payload =
+          let insert ?entity_id ?portfolio_id id status payload =
+            let entity_cols, entity_vals =
+              match (entity_id, portfolio_id) with
+              | Some e, Some p ->
+                  ( ", entity_id, portfolio_id",
+                    Printf.sprintf ", '%s', '%s'" e p )
+              | _ -> ("", "")
+            in
             exec conn
               (Printf.sprintf
-                 "INSERT INTO risk_runs (id, status, updated, payload) VALUES \
-                  ('%s', '%s', extract(epoch from now()), '%s'::jsonb)"
-                 id status
-                 (Yojson.Basic.to_string payload))
+                 "INSERT INTO risk_runs (id, status, updated, payload%s) VALUES \
+                  ('%s', '%s', extract(epoch from now()), '%s'::jsonb%s)"
+                 entity_cols id status
+                 (Yojson.Basic.to_string payload)
+                 entity_vals)
+          in
+          let find_in listed id =
+            List.find_opt
+              (fun j ->
+                match Yojson.Basic.Util.member "id" j with
+                | `String s -> String.equal s id
+                | _ -> false)
+              listed
+          in
+          let check_listing label path =
+            call_lwt svc `GET path >>= fun (code, text) ->
+            Alcotest.check Alcotest.int (label ^ " status") 200 code;
+            let listed =
+              match Yojson.Basic.from_string text with
+              | `List xs -> xs
+              | _ -> Alcotest.failf "%s: expected run list" label
+            in
+            (match find_in listed good_id with
+            | None -> Alcotest.failf "%s: good run missing from listing" label
+            | Some job ->
+                Alcotest.check Alcotest.string (label ^ " good status") "done"
+                  (json_string job "status"));
+            (match find_in listed bad_id with
+            | None -> Alcotest.failf "%s: bad run missing from listing" label
+            | Some job ->
+                Alcotest.check Alcotest.string (label ^ " bad status")
+                  "failed" (json_string job "status");
+                Alcotest.check Alcotest.string (label ^ " bad error")
+                  "stored payload unreadable" (json_string job "error");
+                Alcotest.check Alcotest.string (label ^ " bad entity_id")
+                  entity_id (json_string job "entity_id");
+                Alcotest.check Alcotest.string (label ^ " bad portfolio_id")
+                  portfolio_id (json_string job "portfolio_id"));
+            Lwt.return_unit
           in
           exec conn "BEGIN" >>= fun () ->
           Lwt.finalize
             (fun () ->
+              exec conn
+                (Printf.sprintf
+                   "INSERT INTO entities (id, name) VALUES ('%s', 'RIS-28 bad \
+                    payload') ON CONFLICT DO NOTHING"
+                   entity_id)
+              >>= fun () ->
+              exec conn
+                (Printf.sprintf
+                   "INSERT INTO portfolios (id, entity_id, name, \
+                    base_currency, var_horizons, confidence, horizon_method, \
+                    run_config) VALUES ('%s', '%s', 'RIS-28 bad payload', \
+                    'EUR', '[1]'::jsonb, 0.99, 'sqrt_h', '{}'::jsonb)"
+                   portfolio_id entity_id)
+              >>= fun () ->
               insert good_id "done" good_payload >>= fun () ->
-              insert bad_id "done" bad_payload >>= fun () ->
-              call_lwt svc `GET "/v1/runs" >>= fun (code, text) ->
-              Alcotest.check Alcotest.int "v1 list status" 200 code;
-              let listed =
-                match Yojson.Basic.from_string text with
-                | `List xs -> xs
-                | _ -> Alcotest.fail "expected run list"
-              in
-              let find id =
-                List.find_opt
-                  (fun j ->
-                    match Yojson.Basic.Util.member "id" j with
-                    | `String s -> String.equal s id
-                    | _ -> false)
-                  listed
-              in
-              (match find good_id with
-              | None -> Alcotest.fail "good run missing from listing"
-              | Some job ->
-                  Alcotest.check Alcotest.string "good run status" "done"
-                    (json_string job "status"));
-              (match find bad_id with
-              | None -> Alcotest.fail "bad run missing from listing"
-              | Some job ->
-                  Alcotest.check Alcotest.string "bad run status" "failed"
-                    (json_string job "status");
-                  Alcotest.check Alcotest.string "bad run error"
-                    "stored payload unreadable" (json_string job "error"));
+              insert ~entity_id ~portfolio_id bad_id "done" bad_payload
+              >>= fun () ->
+              check_listing "v1 list" "/v1/runs" >>= fun () ->
+              check_listing "legacy list" "/api/runs" >>= fun () ->
+              call_lwt svc `GET
+                (Printf.sprintf "/v1/portfolios/%s/runs?entity_id=%s"
+                   portfolio_id entity_id)
+              >>= fun (code, text) ->
+              if code = 200 then
+                let listed =
+                  match Yojson.Basic.from_string text with
+                  | `List xs -> xs
+                  | _ ->
+                      Alcotest.fail "portfolio listing: expected run list"
+                in
+                (match find_in listed bad_id with
+                | None ->
+                    Alcotest.fail "portfolio listing: bad run missing from list"
+                | Some job ->
+                    Alcotest.check Alcotest.string
+                      "portfolio listing bad status" "failed"
+                      (json_string job "status");
+                    Alcotest.check Alcotest.string
+                      "portfolio listing bad error" "stored payload unreadable"
+                      (json_string job "error");
+                    Alcotest.check Alcotest.string
+                      "portfolio listing bad entity_id" entity_id
+                      (json_string job "entity_id");
+                    Alcotest.check Alcotest.string
+                      "portfolio listing bad portfolio_id" portfolio_id
+                      (json_string job "portfolio_id"))
+              else
+                Alcotest.check Alcotest.int
+                  "portfolio run listing not implemented" 404 code;
               call_lwt svc `GET ("/v1/runs/" ^ bad_id) >>= fun (code, text) ->
               Alcotest.check Alcotest.int "bad run GET status" 500 code;
               let err_code, _, _ =

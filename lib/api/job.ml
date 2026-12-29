@@ -129,6 +129,28 @@ let placeholder_inputs as_of base_currency =
       surf_fits = [];
     }
 
+(** Parse persisted listing/instrument snapshots into engine inputs. Reloading
+    a payload for listing or GET does not parse snapshots; only callers that
+    reuse a stored job (for example a rerun) call this, and malformed snapshots
+    fail loudly here. *)
+let snapshot_inputs (j : t) =
+  let base = placeholder_inputs j.as_of j.base_currency in
+  let holdings =
+    try Holdings.holdings_of_yojson (`List j.positions_snapshot)
+    with exn ->
+      invalid_arg
+        (Printf.sprintf "payload: malformed positions snapshot (%s)"
+           (Printexc.to_string exn))
+  in
+  let instruments =
+    try Refdata.instruments_of_yojson (`List j.instruments_snapshot)
+    with exn ->
+      invalid_arg
+        (Printf.sprintf "payload: malformed instruments snapshot (%s)"
+           (Printexc.to_string exn))
+  in
+  { base with Run.holdings; instruments }
+
 (** Full persistence image (config + result). Stored as one JSONB document by
     the Postgres backend; the memory backend keeps the value. *)
 let payload_to_yojson (j : t) =
@@ -184,11 +206,11 @@ let payload_of_yojson (j : Yojson.Basic.t) =
     | `String s -> Some s
     | _ -> invalid_arg ("payload: expected string for " ^ key)
   in
-  let json_list key =
+  let snapshot_list key =
     match j |> member key with
     | `Null -> []
     | `List xs -> xs
-    | _ -> invalid_arg ("payload: expected array for " ^ key)
+    | _ -> [ `String "malformed snapshot" ]
   in
   let optional_json key =
     match j |> member key with
@@ -196,33 +218,15 @@ let payload_of_yojson (j : Yojson.Basic.t) =
     | `Assoc _ as v -> Some v
     | _ -> invalid_arg ("payload: expected object for " ^ key)
   in
-  let positions_snapshot = json_list "positions" in
-  let instruments_snapshot = json_list "instruments" in
-  let inputs =
-    let base = placeholder_inputs as_of base_currency in
-    let holdings =
-      try Holdings.holdings_of_yojson (`List positions_snapshot)
-      with exn ->
-        invalid_arg
-          (Printf.sprintf "payload: malformed positions snapshot (%s)"
-             (Printexc.to_string exn))
-    in
-    let instruments =
-      try Refdata.instruments_of_yojson (`List instruments_snapshot)
-      with exn ->
-        invalid_arg
-          (Printf.sprintf "payload: malformed instruments snapshot (%s)"
-             (Printexc.to_string exn))
-    in
-    { base with Run.holdings; instruments }
-  in
+  let positions_snapshot = snapshot_list "positions" in
+  let instruments_snapshot = snapshot_list "instruments" in
   {
     id = str "id";
     created = j |> member "created" |> to_number;
     finished;
     as_of;
     base_currency;
-    inputs;
+    inputs = placeholder_inputs as_of base_currency;
     config = j |> member "config" |> Config.of_yojson;
     status = status_of_string status_s err;
     rows = j |> member "rows" |> to_list;
