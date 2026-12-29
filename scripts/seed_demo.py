@@ -10,7 +10,8 @@ client portfolio. The script:
   (``python/gen_stress_panel.py --seed 42 --days 750``);
 * inserts the Demo entity, portfolio, one EUR share class, the 16 fixture
   positions, the 16 shared reference instruments, all six market-data sets,
-  and the persisted factor definitions/observations used by macro stress;
+  and the raw contract-v1 stress-panel series as persisted factor definitions
+  and observations (levels in ``level``, ``ret`` NULL) for macro stress;
 * uses deterministic UUIDs (uuid5) and ``ON CONFLICT DO NOTHING`` so re-running
   never duplicates rows and never overwrites later user edits;
 * compares the existing conflicting rows after inserting and prints a clear
@@ -25,7 +26,6 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-import math
 import os
 import subprocess
 import sys
@@ -65,107 +65,31 @@ DEMO_STRESS_MACRO = [
     }
 ]
 
-# ---------------------------------------------------------------------------
-# Factor definitions mirroring lib/engine/factors.ml (MVP specs + H1 order).
-# ---------------------------------------------------------------------------
-
-TENORS = ("3M", "2Y", "5Y", "10Y", "30Y")
-
-
-def _weighted(constituents: list[str], weights: list[float]) -> dict[str, Any]:
-    return {"tag": "weighted", "constituents": constituents, "weights": weights}
-
-
-def _curve_pc(series_ids: list[str], pc_index: int) -> dict[str, Any]:
-    return {"tag": "curve_pc", "series_ids": series_ids, "pc_index": pc_index}
-
-
-def _diff_series(series_id: str) -> dict[str, Any]:
-    return {"tag": "diff_series", "series_id": series_id}
-
-
-MVP_SPECS: list[dict[str, Any]] = []
-MVP_SPECS.extend(
-    [
-        {
-            "id": "EQ_WORLD",
-            "family": "equity",
-            "construct": _weighted(
-                ["IDX:SPX", "IDX:SXXP", "IDX:TOPIX", "IDX:FTSE", "IDX:HSI"],
-                [0.2, 0.2, 0.2, 0.2, 0.2],
-            ),
-            "ret_type": "log",
-        },
-        {
-            "id": "FX_USD_BASKET",
-            "family": "fx",
-            "construct": _weighted(["FX:USD"], [1.0]),
-            "ret_type": "log",
-        },
-        {
-            "id": "FX_EUR_BASKET",
-            "family": "fx",
-            "construct": _weighted(["FX:GBP", "FX:JPY"], [0.5, 0.5]),
-            "ret_type": "log",
-        },
-        {
-            "id": "EQ_EUROPE",
-            "family": "equity",
-            "construct": _weighted(["IDX:SXXP"], [1.0]),
-            "ret_type": "log",
-        },
-        {
-            "id": "EQ_US",
-            "family": "equity",
-            "construct": _weighted(["IDX:SPX"], [1.0]),
-            "ret_type": "log",
-        },
-        {
-            "id": "EQ_JP",
-            "family": "equity",
-            "construct": _weighted(["IDX:TOPIX"], [1.0]),
-            "ret_type": "log",
-        },
-    ]
-)
-for _bloc in ("USD", "EUR", "GBP", "JPY"):
-    _series = [f"YLD:{_bloc}:{tenor}" for tenor in TENORS]
-    for _pc, _suffix in ((0, "LEVEL"), (1, "SLOPE"), (2, "CURV")):
-        MVP_SPECS.append(
-            {
-                "id": f"RATE_{_bloc}_{_suffix}",
-                "family": "rates",
-                "construct": _curve_pc(_series, _pc),
-                "ret_type": "diff",
-            }
-        )
-MVP_SPECS.extend(
-    [
-        {
-            "id": "CRED_IG",
-            "family": "credit",
-            "construct": _diff_series("SPRD:IG_USD"),
-            "ret_type": "diff",
-        },
-        {
-            "id": "CRED_HY",
-            "family": "credit",
-            "construct": _diff_series("SPRD:HY_USD"),
-            "ret_type": "diff",
-        },
-        {
-            "id": "VOL_EQ_VIX",
-            "family": "vol",
-            "construct": _diff_series("VOL:VIX"),
-            "ret_type": "diff",
-        },
-        {
-            "id": "CMD_OIL",
-            "family": "commodity",
-            "construct": _weighted(["FUT:OIL"], [1.0]),
-            "ret_type": "log",
-        },
-    ]
+# Old derived-factor ids written by the previous seed version. Used only to
+# clean up those exact rows when re-seeding an existing database.
+OLD_DERIVED_FACTOR_IDS = (
+    "EQ_WORLD",
+    "FX_USD_BASKET",
+    "FX_EUR_BASKET",
+    "EQ_EUROPE",
+    "EQ_US",
+    "EQ_JP",
+    "RATE_USD_LEVEL",
+    "RATE_EUR_LEVEL",
+    "RATE_GBP_LEVEL",
+    "RATE_JPY_LEVEL",
+    "RATE_USD_SLOPE",
+    "RATE_EUR_SLOPE",
+    "RATE_GBP_SLOPE",
+    "RATE_JPY_SLOPE",
+    "RATE_USD_CURV",
+    "RATE_EUR_CURV",
+    "RATE_GBP_CURV",
+    "RATE_JPY_CURV",
+    "CRED_IG",
+    "CRED_HY",
+    "VOL_EQ_VIX",
+    "CMD_OIL",
 )
 
 H1_HIERARCHY = [
@@ -224,234 +148,29 @@ H1_HIERARCHY = [
 ]
 
 
-def _factor_spec_json(spec: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "id": spec["id"],
-        "family": spec["family"],
-        "construct": spec["construct"],
-        "return_type": spec["ret_type"],
-        "calendar": "intersection",
-        "lag": 0,
-        "zscore": False,
-    }
-
-
-def compute_factor_panel(
-    panel_dir: Path,
-) -> tuple[list[str], list[str], dict[str, list[float]], str]:
-    """Build the MVP factor panel (contract-v1 panel -> daily factor changes).
-
-    Mirrors lib/engine/factors.ml: intersection alignment per factor, log/diff
-    transforms, weighted baskets, signed curve PCs, then intersection of the
-    built factor date axes in frozen hierarchy order.
-    """
+def load_raw_panel(panel_dir: Path) -> tuple[list[dict[str, str]], list[dict[str, str]], str]:
+    """Load the raw contract-v1 panel meta/levels and manifest vintage."""
     manifest = json.loads((panel_dir / "manifest.json").read_text())
     if manifest.get("contract_version") != 1:
-        raise RuntimeError(f"unsupported stress panel contract: {manifest.get('contract_version')}")
+        raise RuntimeError(
+            f"unsupported stress panel contract: {manifest.get('contract_version')}"
+        )
     vintage = str(manifest["vintage"])
-    series: dict[str, list[tuple[str, float]]] = {}
+    with (panel_dir / "series_meta.csv").open(newline="") as fh:
+        meta = list(csv.DictReader(fh))
     with (panel_dir / "series_panel.csv").open(newline="") as fh:
-        for row in csv.DictReader(fh):
-            series.setdefault(row["series_id"], []).append((row["date"], float(row["value"])))
-    for obs in series.values():
-        obs.sort(key=lambda item: item[0])
-
-    def aligned(ids: list[str]) -> tuple[list[str], list[list[float]]]:
-        per = [(sid, dict(series[sid]), [d for d, _ in series[sid]]) for sid in ids]
-        first_dates = per[0][2]
-        dates: list[str] = []
-        rows: list[list[float]] = []
-        for d in first_dates:
-            if all(d in lookup for _, lookup, _ in per):
-                dates.append(d)
-                rows.append([lookup[d] for _, lookup, _ in per])
-        return dates, rows
-
-    def transform(ret_type: str, levels: list[list[float]]) -> list[list[float]]:
-        out = []
-        for i in range(len(levels) - 1):
-            a_row, b_row = levels[i], levels[i + 1]
-            if ret_type == "log":
-                out.append(
-                    [math.log(b / a) for a, b in zip(a_row, b_row, strict=True)]
-                )
-            elif ret_type == "diff":
-                out.append([b - a for a, b in zip(a_row, b_row, strict=True)])
-            elif ret_type == "simple":
-                out.append(
-                    [(b / a) - 1.0 for a, b in zip(a_row, b_row, strict=True)]
-                )
-            else:
-                raise RuntimeError(f"unknown return_type {ret_type}")
-        return out
-
-    def sample_covariance(rows: list[list[float]]) -> list[list[float]]:
-        n = len(rows)
-        k = len(rows[0])
-        mean = [sum(rows[i][j] for i in range(n)) / n for j in range(k)]
-        cov = [[0.0] * k for _ in range(k)]
-        denom = float(n - 1)
-        for i in range(n):
-            da = [rows[i][a] - mean[a] for a in range(k)]
-            for a in range(k):
-                for b in range(k):
-                    cov[a][b] += da[a] * (rows[i][b] - mean[b]) / denom
-        return cov
-
-    def jacobi_eigh(matrix: list[list[float]]) -> tuple[list[float], list[list[float]]]:
-        n = len(matrix)
-        a = [row[:] for row in matrix]
-        v = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
-
-        def off_norm() -> float:
-            total = 0.0
-            for i in range(n):
-                for j in range(i):
-                    total += a[i][j] * a[i][j]
-            return math.sqrt(total)
-
-        for _sweep in range(100):
-            if off_norm() < 1e-15:
-                break
-            for p in range(n - 1):
-                for q in range(p + 1, n):
-                    apq = a[p][q]
-                    if abs(apq) > 1e-300:
-                        app = a[p][p]
-                        aqq = a[q][q]
-                        theta = (aqq - app) / (2.0 * apq)
-                        t = (1.0 if theta >= 0.0 else -1.0) / (
-                            abs(theta) + math.sqrt(theta * theta + 1.0)
-                        )
-                        c = 1.0 / math.sqrt(t * t + 1.0)
-                        s = t * c
-                        for k in range(n):
-                            if k != p and k != q:
-                                akp = a[k][p]
-                                akq = a[k][q]
-                                nkp = c * akp - s * akq
-                                nkq = s * akp + c * akq
-                                a[k][p] = nkp
-                                a[p][k] = nkp
-                                a[k][q] = nkq
-                                a[q][k] = nkq
-                        a[p][p] = c * c * app - 2.0 * c * s * apq + s * s * aqq
-                        a[q][q] = s * s * app + 2.0 * c * s * apq + c * c * aqq
-                        a[p][q] = 0.0
-                        a[q][p] = 0.0
-                        for k in range(n):
-                            vkp = v[k][p]
-                            vkq = v[k][q]
-                            v[k][p] = c * vkp - s * vkq
-                            v[k][q] = s * vkp + c * vkq
-        return [a[i][i] for i in range(n)], v
-
-    def parse_tenor_years(sid: str) -> float | None:
-        if ":" not in sid:
-            return None
-        token = sid.rsplit(":", 1)[1]
-        if len(token) < 2:
-            return None
-        unit = token[-1]
-        mult = {"D": 1.0 / 365.0, "W": 7.0 / 365.0, "M": 1.0 / 12.0, "Y": 1.0}.get(unit)
-        if mult is None:
-            return None
-        try:
-            value = float(token[:-1])
-        except ValueError:
-            return None
-        if math.isfinite(value) and value > 0.0:
-            return value * mult
-        return None
-
-    def signed_largest_sign(loadings: list[float]) -> float:
-        amax = 0.0
-        for value in loadings:
-            if abs(value) > abs(amax):
-                amax = value
-        return 1.0 if amax >= 0.0 else -1.0
-
-    def pc_sign(pc_index: int, series_ids: list[str], loadings: list[float]) -> float:
-        maturities = [parse_tenor_years(sid) for sid in series_ids]
-        if any(m is None for m in maturities) or len(set(maturities)) != len(maturities):
-            return signed_largest_sign(loadings)
-        order = sorted(range(len(series_ids)), key=lambda j: float(maturities[j]))
-        if pc_index == 1:
-            diff = loadings[order[-1]] - loadings[order[0]]
-            if abs(diff) < 1e-12:
-                return signed_largest_sign(loadings)
-            return 1.0 if diff > 0.0 else -1.0
-        if pc_index == 2:
-            belly = loadings[order[(len(order) - 1) // 2]]
-            if abs(belly) < 1e-12:
-                return signed_largest_sign(loadings)
-            return 1.0 if belly > 0.0 else -1.0
-        return signed_largest_sign(loadings)
-
-    def build_one(spec: dict[str, Any]) -> tuple[list[str], list[float]]:
-        construct = spec["construct"]
-        tag = construct["tag"]
-        if tag == "weighted":
-            ids = list(construct["constituents"])
-            weights = [float(w) for w in construct["weights"]]
-            sw = sum(weights)
-            weights = [w / sw for w in weights]
-            dates, levels = aligned(ids)
-            rets = transform(spec["ret_type"], levels)
-            col = []
-            for row in rets:
-                total = 0.0
-                for j, weight in enumerate(weights):
-                    total += row[j] * weight
-                col.append(total)
-            return dates[1:], col
-        if tag == "diff_series":
-            dates, levels = aligned([construct["series_id"]])
-            diffs = transform("diff", levels)
-            return dates[1:], [row[0] for row in diffs]
-        if tag == "curve_pc":
-            ids = list(construct["series_ids"])
-            pc_index = int(construct["pc_index"])
-            dates, levels = aligned(ids)
-            diffs = transform("diff", levels)
-            vals, vecs = jacobi_eigh(sample_covariance(diffs))
-            order = sorted(range(len(ids)), key=lambda j: vals[j], reverse=True)
-            t = order[pc_index]
-            loadings = [vecs[j][t] for j in range(len(ids))]
-            sign = pc_sign(pc_index, ids, loadings)
-            oriented = [sign * x for x in loadings]
-            col = []
-            for row in diffs:
-                total = 0.0
-                for j, loading in enumerate(oriented):
-                    total += row[j] * loading
-                col.append(total)
-            return dates[1:], col
-        raise RuntimeError(f"unsupported construct tag {tag}")
-
-    built: list[tuple[str, list[str], list[float]]] = []
-    for spec in MVP_SPECS:
-        dates, col = build_one(spec)
-        built.append((spec["id"], dates, col))
-    lookup: dict[tuple[str, str], float] = {}
-    for fid, dates, col in built:
-        for d, value in zip(dates, col, strict=True):
-            lookup[(fid, d)] = value
-    built_ids = {fid for fid, _, _ in built}
-    ordered_ids = [fid for fid in H1_HIERARCHY if fid in built_ids]
-    first_dates = built[0][1]
-    common = [
-        d
-        for d in first_dates
-        if all((fid, d) in lookup for fid in ordered_ids)
-    ]
-    if not common:
-        raise RuntimeError("factor panel date intersection is empty")
-    values = {
-        fid: [lookup[(fid, d)] for d in common]
-        for fid in ordered_ids
-    }
-    return ordered_ids, common, values, vintage
+        rows = list(csv.DictReader(fh))
+    meta_ids = {m["series_id"] for m in meta}
+    row_ids = {r["series_id"] for r in rows}
+    if meta_ids - row_ids:
+        raise RuntimeError(
+            f"panel series without observations: {sorted(meta_ids - row_ids)}"
+        )
+    if row_ids - meta_ids:
+        raise RuntimeError(
+            f"panel observations without meta: {sorted(row_ids - meta_ids)}"
+        )
+    return meta, rows, vintage
 
 
 # ---------------------------------------------------------------------------
@@ -541,7 +260,7 @@ def build_seed_sql() -> tuple[str, dict[str, list[Any]]]:
     manifest = json.loads((FIXTURE_DIR / "manifest.json").read_text())
     as_of = str(manifest["as_of"])
 
-    factor_ids, factor_dates, factor_values, data_vintage = compute_factor_panel(PANEL_DIR)
+    panel_meta, panel_rows, data_vintage = load_raw_panel(PANEL_DIR)
 
     entity_rows = [[ENTITY_ID, "Demo"]]
 
@@ -643,33 +362,38 @@ def build_seed_sql() -> tuple[str, dict[str, list[Any]]]:
         for r in marketdata["dividends"]
     ]
 
-    factor_definition_rows = []
-    for spec in MVP_SPECS:
-        spec_json = _factor_spec_json(spec)
-        spec_text = json.dumps(spec_json, separators=(",", ":"), ensure_ascii=False)
-        spec_hash = "md5:" + hashlib.md5(spec_text.encode()).hexdigest()
-        factor_definition_rows.append(
-            [
-                spec["id"],
-                SPEC_VERSION,
-                spec["family"],
-                spec_text,
-                spec_hash,
-            ]
-        )
+    raw_spec_text = "{}"
+    raw_spec_hash = "md5:" + hashlib.md5(raw_spec_text.encode()).hexdigest()
+    factor_ids = sorted({m["series_id"] for m in panel_meta})
+    family_by_id = {m["series_id"]: m["family"] for m in panel_meta}
+    factor_definition_rows = [
+        [fid, SPEC_VERSION, family_by_id[fid], raw_spec_text, raw_spec_hash]
+        for fid in factor_ids
+    ]
 
-    factor_observation_rows = []
-    for fid in factor_ids:
-        for d, value in zip(factor_dates, factor_values[fid], strict=True):
-            factor_observation_rows.append(
-                [fid, SPEC_VERSION, data_vintage, d, None, repr(value)]
-            )
+    factor_observation_rows = [
+        [
+            row["series_id"],
+            SPEC_VERSION,
+            data_vintage,
+            row["date"],
+            row["value"],
+            None,
+        ]
+        for row in sorted(panel_rows, key=lambda r: (r["date"], r["series_id"]))
+    ]
 
+    panel_dates = sorted({row["date"] for row in panel_rows})
+    h1_effective_from = (
+        panel_dates[1]
+        if len(panel_dates) > 1
+        else panel_dates[0] if panel_dates else "2023-01-02"
+    )
     hierarchy_rows = [
         [
             "H1",
             json.dumps(H1_HIERARCHY, separators=(",", ":")),
-            factor_dates[0] if factor_dates else "2023-01-02",
+            h1_effective_from,
             "seeded by scripts/seed_demo.py",
         ]
     ]
@@ -779,6 +503,59 @@ def build_seed_sql() -> tuple[str, dict[str, list[Any]]]:
             f"CREATE TEMP TABLE {table} ({', '.join(f'{c} text' for c in columns)}) ON COMMIT DROP;"
         )
         emit_copy(lines, table, columns, rows)
+
+    old_ids_sql = ", ".join(f"'{fid}'" for fid in OLD_DERIVED_FACTOR_IDS)
+    lines.append(
+        f"""
+-- Replace only the previous seed's derived factor rows; leave all other data.
+DELETE FROM factor_observations
+WHERE factor_id = ANY (ARRAY[{old_ids_sql}]::text[])
+  AND spec_version = 'v2'
+  AND data_vintage = 'synthetic-v1'
+  AND level IS NULL;
+
+DELETE FROM factor_definition f
+WHERE f.factor_id = ANY (ARRAY[{old_ids_sql}]::text[])
+  AND f.spec_version = 'v2'
+  AND jsonb_typeof(f.spec) = 'object'
+  AND f.spec ?& ARRAY[
+    'id', 'family', 'construct', 'return_type', 'calendar', 'lag', 'zscore'
+  ]
+  AND CASE
+    WHEN jsonb_typeof(f.spec) = 'object'
+      THEN (SELECT count(*) FROM jsonb_object_keys(f.spec)) = 7
+    ELSE false
+  END
+  AND f.spec ->> 'id' = f.factor_id
+  AND f.spec ->> 'family' = f.family
+  AND jsonb_typeof(f.spec -> 'construct') = 'object'
+  AND (f.spec ->> 'return_type') IN ('simple', 'log', 'diff')
+  AND (f.spec ->> 'calendar') = 'intersection'
+  AND (f.spec -> 'lag') = '0'::jsonb
+  AND (f.spec -> 'zscore') = 'false'::jsonb
+  AND NOT EXISTS (
+    SELECT 1 FROM factor_observations o
+    WHERE o.factor_id = f.factor_id AND o.spec_version = f.spec_version
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM factor_membership m
+    WHERE m.factor_id = f.factor_id AND m.spec_version = f.spec_version
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM stress_scenario_shock s
+    WHERE s.factor_id = f.factor_id
+      AND s.factor_spec_version = f.spec_version
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM factor_beta b
+    WHERE b.factor_id = f.factor_id AND b.spec_version = f.spec_version
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM factor_diagnostics d
+    WHERE d.factor_id = f.factor_id AND d.spec_version = f.spec_version
+  );
+"""
+    )
 
     # Inserts: plain rows into the same tables client imports use.
     lines.extend(

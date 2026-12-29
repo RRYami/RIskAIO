@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import hashlib
 import json
 import os
 import subprocess
@@ -18,36 +20,18 @@ from riskai_data.resources import database_url_from_env
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_DIR = ROOT / "fixtures" / "demo-v1"
+PANEL_DIR = ROOT / "fixtures" / "stress-synthetic-v1"
 SEED_SCRIPT = ROOT / "scripts" / "seed_demo.py"
 
 DEMO_NS = uuid.uuid5(uuid.NAMESPACE_URL, "riskai:seed:demo:portfolio-schema:v1")
 DEMO_ENTITY_ID = str(uuid.uuid5(DEMO_NS, "entity:demo"))
 DEMO_PORTFOLIO_ID = str(uuid.uuid5(DEMO_NS, "portfolio:demo"))
 DEMO_SHARE_CLASS_ID = str(uuid.uuid5(DEMO_NS, "share_class:demo:eur"))
-
-MVP_FACTOR_IDS = {
+DEMO_STRESS_MACRO_FACTOR_IDS = {
     "EQ_WORLD",
-    "FX_USD_BASKET",
-    "FX_EUR_BASKET",
-    "EQ_EUROPE",
-    "EQ_US",
-    "EQ_JP",
-    "RATE_USD_LEVEL",
     "RATE_EUR_LEVEL",
-    "RATE_GBP_LEVEL",
-    "RATE_JPY_LEVEL",
-    "RATE_USD_SLOPE",
-    "RATE_EUR_SLOPE",
-    "RATE_GBP_SLOPE",
-    "RATE_JPY_SLOPE",
-    "RATE_USD_CURV",
-    "RATE_EUR_CURV",
-    "RATE_GBP_CURV",
-    "RATE_JPY_CURV",
     "CRED_IG",
-    "CRED_HY",
     "VOL_EQ_VIX",
-    "CMD_OIL",
 }
 
 
@@ -103,6 +87,15 @@ def _fixture() -> dict[str, Any]:
     }
 
 
+def _panel() -> dict[str, Any]:
+    with (PANEL_DIR / "series_meta.csv").open(newline="") as fh:
+        meta = list(csv.DictReader(fh))
+    with (PANEL_DIR / "series_panel.csv").open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    manifest = json.loads((PANEL_DIR / "manifest.json").read_text())
+    return {"meta": meta, "rows": rows, "manifest": manifest}
+
+
 @pytest.fixture(scope="module", autouse=True)
 def migrations_twice() -> Any:
     if not _db_available():
@@ -125,16 +118,16 @@ def _snapshot_before_seed() -> dict[str, Any]:
             )
             had_factor_defs = {row[0] for row in cur.fetchall()}
             cur.execute(
-                "SELECT count(*) FROM factor_observations "
+                "SELECT DISTINCT factor_id FROM factor_observations "
                 "WHERE spec_version = 'v2' AND data_vintage = 'synthetic-v1'"
             )
-            had_obs = cur.fetchone()[0] > 0
+            had_obs_factor_ids = {row[0] for row in cur.fetchall()}
             cur.execute("SELECT 1 FROM hierarchy_version WHERE version_id = 'H1'")
             had_h1 = cur.fetchone() is not None
     return {
         "had_demo": had_demo,
         "had_factor_defs": had_factor_defs,
-        "had_obs": had_obs,
+        "had_obs_factor_ids": had_obs_factor_ids,
         "had_h1": had_h1,
     }
 
@@ -183,14 +176,18 @@ def _cleanup_seed(before: dict[str, Any]) -> None:
                 "DELETE FROM market_dividends WHERE instrument_id = ANY(%s)",
                 (instrument_ids,),
             )
-            if not before["had_obs"]:
+            panel = _panel()
+            raw_ids = {m["series_id"] for m in panel["meta"]}
+            vintage = panel["manifest"]["vintage"]
+            new_obs_ids = sorted(raw_ids - before["had_obs_factor_ids"])
+            if new_obs_ids:
                 cur.execute(
                     "DELETE FROM factor_observations "
                     "WHERE factor_id = ANY(%s) AND spec_version = 'v2' "
-                    "AND data_vintage = 'synthetic-v1'",
-                    (sorted(MVP_FACTOR_IDS),),
+                    "AND data_vintage = %s",
+                    (new_obs_ids, vintage),
                 )
-            new_defs = sorted(MVP_FACTOR_IDS - before["had_factor_defs"])
+            new_defs = sorted(raw_ids - before["had_factor_defs"])
             if new_defs:
                 cur.execute(
                     "DELETE FROM factor_definition "
@@ -326,13 +323,14 @@ def test_seed_creates_demo_portfolio_market_data_and_factors(seeded: Any) -> Non
             }
             assert version == 1
             assert archived_at is None
+            assert "stress_macro" in run_config
             scenarios = run_config["stress_macro"]
             assert len(scenarios) == 1
             assert scenarios[0]["kind"] == "hypothetical"
             assert scenarios[0]["horizon_days"] == 1
             assert scenarios[0]["window"] is None
-            assert {s["factor_id"] for s in scenarios[0]["shocks"]} <= set(
-                sorted(MVP_FACTOR_IDS)
+            assert {s["factor_id"] for s in scenarios[0]["shocks"]} == (
+                DEMO_STRESS_MACRO_FACTOR_IDS
             )
 
             cur.execute(
@@ -479,24 +477,60 @@ def test_seed_creates_demo_portfolio_market_data_and_factors(seeded: Any) -> Non
                 expected_fx["rate_to_eur"],
             )
 
-            cur.execute(
-                "SELECT factor_id FROM factor_definition WHERE spec_version = 'v2'"
-            )
-            assert {row[0] for row in cur.fetchall()} >= MVP_FACTOR_IDS
+            panel = _panel()
+            raw_ids = {m["series_id"] for m in panel["meta"]}
+            raw_families = {m["series_id"]: m["family"] for m in panel["meta"]}
+            panel_vintage = panel["manifest"]["vintage"]
+            expected_counts: dict[str, int] = {}
+            for panel_row in panel["rows"]:
+                sid = panel_row["series_id"]
+                expected_counts[sid] = expected_counts.get(sid, 0) + 1
+
             cur.execute(
                 """
-                SELECT factor_id, count(*), count(ret)
+                SELECT factor_id, family, spec, spec_hash
+                FROM factor_definition
+                WHERE spec_version = 'v2' AND factor_id = ANY(%s)
+                """,
+                (sorted(raw_ids),),
+            )
+            defs = {row[0]: row[1:] for row in cur.fetchall()}
+            assert set(defs) == raw_ids
+            expected_spec_hash = "md5:" + hashlib.md5(b"{}").hexdigest()
+            for fid, (family, spec, spec_hash) in defs.items():
+                assert family == raw_families[fid]
+                assert spec == {}
+                assert spec_hash == expected_spec_hash
+
+            cur.execute(
+                """
+                SELECT factor_id, count(*), count(level), count(ret),
+                       count(*) FILTER (
+                         WHERE level IS NOT NULL
+                           AND level::text IN ('Infinity', '-Infinity', 'NaN')
+                       )
                 FROM v_factor_observations
-                WHERE spec_version = 'v2' AND data_vintage = 'synthetic-v1'
+                WHERE spec_version = 'v2'
+                  AND data_vintage = %s
+                  AND factor_id = ANY(%s)
                 GROUP BY factor_id
-                """
+                """,
+                (panel_vintage, sorted(raw_ids)),
             )
-            persisted = {row[0]: (row[1], row[2]) for row in cur.fetchall()}
-            assert set(persisted) >= MVP_FACTOR_IDS
-            for fid in MVP_FACTOR_IDS:
-                rows_count, ret_count = persisted[fid]
-                assert rows_count > 500
-                assert ret_count == rows_count
+            persisted = {
+                row[0]: (row[1], row[2], row[3], row[4])
+                for row in cur.fetchall()
+            }
+            assert set(persisted) == raw_ids
+            total_rows = 0
+            for fid in raw_ids:
+                rows_count, level_count, ret_count, nonfinite_count = persisted[fid]
+                assert rows_count == expected_counts[fid]
+                assert level_count == rows_count
+                assert ret_count == 0
+                assert nonfinite_count == 0
+                total_rows += rows_count
+            assert total_rows == len(panel["rows"])
             cur.execute(
                 "SELECT count(*) FROM hierarchy_version WHERE version_id = 'H1'"
             )
@@ -883,8 +917,19 @@ def test_database_constraints_reject_bad_or_cross_entity_rows() -> None:
         ).fetchone()
         assert row == ("true",)
 
-        # Invalid horizons are rejected (empty, non-positive, non-integer, string).
-        for bad_horizons in ("[]", "[0]", "[-1]", "[1.5]", '["1"]', "[1, 0]"):
+        # Invalid horizons are rejected (empty, non-positive, non-integer,
+        # string, duplicate, and non-integer number encoding).
+        for bad_horizons in (
+            "[]",
+            "[0]",
+            "[-1]",
+            "[1.5]",
+            '["1"]',
+            "[1, 0]",
+            "[1, 1]",
+            "[1.0]",
+            "[1, 20, 20]",
+        ):
             with pytest.raises(psycopg.errors.CheckViolation):
                 with conn.transaction():
                     conn.execute(
@@ -956,6 +1001,255 @@ def test_database_constraints_reject_bad_or_cross_entity_rows() -> None:
                     """,
                     (entity_a, portfolio_a),
                 )
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+@requires_db
+def test_var_limit_and_horizon_constraints() -> None:
+    suffix = uuid.uuid4().hex[:8]
+    entity_id = str(uuid.uuid4())
+    conn = psycopg.connect(database_url_from_env())
+    try:
+        conn.execute("SELECT 1")
+        conn.execute(
+            "INSERT INTO entities (id, name) VALUES (%s, %s)",
+            (entity_id, f"Var entity {suffix}"),
+        )
+
+        def insert_portfolio(
+            horizons: str, confidence: float, var_limit: str | None
+        ) -> str:
+            portfolio_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO portfolios
+                  (id, entity_id, name, base_currency, var_horizons,
+                   confidence, horizon_method, var_limit)
+                VALUES (%s, %s, %s, 'EUR', %s::jsonb, %s, 'sqrt_h', %s::jsonb)
+                """,
+                (
+                    portfolio_id,
+                    entity_id,
+                    f"Var {portfolio_id[:8]}",
+                    horizons,
+                    confidence,
+                    var_limit,
+                ),
+            )
+            return portfolio_id
+
+        valid_limit = {
+            "type": "pct_nav",
+            "value": "0.05",
+            "horizon_days": 20,
+            "confidence": 0.99,
+        }
+
+        def limit_json(**overrides: Any) -> str:
+            return json.dumps({**valid_limit, **overrides})
+
+        incomplete_type = dict(valid_limit)
+        del incomplete_type["type"]
+        incomplete_confidence = dict(valid_limit)
+        del incomplete_confidence["confidence"]
+        incomplete_value = dict(valid_limit)
+        del incomplete_value["value"]
+        incomplete_horizon = dict(valid_limit)
+        del incomplete_horizon["horizon_days"]
+
+        bad_limits = [
+            json.dumps(incomplete_type),
+            json.dumps(incomplete_confidence),
+            json.dumps(incomplete_value),
+            json.dumps(incomplete_horizon),
+            '{"type":"pct_nav","value":1e400,"horizon_days":20,"confidence":0.99}',
+            limit_json(value="1e400"),
+            limit_json(value="inf"),
+            limit_json(value="NaN"),
+            limit_json(value=0),
+            limit_json(value="-1"),
+            limit_json(value="0"),
+            limit_json(horizon_days=0),
+            limit_json(horizon_days=1.5),
+            limit_json(horizon_days="20"),
+            limit_json(confidence=0.5),
+            limit_json(confidence=1.0),
+            limit_json(horizon_days=5),
+            limit_json(confidence=0.95),
+            json.dumps({"type": "bogus"}),
+        ]
+        for bad_limit in bad_limits:
+            with pytest.raises(psycopg.errors.CheckViolation):
+                with conn.transaction():
+                    insert_portfolio("[1, 20]", 0.99, bad_limit)
+
+        # Valid settings: Demo shape, NULL limit, single/x-day horizon, [1e2] -> [100].
+        insert_portfolio("[1, 20]", 0.99, json.dumps(valid_limit))
+        insert_portfolio("[1, 20]", 0.99, None)
+        insert_portfolio(
+            "[5]",
+            0.975,
+            json.dumps(
+                {
+                    "type": "amount",
+                    "value": 1000000,
+                    "horizon_days": 5,
+                    "confidence": 0.975,
+                }
+            ),
+        )
+        exp_id = insert_portfolio("[1e2]", 0.99, None)
+        exp_horizons = conn.execute(
+            "SELECT var_horizons FROM portfolios WHERE id = %s", (exp_id,)
+        ).fetchone()
+        assert exp_horizons == ([100],)
+
+        # Cross-column rule is enforced on UPDATE paths too.
+        held_id = insert_portfolio("[1, 20]", 0.99, json.dumps(valid_limit))
+        bad_updates = [
+            ("UPDATE portfolios SET var_horizons = '[1]'::jsonb WHERE id = %s", (held_id,)),
+            ("UPDATE portfolios SET confidence = 0.95 WHERE id = %s", (held_id,)),
+            (
+                "UPDATE portfolios SET var_limit = %s::jsonb WHERE id = %s",
+                (limit_json(horizon_days=5), held_id),
+            ),
+        ]
+        for sql, params in bad_updates:
+            with pytest.raises(psycopg.errors.CheckViolation):
+                with conn.transaction():
+                    conn.execute(sql, params)
+
+        conn.execute(
+            """
+            UPDATE portfolios
+            SET var_horizons = '[1, 20, 5]'::jsonb,
+                var_limit = %s::jsonb
+            WHERE id = %s
+            """,
+            (limit_json(horizon_days=5), held_id),
+        )
+        conn.execute(
+            "UPDATE portfolios SET var_limit = NULL WHERE id = %s", (held_id,)
+        )
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+@requires_db
+def test_position_instrument_scope_constraints() -> None:
+    suffix = uuid.uuid4().hex[:8]
+    entity_a = str(uuid.uuid4())
+    entity_b = str(uuid.uuid4())
+    portfolio_a = str(uuid.uuid4())
+    shared_id = f"SHARED-{suffix}"
+    priv_a = f"PRIV-A-{suffix}"
+    priv_b = f"PRIV-B-{suffix}"
+    conn = psycopg.connect(database_url_from_env())
+    try:
+        conn.execute("SELECT 1")
+        conn.execute(
+            "INSERT INTO entities (id, name) VALUES (%s, %s), (%s, %s)",
+            (entity_a, f"Inst A {suffix}", entity_b, f"Inst B {suffix}"),
+        )
+        conn.execute(
+            """
+            INSERT INTO portfolios
+              (id, entity_id, name, base_currency, var_horizons,
+               confidence, horizon_method, var_limit)
+            VALUES (%s, %s, 'Inst P-A', 'EUR', '[1]'::jsonb, 0.99, 'sqrt_h', NULL)
+            """,
+            (portfolio_a, entity_a),
+        )
+        conn.execute(
+            """
+            INSERT INTO instruments (instrument_id, entity_id, type, currency)
+            VALUES (%s, NULL, 'EQUITY', 'USD'),
+                   (%s, %s, 'EQUITY', 'USD'),
+                   (%s, %s, 'EQUITY', 'USD')
+            """,
+            (shared_id, priv_a, entity_a, priv_b, entity_b),
+        )
+
+        def insert_position(instrument_id: str) -> str:
+            position_id = str(uuid.uuid4())
+            conn.execute(
+                """
+                INSERT INTO portfolio_positions
+                  (id, entity_id, portfolio_id, as_of, instrument_id,
+                   quantity, market_value_local, currency)
+                VALUES (%s, %s, %s, DATE '2026-09-22', %s, 1, 1, 'USD')
+                """,
+                (position_id, entity_a, portfolio_a, instrument_id),
+            )
+            return position_id
+
+        # Shared and own private instruments are visible; unknown and other
+        # entity's private instruments are rejected.
+        insert_position(shared_id)
+        insert_position(priv_a)
+        for bad_instrument in (f"NO-SUCH-{suffix}", priv_b):
+            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                with conn.transaction():
+                    insert_position(bad_instrument)
+
+        # Deleting, re-owning or renaming a referenced instrument must not
+        # orphan positions that can no longer see it.
+        bad_mutations = [
+            (
+                "DELETE FROM instruments WHERE instrument_id = %s AND entity_id IS NULL",
+                (shared_id,),
+            ),
+            (
+                "UPDATE instruments SET entity_id = %s "
+                "WHERE instrument_id = %s AND entity_id IS NULL",
+                (entity_b, shared_id),
+            ),
+            (
+                "UPDATE instruments SET instrument_id = %s "
+                "WHERE instrument_id = %s AND entity_id IS NULL",
+                (f"{shared_id}-RENAMED", shared_id),
+            ),
+            (
+                "DELETE FROM instruments WHERE instrument_id = %s AND entity_id = %s",
+                (priv_a, entity_a),
+            ),
+            (
+                "UPDATE instruments SET entity_id = %s "
+                "WHERE instrument_id = %s AND entity_id = %s",
+                (entity_b, priv_a, entity_a),
+            ),
+            (
+                "UPDATE instruments SET instrument_id = %s "
+                "WHERE instrument_id = %s AND entity_id = %s",
+                (f"{priv_a}-RENAMED", priv_a, entity_a),
+            ),
+        ]
+        for sql, params in bad_mutations:
+            with pytest.raises(psycopg.errors.ForeignKeyViolation):
+                with conn.transaction():
+                    conn.execute(sql, params)
+
+        # A same-entity private row keeps the reference visible if the shared
+        # row with the same instrument_id is removed.
+        conn.execute(
+            """
+            INSERT INTO instruments (instrument_id, entity_id, type, currency)
+            VALUES (%s, %s, 'EQUITY', 'USD')
+            """,
+            (shared_id, entity_a),
+        )
+        conn.execute(
+            "DELETE FROM instruments WHERE instrument_id = %s AND entity_id IS NULL",
+            (shared_id,),
+        )
+        remaining = conn.execute(
+            "SELECT entity_id FROM instruments WHERE instrument_id = %s",
+            (shared_id,),
+        ).fetchall()
+        assert remaining == [(entity_a,)]
     finally:
         conn.rollback()
         conn.close()

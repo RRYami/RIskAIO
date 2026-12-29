@@ -46,59 +46,121 @@ AS $$
   ]::text[]);
 $$;
 
--- var_horizons: non-empty JSON array of positive integer day horizons.
+-- var_horizons: non-empty JSON array of unique positive integer day horizons.
+-- Each element's text must be plain digits: `[1.0]` is rejected while jsonb
+-- canonicalises `[1e2]` to `[100]` before storage, so `[1e2]` is accepted as 100.
 CREATE OR REPLACE FUNCTION riskai_valid_var_horizons(h jsonb)
 RETURNS boolean
 LANGUAGE sql
 IMMUTABLE
 AS $$
-  SELECT h IS NOT NULL
-    AND jsonb_typeof(h) = 'array'
-    AND jsonb_array_length(h) > 0
-    AND NOT EXISTS (
-      SELECT 1
-      FROM jsonb_array_elements(h) AS e
-      WHERE CASE
-        WHEN jsonb_typeof(e) <> 'number' THEN true
-        ELSE
-          (e #>> '{}')::numeric <= 0
-          OR (e #>> '{}')::numeric <> trunc((e #>> '{}')::numeric)
-      END
-    );
+  SELECT CASE
+    WHEN h IS NULL OR jsonb_typeof(h) <> 'array' THEN false
+    WHEN jsonb_array_length(h) = 0 THEN false
+    ELSE COALESCE(
+      (
+        SELECT count(*)
+        FROM jsonb_array_elements(h) AS e
+        WHERE CASE
+          WHEN jsonb_typeof(e) <> 'number' THEN false
+          WHEN (e #>> '{}') !~ '^[0-9]+$' THEN false
+          ELSE
+            (e #>> '{}')::numeric >= 1
+            AND (e #>> '{}')::numeric = trunc((e #>> '{}')::numeric)
+        END
+      ) = jsonb_array_length(h)
+      AND (
+        SELECT count(DISTINCT (e #>> '{}'))
+        FROM jsonb_array_elements(h) AS e
+        WHERE jsonb_typeof(e) = 'number'
+          AND (e #>> '{}') ~ '^[0-9]+$'
+      ) = jsonb_array_length(h),
+      false
+    )
+  END;
 $$;
 
 -- var_limit: NULL or {type: amount|pct_nav, value > 0, horizon_days >= 1,
--- confidence in (0.5, 1)}. Separate from config.ucits_limit.
+-- confidence in (0.5, 1)}. Separate from config.ucits_limit. Missing keys and
+-- non-finite/huge values always yield false (the CHECK must never see NULL).
 CREATE OR REPLACE FUNCTION riskai_valid_var_limit(j jsonb)
 RETURNS boolean
 LANGUAGE sql
 IMMUTABLE
 AS $$
-  SELECT j IS NULL OR (
-    jsonb_typeof(j) = 'object'
-    AND jsonb_typeof(j -> 'type') = 'string'
-    AND (j ->> 'type') IN ('amount', 'pct_nav')
-    AND jsonb_typeof(j -> 'value') IN ('number', 'string')
-    AND CASE jsonb_typeof(j -> 'value')
-      WHEN 'number' THEN (j ->> 'value')::numeric > 0
-      WHEN 'string' THEN
-        CASE
-          WHEN (j ->> 'value') ~ '^[0-9]+(\.[0-9]+)?$'
-            THEN (j ->> 'value')::numeric > 0
-          ELSE false
+  SELECT CASE
+    WHEN j IS NULL THEN true
+    WHEN jsonb_typeof(j) <> 'object' THEN false
+    ELSE COALESCE(
+      j ? 'type'
+      AND j ? 'value'
+      AND j ? 'horizon_days'
+      AND j ? 'confidence'
+      AND jsonb_typeof(j -> 'type') = 'string'
+      AND (j ->> 'type') IN ('amount', 'pct_nav')
+      AND CASE jsonb_typeof(j -> 'value')
+        WHEN 'number' THEN
+          (j ->> 'value')::numeric > 0
+          AND (j ->> 'value')::numeric <= 1.7976931348623157e308
+        WHEN 'string' THEN
+          CASE
+            WHEN (j ->> 'value') ~
+              '^[+-]?([0-9]+(\.[0-9]*)?|\.[0-9]+)([eE][+-]?[0-9]+)?$'
+              THEN (j ->> 'value')::numeric > 0
+               AND (j ->> 'value')::numeric <= 1.7976931348623157e308
+            ELSE false
+          END
+        ELSE false
+      END
+      AND CASE
+        WHEN jsonb_typeof(j -> 'horizon_days') = 'number'
+          AND (j ->> 'horizon_days') ~ '^[0-9]+$'
+          THEN (j ->> 'horizon_days')::numeric >= 1
+           AND (j ->> 'horizon_days')::numeric <= 2147483647
+        ELSE false
+      END
+      AND CASE
+        WHEN jsonb_typeof(j -> 'confidence') = 'number'
+          THEN (j ->> 'confidence')::numeric > 0.5
+           AND (j ->> 'confidence')::numeric < 1
+        ELSE false
+      END,
+      false
+    )
+  END;
+$$;
+
+-- Cross-column portfolio settings rule: a var_limit must select a horizon in
+-- var_horizons and match the portfolio confidence (same 1e-12 tolerance as the
+-- RIS-27 adapter). Always returns true/false, never NULL.
+CREATE OR REPLACE FUNCTION riskai_var_limit_matches_settings(
+  j jsonb,
+  horizons jsonb,
+  conf double precision
+)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT CASE
+    WHEN j IS NULL THEN true
+    WHEN NOT COALESCE(riskai_valid_var_limit(j), false) THEN false
+    WHEN horizons IS NULL OR jsonb_typeof(horizons) <> 'array' THEN false
+    WHEN conf IS NULL THEN false
+    ELSE COALESCE(
+      EXISTS (
+        SELECT 1
+        FROM jsonb_array_elements(horizons) AS e
+        WHERE CASE
+          WHEN jsonb_typeof(e) <> 'number' THEN false
+          WHEN (e #>> '{}') !~ '^[0-9]+$' THEN false
+          ELSE (e #>> '{}')::numeric = (j ->> 'horizon_days')::numeric
         END
-      ELSE false
-    END
-    AND jsonb_typeof(j -> 'horizon_days') = 'number'
-    AND CASE
-      WHEN (j ->> 'horizon_days') ~ '^[0-9]+$'
-        THEN (j ->> 'horizon_days')::int >= 1
-      ELSE false
-    END
-    AND jsonb_typeof(j -> 'confidence') = 'number'
-    AND (j ->> 'confidence')::numeric > 0.5
-    AND (j ->> 'confidence')::numeric < 1
-  );
+      )
+      AND abs((j ->> 'confidence')::double precision - conf) <= 1e-12,
+      false
+    )
+  END;
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -135,9 +197,27 @@ CREATE TABLE IF NOT EXISTS portfolios (
   created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   archived_at     TIMESTAMPTZ,
+  CONSTRAINT portfolios_var_limit_settings_chk
+    CHECK (riskai_var_limit_matches_settings(
+      var_limit, var_horizons, confidence)),
   -- Composite key so children can reference (entity_id, portfolio_id).
   CONSTRAINT portfolios_entity_id_id_key UNIQUE (entity_id, id)
 );
+
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_constraint
+    WHERE conrelid = 'portfolios'::regclass
+      AND conname = 'portfolios_var_limit_settings_chk'
+  ) THEN
+    ALTER TABLE portfolios
+      ADD CONSTRAINT portfolios_var_limit_settings_chk
+      CHECK (riskai_var_limit_matches_settings(
+        var_limit, var_horizons, confidence));
+  END IF;
+END $$;
 
 CREATE INDEX IF NOT EXISTS portfolios_entity_idx
   ON portfolios (entity_id);
@@ -238,6 +318,75 @@ CREATE INDEX IF NOT EXISTS portfolio_positions_entity_portfolio_asof_idx
 CREATE INDEX IF NOT EXISTS portfolio_positions_instrument_idx
   ON portfolio_positions (instrument_id);
 
+-- Scoped instrument reference: a position may reference only a shared
+-- (entity_id IS NULL) instrument or one private to the position's own entity.
+CREATE OR REPLACE FUNCTION riskai_check_position_instrument()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM instruments i
+    WHERE i.instrument_id = NEW.instrument_id
+      AND (i.entity_id IS NULL OR i.entity_id = NEW.entity_id)
+  ) THEN
+    RAISE EXCEPTION
+      'portfolio_positions: instrument % is not visible to entity %',
+      NEW.instrument_id, NEW.entity_id
+      USING ERRCODE = 'foreign_key_violation';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+-- Reverse reference guard: deleting an instrument or changing its identity or
+-- owner must not orphan positions that relied on its visibility. A shared row
+-- or a same-entity private row with the same instrument_id still satisfies them.
+CREATE OR REPLACE FUNCTION riskai_check_instrument_references()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  pos_entity text;
+BEGIN
+  FOR pos_entity IN
+    SELECT DISTINCT p.entity_id
+    FROM portfolio_positions p
+    WHERE p.instrument_id = OLD.instrument_id
+      AND (OLD.entity_id IS NULL OR p.entity_id = OLD.entity_id)
+  LOOP
+    IF NOT EXISTS (
+      SELECT 1
+      FROM instruments i
+      WHERE i.instrument_id = OLD.instrument_id
+        AND (i.entity_id IS NULL OR i.entity_id = pos_entity)
+    ) THEN
+      RAISE EXCEPTION
+        'instruments: instrument % is still referenced by entity %',
+        OLD.instrument_id, pos_entity
+        USING ERRCODE = 'foreign_key_violation';
+    END IF;
+  END LOOP;
+  RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS portfolio_positions_instrument_visibility_trg
+  ON portfolio_positions;
+CREATE TRIGGER portfolio_positions_instrument_visibility_trg
+  BEFORE INSERT OR UPDATE OF instrument_id, entity_id
+  ON portfolio_positions
+  FOR EACH ROW
+  EXECUTE FUNCTION riskai_check_position_instrument();
+
+DROP TRIGGER IF EXISTS instruments_reference_guard_trg ON instruments;
+CREATE TRIGGER instruments_reference_guard_trg
+  AFTER UPDATE OF entity_id, instrument_id OR DELETE
+  ON instruments
+  FOR EACH ROW
+  EXECUTE FUNCTION riskai_check_instrument_references();
+
 -- ---------------------------------------------------------------------------
 -- Link risk runs back to the owning entity/portfolio.
 -- Legacy rows keep NULL for both links; the CHECK rejects half-links.
@@ -278,6 +427,9 @@ CREATE INDEX IF NOT EXISTS risk_runs_entity_idx
 
 CREATE INDEX IF NOT EXISTS risk_runs_portfolio_idx
   ON risk_runs (portfolio_id);
+
+CREATE INDEX IF NOT EXISTS risk_runs_entity_portfolio_updated_idx
+  ON risk_runs (entity_id, portfolio_id, updated DESC);
 
 COMMENT ON TABLE entities IS 'Client/tenant hierarchy root (RIS-23).';
 COMMENT ON TABLE portfolios IS 'Entity-scoped portfolios; var_limit is separate from config.ucits_limit.';
