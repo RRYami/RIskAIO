@@ -12,6 +12,8 @@ client portfolio. The script:
   positions, the 16 shared reference instruments, all six market-data sets,
   and the raw contract-v1 stress-panel series as persisted factor definitions
   and observations (levels in ``level``, ``ret`` NULL) for macro stress;
+* ``--schema NAME`` sets a transaction-local ``search_path`` so the seed can
+  run inside an isolated schema without writing to ``public``;
 * uses deterministic UUIDs (uuid5) and ``ON CONFLICT DO NOTHING`` so re-running
   never duplicates rows and never overwrites later user edits;
 * compares the existing conflicting rows after inserting and prints a clear
@@ -23,10 +25,12 @@ with the same defaults as ``db/migrate.sh``. Only stdlib Python + psql.
 
 from __future__ import annotations
 
+import argparse
 import csv
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import uuid
@@ -253,7 +257,7 @@ FROM conf;
     )
 
 
-def build_seed_sql() -> tuple[str, dict[str, list[Any]]]:
+def build_seed_sql(schema: str | None = None) -> tuple[str, dict[str, list[Any]]]:
     instruments_fixture = json.loads((FIXTURE_DIR / "instruments.json").read_text())
     holdings_fixture = json.loads((FIXTURE_DIR / "holdings.json").read_text())
     marketdata = json.loads((FIXTURE_DIR / "marketdata.json").read_text())
@@ -401,6 +405,9 @@ def build_seed_sql() -> tuple[str, dict[str, list[Any]]]:
     lines: list[str] = []
     lines.append("\\set ON_ERROR_STOP on")
     lines.append("BEGIN;")
+    if schema:
+        quoted_schema = '"' + schema.replace('"', '""') + '"'
+        lines.append(f"SET LOCAL search_path TO {quoted_schema};")
 
     temp_tables = [
         ("_seed_entities", ["id", "name"], entity_rows),
@@ -892,9 +899,30 @@ def psql_invocation() -> tuple[list[str], dict[str, str]]:
     return args, env
 
 
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Idempotently seed the RiskAI Demo portfolio."
+    )
+    parser.add_argument(
+        "--schema",
+        default=None,
+        help=(
+            "Target PostgreSQL schema (search_path) for this seed; "
+            "default uses the connection default."
+        ),
+    )
+    args = parser.parse_args(argv)
+    if args.schema is not None and not re.fullmatch(
+        r"[A-Za-z_][A-Za-z0-9_]*", args.schema
+    ):
+        parser.error("--schema must be a valid unquoted PostgreSQL identifier")
+    return args
+
+
 def main() -> int:
+    args = parse_args(sys.argv[1:])
     generate_inputs()
-    sql, summary = build_seed_sql()
+    sql, summary = build_seed_sql(schema=args.schema)
     args, env = psql_invocation()
     completed = subprocess.run(
         args,
