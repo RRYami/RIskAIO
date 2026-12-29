@@ -248,6 +248,68 @@ let vol_states_hist env ~as_of ?(scale = 1.0) return_dates n =
   in
   (states, !fallback)
 
+(** RIS-21a: overlapping historical h-day factor shocks: window [i] is the
+    elementwise sum of 1-day returns [i .. i+h-1]. Returns [n - h + 1] rows (the
+    original history for [h = 1]). *)
+let overlapping_sums (history : float array array) h =
+  if h < 1 then invalid_arg "horizon must be >= 1";
+  let n = Array.length history in
+  if h > n then
+    raise
+      (Engine_config_error
+         (Printf.sprintf
+            "overlapping horizon %d exceeds available factor history %d" h n));
+  if h = 1 then history
+  else
+    let m = n - h + 1 in
+    let p = Array.length history.(0) in
+    Array.init m (fun i ->
+        Array.init p (fun j ->
+            let s = ref 0. in
+            for k = 0 to h - 1 do
+              s := !s +. history.(i + k).(j)
+            done;
+            !s))
+
+(** Overlapping latent vol states for historical bootstrap (RIS-21a paired with
+    overlapping factor returns): sum h consecutive 1-day latent diffs, falling
+    back to the base surface when any date in the window lacks a fit. *)
+let vol_states_hist_overlap env ~as_of return_dates ~h =
+  let fallback = ref 0 in
+  let m = Array.length return_dates - h + 1 in
+  let states =
+    List.map
+      (fun (u, (lat : Pca_latent.latent_set)) ->
+        let pc = List.assoc u env.pc in
+        let base = Pca_latent.base_state lat ~as_of in
+        let p = Array.length base in
+        let arr =
+          Array.init m (fun i ->
+              let inc = Array.make p 0. in
+              let ok = ref true in
+              for k = 0 to h - 1 do
+                if !ok then
+                  match
+                    Pca_latent.diff_of_date lat
+                      (Calendar.to_string return_dates.(i + k))
+                  with
+                  | Some d ->
+                      let proj = Pca_latent.project pc d in
+                      for a = 0 to p - 1 do
+                        inc.(a) <- inc.(a) +. proj.(a)
+                      done
+                  | None -> ok := false
+              done;
+              if not !ok then (
+                incr fallback;
+                Array.copy base)
+              else Array.init p (fun a -> base.(a) +. inc.(a)))
+        in
+        (u, arr))
+      env.lat
+  in
+  (states, !fallback)
+
 let one_day_shocks (factors : Market.factor_set) (config : Config.run_config)
     ?(vol : vol_env option = None) ?(as_of : string option = None)
     ?(vol_scale = 1.0) () =
@@ -668,7 +730,11 @@ let components pricer (book : Pricing.book) v0 one_day scale total h alpha
           group.(p.index).(col (dimension_key p dim)) <- 1.)
         book.positions;
       let ces = Stats.component_es (Stats.matmul tail_rows group) tail in
-      let cvar = Stats.component_var (Stats.matmul band_rows group) tail in
+      let cvar =
+        Stats.component_var ?scenario_weights:weights
+          (Stats.matmul band_rows group)
+          tail
+      in
       List.concat_map
         (fun k ->
           let j = col k in
@@ -1308,20 +1374,51 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
         ];
       ]
   in
+  let overlapping =
+    config.method_ = Config.Historical
+    && config.horizon_method = Config.Overlapping
+  in
   let pnl = ref [] in
   List.iter
     (fun h ->
-      let scale = sqrt (float_of_int h) in
-      (* RIS-16 (D5-A): scale the 1-day vol latent *increment* by √h, matching
-         the market-factor horizon scaling; h = 1 reuses the base states. *)
-      let vol_states =
-        if states = [] || h = 1 then states
-        else
-          let _, _, _, st =
-            one_day_shocks factors config ~vol:venv ~as_of:(Some as_of_s)
-              ~vol_scale:scale ()
+      let shocks, scale, horizon_weights, vol_states =
+        if overlapping then
+          let shocks = overlapping_sums one_day h in
+          let hw =
+            match config.weighting with
+            | Config.Brw ->
+                Some
+                  (Stats.ewma_weights (Array.length shocks) config.brw_lambda)
+            | Config.Equal -> None
           in
-          st
+          let st =
+            if states = [] || h = 1 then states
+            else
+              match venv with
+              | None -> []
+              | Some env ->
+                  let st, _ =
+                    vol_states_hist_overlap env ~as_of:as_of_s
+                      factors.return_dates ~h
+                  in
+                  st
+          in
+          (shocks, 1.0, hw, st)
+        else
+          let scale = sqrt (float_of_int h) in
+          (* RIS-16 (D5-A): scale the 1-day vol latent *increment* by √h,
+             matching the market-factor horizon scaling; h = 1 reuses the base
+             states. *)
+          let st =
+            if states = [] || h = 1 then states
+            else
+              let _, _, _, st =
+                one_day_shocks factors config ~vol:venv ~as_of:(Some as_of_s)
+                  ~vol_scale:scale ()
+              in
+              st
+          in
+          (one_day, scale, weights, st)
       in
       let vsigma =
         match venv with
@@ -1330,7 +1427,7 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
             if vol_states = [] then None
             else
               let m, nc, ns, nf =
-                vol_sigmas pricer factors vol_states env one_day ~h ~scale
+                vol_sigmas pricer factors vol_states env shocks ~h ~scale
               in
               n_clamped := !n_clamped + nc;
               n_short_extrap := !n_short_extrap + ns;
@@ -1338,13 +1435,13 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
               m
       in
       let total =
-        total_pnl pricer v0 one_day h config.chunk_size should_cancel scale
+        total_pnl pricer v0 shocks h config.chunk_size should_cancel scale
           ~vol_sigma:vsigma ()
       in
       pnl := ("h" ^ string_of_int h, total) :: !pnl;
       List.iter
         (fun alpha ->
-          let tail = Stats.var_es total ~alpha ~weights in
+          let tail = Stats.var_es total ~alpha ~weights:horizon_weights in
           let meta =
             [
               ( "method",
@@ -1408,12 +1505,13 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
               | Config.Montecarlo -> "montecarlo") );
           ("confidence", `Float config.component_confidence);
           ("horizon_days", `Int h);
+          ("component_var_method", `String "band_weighted");
         ]
       in
       batches :=
-        components pricer book v0 one_day scale total h
-          config.component_confidence weights cmeta dims ~vol_sigma_full:vsigma
-          ()
+        components pricer book v0 shocks scale total h
+          config.component_confidence horizon_weights cmeta dims
+          ~vol_sigma_full:vsigma ()
         :: !batches)
     (List.sort_uniq Int.compare config.horizons);
   batches := exposure_rows pricer book :: !batches;
@@ -1475,6 +1573,7 @@ let run_engine (inputs : engine_inputs) (config : Config.run_config)
           | [||] -> `Null
           | a -> `String (Calendar.to_string a.(Array.length a - 1)) );
         ("curve_policy_version", `String Curve_policy.policy_version);
+        ("component_var_method", `String "band_weighted");
         ( "curve_negative_forwards",
           Market.curve_negative_forwards_json state );
         ( "curve_resolution",

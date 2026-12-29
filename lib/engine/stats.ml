@@ -491,16 +491,45 @@ let component_es group_pnl_tail tail =
       done;
       -. !s)
 
-(** Band-mean loss per group, rescaled to sum exactly to VaR (ADR-007). *)
-let component_var group_pnl_band tail =
+(** Band-mean loss per group, rescaled to sum exactly to VaR (ADR-007). With
+    [scenario_weights], the band mean is weighted by each band scenario's weight
+    (RIS-21a BRW); otherwise the legacy equal-weight mean is used
+    (bit-identical). Rescaling keeps components summing to VaR. *)
+let component_var ?scenario_weights group_pnl_band tail =
+  let n_band = Array.length group_pnl_band in
   let n_groups = Array.length group_pnl_band.(0) in
+  let band_weights =
+    match scenario_weights with
+    | None -> None
+    | Some w ->
+        let n = Array.length tail.order in
+        if Array.length w <> n then invalid_arg "weights length must match pnl";
+        let m = Int.max 1 (n / 200) in
+        let lo = Int.max 0 (tail.boundary - m) in
+        let hi = Int.min n (tail.boundary + m + 1) in
+        if n_band <> hi - lo then
+          invalid_arg "group_pnl_band length must match the VaR band";
+        let bw = Array.init n_band (fun i -> w.(tail.order.(lo + i))) in
+        let tw = Array.fold_left ( +. ) 0. bw in
+        if tw = 0. || not (Float.is_finite tw) then None
+        else Some (Array.map (fun x -> x /. tw) bw)
+  in
   let contrib =
-    Array.init n_groups (fun g ->
-        let s = ref 0. in
-        for i = 0 to Array.length group_pnl_band - 1 do
-          s := !s +. group_pnl_band.(i).(g)
-        done;
-        -.(!s /. float_of_int (Array.length group_pnl_band)))
+    match band_weights with
+    | None ->
+        Array.init n_groups (fun g ->
+            let s = ref 0. in
+            for i = 0 to n_band - 1 do
+              s := !s +. group_pnl_band.(i).(g)
+            done;
+            -.(!s /. float_of_int n_band))
+    | Some bw ->
+        Array.init n_groups (fun g ->
+            let s = ref 0. in
+            for i = 0 to n_band - 1 do
+              s := !s +. (bw.(i) *. group_pnl_band.(i).(g))
+            done;
+            -. !s)
   in
   let total = Array.fold_left ( +. ) 0. contrib in
   if total = 0. || not (Float.is_finite total) then Array.make n_groups 0.
