@@ -1,7 +1,7 @@
 (** risk-ai-api: REST + JSON worker for the risk engine (P7d).
 
-    Memory store by default; pass --db-url postgresql://... to persist runs
-    in Postgres (runs db/runs.sql migration first).
+    Memory store by default; pass --db-url postgresql://... to persist runs in
+    Postgres (runs db/runs.sql migration first).
 
     usage: risk-ai-api [--port N] [--db-url URL] *)
 
@@ -25,7 +25,7 @@ let () =
            Pg.connect !db_url >>= fun c ->
            Pg.migrate c >>= fun () -> Lwt.return c)
       in
-      Service.make (Service.of_pg conn)
+      Service.make ~macro_loader:(Macro_loader.of_pg conn) (Service.of_pg conn)
   in
   Printf.printf "risk-ai-api listening on :%d (store=%s)\n%!" !port
     (if !db_url = "" then "memory" else "postgres");
