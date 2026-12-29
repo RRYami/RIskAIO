@@ -257,8 +257,11 @@ let test_http_rejections () =
   let err_code, _, _ = error_parts resp in
   Alcotest.check Alcotest.string "omitted entity memory code" "unavailable"
     err_code;
-  let code, _ = call svc `GET path in
-  Alcotest.check Alcotest.int "GET not routed" 404 code
+  let code, resp = call svc `GET path in
+  Alcotest.check Alcotest.int "GET history memory 503" 503 code;
+  let err_code, _, _ = error_parts resp in
+  Alcotest.check Alcotest.string "GET history memory code" "unavailable"
+    err_code
 
 (* --- service: failed/cancelled jobs expose no partial results --- *)
 
@@ -928,13 +931,21 @@ let test_demo_e2e () =
               get_pnl "h1" >>= fun (p1, q1) ->
               Alcotest.check Alcotest.bool "h1 pnl vectors match" true
                 (json_close ~rel:1e-8 ~abs_:1e-7
-                   (Yojson.Basic.Util.member "pnl" p1)
-                   (Yojson.Basic.Util.member "pnl" q1));
+                   (Yojson.Basic.Util.member "pnl"
+                      (Yojson.Basic.Util.member "h1"
+                         (Yojson.Basic.Util.member "series" p1)))
+                   (Yojson.Basic.Util.member "pnl"
+                      (Yojson.Basic.Util.member "h1"
+                         (Yojson.Basic.Util.member "series" q1))));
               get_pnl "h20" >>= fun (p20, q20) ->
               Alcotest.check Alcotest.bool "h20 pnl vectors match" true
                 (json_close ~rel:1e-8 ~abs_:1e-7
-                   (Yojson.Basic.Util.member "pnl" p20)
-                   (Yojson.Basic.Util.member "pnl" q20));
+                   (Yojson.Basic.Util.member "pnl"
+                      (Yojson.Basic.Util.member "h20"
+                         (Yojson.Basic.Util.member "series" p20)))
+                   (Yojson.Basic.Util.member "pnl"
+                      (Yojson.Basic.Util.member "h20"
+                         (Yojson.Basic.Util.member "series" q20))));
               Lwt.return_unit)
 
 let test_db_scoping_and_validation () =
@@ -1414,30 +1425,20 @@ let test_bad_payload_listing () =
                 (Printf.sprintf "/v1/portfolios/%s/runs?entity_id=%s"
                    portfolio_id entity_id)
               >>= fun (code, text) ->
-              if code = 200 then (
-                let listed =
-                  match Yojson.Basic.from_string text with
-                  | `List xs -> xs
-                  | _ -> Alcotest.fail "portfolio listing: expected run list"
-                in
-                match find_in listed bad_id with
-                | None ->
-                    Alcotest.fail "portfolio listing: bad run missing from list"
-                | Some job ->
-                    Alcotest.check Alcotest.string
-                      "portfolio listing bad status" "failed"
-                      (json_string job "status");
-                    Alcotest.check Alcotest.string "portfolio listing bad error"
-                      "stored payload unreadable" (json_string job "error");
-                    Alcotest.check Alcotest.string
-                      "portfolio listing bad entity_id" entity_id
-                      (json_string job "entity_id");
-                    Alcotest.check Alcotest.string
-                      "portfolio listing bad portfolio_id" portfolio_id
-                      (json_string job "portfolio_id"))
-              else
-                Alcotest.check Alcotest.int
-                  "portfolio run listing not implemented" 404 code;
+              Alcotest.check Alcotest.int "portfolio history status" 200 code;
+              let listed =
+                match Yojson.Basic.from_string text with
+                | `Assoc fields -> (
+                    match List.assoc_opt "items" fields with
+                    | Some (`List xs) -> xs
+                    | _ -> Alcotest.fail "portfolio history: expected items")
+                | _ -> Alcotest.fail "portfolio history: expected object"
+              in
+              (match find_in listed bad_id with
+              | None -> Alcotest.fail "portfolio history: bad run missing"
+              | Some job ->
+                  Alcotest.check Alcotest.string "portfolio history bad status"
+                    "failed" (json_string job "status"));
               call_lwt svc `GET ("/v1/runs/" ^ bad_id) >>= fun (code, text) ->
               Alcotest.check Alcotest.int "bad run GET status" 500 code;
               let err_code, _, _ =
