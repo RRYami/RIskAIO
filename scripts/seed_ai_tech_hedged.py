@@ -5,7 +5,7 @@ Reads ONLY the committed real-market snapshot under
 ``fixtures/ai-tech-hedged-2026-12-15/`` (never generates fixtures and never
 calls yfinance or any network endpoint).
 
-The script inserts, with deterministic uuid5 ids and ``ON CONFLICT DO NOTHING``:
+The script inserts, with deterministic uuid5 ids:
 
 * the shared Demo entity (same ENTITY_ID as ``scripts/seed_demo.py``);
 * the "AI Tech Hedged" portfolio and its single EUR share class;
@@ -13,12 +13,20 @@ The script inserts, with deterministic uuid5 ids and ``ON CONFLICT DO NOTHING``:
 * the 2026-12-15 position snapshot (14 positions);
 * all six market-data sets from the fixture snapshot.
 
+Real ``market_curves`` (GOV:EA_AAA:EUR, GOV:US:USD) and ``market_fx`` rows are
+upserted with ``ON CONFLICT DO UPDATE`` so the real snapshot wins over Demo's
+overlapping synthetic curves/FX regardless of seed order. All other rows use
+``ON CONFLICT DO NOTHING``; existing conflicting non-overwritten rows are left
+unchanged and reported as warnings.
+
+The committed snapshot manifest is verified (``as_of`` plus every file's
+sha256/byte count) before any SQL is built, and no network access is performed.
+
 Curve sources: GOV:EA_AAA:EUR is ECB YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_*
 (AAA euro-area government bonds); GOV:US:USD is the US Treasury curve.
 
 ``--schema NAME`` sets a transaction-local ``search_path`` so the seed can run
-inside an isolated schema without writing to ``public``. Existing conflicting
-rows are left unchanged and reported as warnings. Connection uses
+inside an isolated schema without writing to ``public``. Connection uses
 ``DATABASE_URL`` when set, otherwise ``PG*`` / ``POSTGRES_*`` with the same
 defaults as ``db/migrate.sh``. Only stdlib Python + psql.
 """
@@ -26,6 +34,7 @@ defaults as ``db/migrate.sh``. Only stdlib Python + psql.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -37,6 +46,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_DIR = ROOT / "fixtures" / "ai-tech-hedged-2026-12-15"
+EXPECTED_AS_OF = "2026-12-15"
 
 # Same namespace as scripts/seed_demo.py so the Demo entity is shared.
 DEMO_NS = uuid.uuid5(uuid.NAMESPACE_URL, "riskai:seed:demo:portfolio-schema:v1")
@@ -96,13 +106,51 @@ FROM conf;
     )
 
 
+def verify_committed_snapshot() -> dict[str, Any]:
+    """Validate manifest as_of and every committed file's sha256/bytes."""
+    manifest_path = FIXTURE_DIR / "manifest.json"
+    if not manifest_path.is_file():
+        raise RuntimeError(f"missing committed snapshot manifest: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text())
+    as_of = str(manifest.get("as_of", ""))
+    if as_of != EXPECTED_AS_OF:
+        raise RuntimeError(
+            f"snapshot manifest as_of={as_of!r}, expected {EXPECTED_AS_OF!r}"
+        )
+    files = manifest.get("files")
+    if not isinstance(files, dict) or not files:
+        raise RuntimeError("snapshot manifest has no files hash table")
+    fixture_root = FIXTURE_DIR.resolve()
+    for rel, meta in sorted(files.items()):
+        if not isinstance(meta, dict) or not isinstance(meta.get("sha256"), str):
+            raise RuntimeError(f"manifest files[{rel!r}] is missing sha256")
+        path = (FIXTURE_DIR / rel).resolve()
+        try:
+            path.relative_to(fixture_root)
+        except ValueError as exc:
+            raise RuntimeError(f"snapshot file escapes fixture dir: {rel}") from exc
+        if not path.is_file():
+            raise RuntimeError(f"snapshot file missing: {rel}")
+        data = path.read_bytes()
+        actual = hashlib.sha256(data).hexdigest()
+        if actual != meta["sha256"]:
+            raise RuntimeError(
+                f"sha256 mismatch for {rel}: manifest={meta['sha256']} actual={actual}"
+            )
+        if "bytes" in meta and int(meta["bytes"]) != len(data):
+            raise RuntimeError(
+                f"byte count mismatch for {rel}: manifest={meta['bytes']} actual={len(data)}"
+            )
+    return manifest
+
+
 def build_seed_sql(schema: str | None = None) -> tuple[str, dict[str, Any]]:
+    manifest = verify_committed_snapshot()
     instruments_fixture = json.loads(
         (FIXTURE_DIR / "instruments.json").read_text()
     )
     holdings_fixture = json.loads((FIXTURE_DIR / "holdings.json").read_text())
     marketdata = json.loads((FIXTURE_DIR / "marketdata.json").read_text())
-    manifest = json.loads((FIXTURE_DIR / "manifest.json").read_text())
     fixture_config = json.loads((FIXTURE_DIR / "config.json").read_text())
     as_of = str(manifest["as_of"])
 
@@ -370,13 +418,16 @@ ON CONFLICT DO NOTHING;
 INSERT INTO market_fx (date, currency, rate_to_eur)
 SELECT date::date, currency, rate_to_eur::numeric
 FROM _seed_market_fx
-ON CONFLICT DO NOTHING;
+ON CONFLICT (date, currency) DO UPDATE
+SET rate_to_eur = EXCLUDED.rate_to_eur;
 
 INSERT INTO market_curves (date, curve_id, tenor, tenor_years, zero_rate)
 SELECT date::date, curve_id, tenor, tenor_years::double precision,
        zero_rate::double precision
 FROM _seed_market_curves
-ON CONFLICT DO NOTHING;
+ON CONFLICT (date, curve_id, tenor) DO UPDATE
+SET tenor_years = EXCLUDED.tenor_years,
+    zero_rate = EXCLUDED.zero_rate;
 
 INSERT INTO market_vols (instrument_id, atm_vol_30d)
 SELECT instrument_id, atm_vol_30d::double precision
@@ -623,7 +674,11 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
-    sql, summary = build_seed_sql(schema=args.schema)
+    try:
+        sql, summary = build_seed_sql(schema=args.schema)
+    except RuntimeError as exc:
+        print(f"seed_ai_tech_hedged: {exc}", file=sys.stderr)
+        return 2
     invoke, env = psql_invocation()
     completed = subprocess.run(
         invoke,

@@ -108,7 +108,7 @@
     "net_option_premium_eur": "-60250.990883197213",
     "fx_forward_market_value_eur": "-611518.452353274450",
     "cash_eur_balance": "60250.990883197213",
-    "nav_eur_before_cash_update": "9388034.974818358198",
+    "nav_eur_after_cash_update": "9388034.974818358198",
     "nav_eur": "9388034.974818358198"
   },
   "as_of": "2026-12-15",
@@ -144,8 +144,9 @@
   "method": {
     "date_axis": "TARGET2 business days 2025-07-22..2026-12-15 (360 days; superset of Demo's 300 days). On closed-exchange holidays prior real observations are carried forward.",
     "dividends": "ln(1 + sum(dividends in (2025-12-15, 2026-12-15]) / unadjusted close on 2026-12-15)",
-    "ecb_curve": "ECB YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_* stored as GOV:EA_AAA:EUR (1M = SR_3M flat short-end)",
+    "ecb_curve": "ECB YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_* stored as GOV:EA_AAA:EUR; the ECB 1M point is the 3M value flat-extrapolated (no SR_1M point in this series)",
     "fx": "rate_to_eur = EUR per 1 unit; USD = 1 / EURUSD close",
+    "ndx_option_strikes": "OPT01 (95%) and OPT03 (115%) NDX strikes round to the nearest 100-point listed strike; OPT02 (85%) uses the 500-point listed grid (21,869.21 -> 22,000, a listed strike); OPT04 (90% NVDA) uses 5-point strikes",
     "realised_vol": "sample stdev (ddof=1) of 252 observed trading-day log returns * sqrt(252)",
     "us_treasury_zero_curve": "GOV:US:USD"
   },

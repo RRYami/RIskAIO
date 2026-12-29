@@ -256,7 +256,7 @@ let () =
         ("net_option_premium_eur", `String (money_string net_option_premium_eur));
         ("fx_forward_market_value_eur", `String (money_string !fx_forward_eur));
         ("cash_eur_balance", `String (money_string cash_eur_balance));
-        ("nav_eur_before_cash_update", `String (money_string nav_after_cash));
+        ("nav_eur_after_cash_update", `String (money_string nav_after_cash));
         ("nav_eur", `String (money_string nav_after_cash));
       ]
   in

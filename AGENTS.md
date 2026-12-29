@@ -23,12 +23,17 @@ db/           schema.sql (market contract), runs.sql (run archive),
               stress.sql (factor/model registry), bronze.sql (raw.*),
               timescale.sql (hypertables), migrate.sh
 bin/          main.ml (risk-ai check|parity), perf.ml, surface.ml,
-              dev.ml (playground), api.ml (REST worker)
-test/         alcotest: test_all.ml, test_p3.ml, test_p4.ml, test_p5.ml
+              dev.ml (playground), api.ml (REST worker),
+              price_ai_tech_hedged.ml (AI Tech Hedged fixture pricer)
+test/         alcotest: test_all.ml, test_p3.ml, test_p4.ml, test_p5.ml,
+              test_ai_tech_hedged.ml (offline invariants + gated DB tests)
 python/       export_fixtures.py, gen_stress_panel.py (stdlib only)
+scripts/      seed_demo.py, fetch_ai_tech_hedged.py, seed_ai_tech_hedged.py,
+              e2e_smoke.sh
 data/         uv package: Dagster definitions, Extractor protocol,
               sources.yaml registry (`src/riskai_data/`), dbt Core (`dbt/`)
-fixtures/     generated, gitignored
+fixtures/     generated, gitignored except the committed real-market snapshot
+              `fixtures/ai-tech-hedged-2026-12-15/` (see Code conventions)
 docs/         stress-panel-contract.md, data-architecture.md
 ```
 
@@ -94,6 +99,8 @@ make clean     # dune clean, then rm -rf fixtures/mini-v1
 | `make stress-panel` | `python3 python/gen_stress_panel.py --out fixtures/stress-synthetic-v1 --seed 42 --days 750` |
 | `make parity` | `build` + `fixtures`, then `RISK_AI_FIXTURES=… dune runtest --force` and `risk-ai parity --fixture fixtures/mini-v1` |
 | `make api` | `dune exec bin/api.exe -- --port 8080` (memory store) |
+| `make db-seed-demo` | `python3 scripts/seed_demo.py` (regenerates Demo fixtures, then seeds) |
+| `make db-seed-ai-tech-hedged` | `python3 scripts/seed_ai_tech_hedged.py` (reads only the committed snapshot) |
 | `make perf` / `make perf-big` | scaled probes; see `PERF.md` |
 | `make data-sync` | `uv sync` in `data/` |
 | `make data-test` | `data/`: ruff, sqlfluff, `dbt parse`, pytest, `dagster definitions validate` |
@@ -108,6 +115,8 @@ dune exec bin/api.exe -- --port 8080 [--db-url postgresql://…]
 dune exec bin/dev.exe -- book --fixture fixtures/mini-v1 --base EUR
 dune exec bin/dev.exe -- stress-fit --fixture fixtures/mini-v1 \
   --panel fixtures/stress-synthetic-v1
+dune exec bin/price_ai_tech_hedged.exe -- \
+  --fixture fixtures/ai-tech-hedged-2026-12-15 [--write]
 dune exec bin/surface.exe -- calibrate --quotes quotes.csv --out fits.json
 dune exec bin/surface.exe -- recanon --fits fits.json --out canon.json
 dune exec bin/surface.exe -- run --fixture DIR --fits canon.json \
@@ -123,7 +132,7 @@ Environment variables:
 
 ## Testing and parity conventions
 
-Suites in `test/dune`: `test_all` (core/engine units, SSVI, API, stress), `test_p3` (market/pricing + oracle), `test_p4` (`run_engine` + oracle + MC/domain determinism), `test_p5` (backtest + oracle).
+Suites in `test/dune`: `test_all` (core/engine units, SSVI, API, stress), `test_p3` (market/pricing + oracle), `test_p4` (`run_engine` + oracle + MC/domain determinism), `test_p5` (backtest + oracle), `test_ai_tech_hedged` (offline committed-snapshot invariants plus Postgres-gated seed/run/mixed-vintage tests).
 
 `make test` needs no Python. Gated cases:
 
@@ -131,6 +140,9 @@ Suites in `test/dune`: `test_all` (core/engine units, SSVI, API, stress), `test_
 - Oracle tests (`oracle_p3.json` / `oracle_p4.json` / `oracle_p5.json`) skip when the golden is absent. Goldens were generated outside this repo on `universe-v1`. Current `export_fixtures.py` writes `terms_schema: universe-v2`; oracle tests skip on v2.
 - Stress unit tests use in-memory CSV. Smoke tests (`synthetic-smoke`, `mvp-smoke`, `fit-mini-smoke`) run only when `fixtures/stress-synthetic-v1` exists (and, for the last, `fixtures/mini-v1`). Otherwise they return without asserting. Generate those dirs before claiming stress coverage.
 - `optim/ssvi-vs-scipy` looks for `fixtures/ssvi-cal-v1/scipy_reference.json` (also via `RISK_AI_FIXTURES/../ssvi-cal-v1/`) and fails if the file is missing. That golden is produced outside this repo.
+- `test_ai_tech_hedged` offline case (`ai-tech-hedged-fixture-invariants`) always runs with no Postgres and checks sizing identities, strikes/contract counts, net premium = -cash, curve ids, the 2026-12-15 market-date ceiling, and manifest documentation. Its `db` cases are gated on `RISK_AI_PG_URL` or `DATABASE_URL`, create isolated schemas, and cover the AI seed/HTTP run plus both Demo→AI and AI→Demo seed orders (asserting real curves/FX win and both portfolios run).
+
+`scripts/fetch_ai_tech_hedged.py` is the only network-touching helper for the committed AI snapshot; `scripts/seed_ai_tech_hedged.py` and CI/tests read only `fixtures/ai-tech-hedged-2026-12-15/` (seed verifies manifest `as_of` and every file sha256/byte count). When regenerating the snapshot, run `fetch_ai_tech_hedged.py` then `dune exec bin/price_ai_tech_hedged.exe -- --fixture fixtures/ai-tech-hedged-2026-12-15 --write`; keep manifest hashes valid. The AI seed upserts real curves/FX with `ON CONFLICT DO UPDATE` while `seed_demo.py` keeps `DO NOTHING`, so Demo runs on the real curves and FX where the dates overlap in either seed order.
 
 Oracle comparisons use mixed relative/absolute tolerances (`assert_close ~rel ~abs_`), because summation/BLAS order differs from Python. MC draws match in distribution (SplitMix64), with seeds as plain ints. Domain parallelism must stay bit-identical: `test_p4` `par-determinism` compares `RISK_AI_DOMAINS=1` vs `8` canonical rows.
 
@@ -148,7 +160,7 @@ When changing numerics:
 
 - Format with `make fmt` before opening a PR. Docs-only PRs skip `make fmt`; see Setup, build, test, format.
 - Keep fixture/panel Python helpers (`python/`) stdlib-only and deterministic for a given `--seed`. The `data/` package uses `uv`, Dagster, and third-party libraries.
-- `fixtures/` is gitignored. Generated universes and panels stay out of git.
+- `fixtures/` is gitignored, with one deliberate committed-fixture exception: `fixtures/ai-tech-hedged-2026-12-15/` is checked in (`.gitignore` negates it) so the AI Tech Hedged seed and offline/CI tests read only that committed snapshot and never depend on network fetches or regeneration. Do not delete it or regenerate it in CI; see `.gitignore` and the fixture manifest. Generated universes and panels stay out of git.
 - Config that changes results belongs in `lib/engine/config.ml` and must round-trip through `to_yojson` / `of_yojson`.
 - API request bodies reuse the fixture JSON shapes (`holdings`, `instruments`, `marketdata`, `config`, optional `surf_fits`).
 - Postgres money columns are selected as `::text` and parsed with `Money.decimal_of_string`.

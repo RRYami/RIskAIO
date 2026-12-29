@@ -14,8 +14,9 @@ snapshot under ``fixtures/ai-tech-hedged-2026-12-15/``:
   zeros on the Q14 grid with the exact algorithm in
   ``data/src/riskai_data/curves.py`` and stored as curve ``GOV:US:USD``;
 * ECB euro area AAA government bond Svensson continuously compounded spot
-  rates (YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_*), converted from percent to decimal and stored as ``GOV:EA_AAA:EUR``
-  (1M is flat short-end extrapolation = 3M);
+  rates (YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_*), converted from percent to decimal
+  and stored as ``GOV:EA_AAA:EUR``; the ECB 1M point is the 3M value
+  flat-extrapolated (ECB publishes no SR_1M point in this series);
 * ECB EXR USD/EUR cross-check of the 2026-12-15 EURUSD close, recorded in the
   manifest.
 
@@ -27,6 +28,11 @@ business days the prior observed real close/rate is carried forward (zero
 return on the closed exchange); no synthetic values are fabricated.  Both
 2025-07-23 and 2026-12-15 are asserted to have exact real observations in every
 source series.
+
+Option strikes are listed-grid strikes: the NDX 95% and 115% legs round to
+the nearest 100-point strike, the NDX 85% leg uses the 500-point listed grid
+(21,869.21 -> 22,000, a listed strike), and the NVDA 90% leg uses 5-point
+strikes.
 
 ``holdings.json`` is written with quantities and equity values; option
 premiums, FX-forward MTM and the offsetting CASH-EUR balance are populated by
@@ -951,7 +957,17 @@ def build_snapshot() -> dict[str, Any]:
                 "prior real observations are carried forward."
             ),
             "us_treasury_zero_curve": "GOV:US:USD",
-            "ecb_curve": "ECB YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_* stored as GOV:EA_AAA:EUR (1M = SR_3M flat short-end)",
+            "ecb_curve": (
+                "ECB YC/B.U2.EUR.4F.G_N_C.SV_C_YM.SR_* stored as "
+                "GOV:EA_AAA:EUR; the ECB 1M point is the 3M value "
+                "flat-extrapolated (no SR_1M point in this series)"
+            ),
+            "ndx_option_strikes": (
+                "OPT01 (95%) and OPT03 (115%) NDX strikes round to the "
+                "nearest 100-point listed strike; OPT02 (85%) uses the "
+                "500-point listed grid (21,869.21 -> 22,000, a listed "
+                "strike); OPT04 (90% NVDA) uses 5-point strikes"
+            ),
             "fx": "rate_to_eur = EUR per 1 unit; USD = 1 / EURUSD close",
             "realised_vol": (
                 "sample stdev (ddof=1) of 252 observed trading-day log "

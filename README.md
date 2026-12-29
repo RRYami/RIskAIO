@@ -55,15 +55,17 @@ lib/api/      risk_api    jobs, stores, service, HTTP routes, CORS,
 db/           schema.sql, runs.sql, stress.sql, portfolios.sql, bronze.sql,
               timescale.sql, migrate.sh, docker-init.sh
 bin/          main.ml (risk-ai check|parity), api.ml (REST worker), db_smoke.ml,
-              dev.ml (playground), surface.ml, perf.ml
+              dev.ml (playground), surface.ml, perf.ml,
+              price_ai_tech_hedged.ml (fixture pricer)
 data/         uv Python package: Dagster definitions, extractors, sources.yaml,
               dbt Core project
 python/       export_fixtures.py, gen_stress_panel.py (stdlib only)
-scripts/      seed_demo.py, e2e_smoke.sh
+scripts/      seed_demo.py, fetch_ai_tech_hedged.py, seed_ai_tech_hedged.py,
+              e2e_smoke.sh
 test/         alcotest suites
 docs/         stress-panel-contract.md, stress-testing.md, data-architecture.md
 Plan/         design notes for stress testing, factors, PCA IV shocks
-fixtures/     generated, gitignored
+fixtures/     generated, gitignored except committed fixtures/ai-tech-hedged-2026-12-15/
 ```
 
 ## Build and run the engine
@@ -90,7 +92,7 @@ Makefile dune targets use `opam exec --switch=5.3.0 -- dune`. The main Make targ
 | `make parity` | `make build`, `make fixtures`, fixture-backed `dune runtest --force`, then `risk-ai parity --fixture fixtures/mini-v1` |
 | `make api` | `dune exec bin/api.exe -- --port 8080` (memory store) |
 | `make perf` / `make perf-big` | scaled engine probes (see `PERF.md`) |
-| `make db-up` / `db-migrate` / `db-seed-demo` / `db-reset` / `db-down` | local TimescaleDB lifecycle |
+| `make db-up` / `db-migrate` / `db-seed-demo` / `db-seed-ai-tech-hedged` / `db-reset` / `db-down` | local TimescaleDB lifecycle |
 | `make data-sync` / `data-test` / `dagster-dev` | data platform setup, checks, UI |
 | `make e2e-smoke` | live DB pipeline + OCaml `db_smoke` check |
 
@@ -170,6 +172,7 @@ cp .env.example .env          # optional; compose defaults match it
 make db-up                    # docker compose up -d --wait; first boot applies db/*.sql
 make db-migrate               # re-apply migrations (idempotent)
 make db-seed-demo             # idempotent Demo entity/portfolio + fixture market/factor seed
+make db-seed-ai-tech-hedged   # idempotent AI Tech Hedged seed from the committed real snapshot
 make db-reset                 # drop the named volume and recreate a fresh migrated DB
 make db-down                  # stop the container; keep the volume
 ```
@@ -192,6 +195,14 @@ The SQL is written to be safe to re-run. `make db-seed-demo` runs `scripts/seed_
 - H1 hierarchy plus `factor_definition`/`factor_observations` rows (spec version `v2`, synthetic vintage) for macro stress.
 
 Re-running never duplicates rows or overwrites edited/conflicting data; conflicts are reported as warnings on stderr. The script prints a summary line with row counts.
+
+### AI Tech Hedged seed
+
+`make db-seed-ai-tech-hedged` runs `scripts/seed_ai_tech_hedged.py` (stdlib Python + `psql`). It reads only the committed real-market snapshot `fixtures/ai-tech-hedged-2026-12-15/`, never fetches network data, and verifies `manifest.as_of == "2026-12-15"` plus every file's sha256/byte count before building SQL. It seeds the shared **Demo** entity, the **AI Tech Hedged** EUR portfolio (14 positions at 2026-12-15), 15 shared instruments, and the six market-data sets. The committed snapshot covers 2025-07-22..2026-12-15 on TARGET2 (360 days), a superset of Demo's 300 days; its ECB 1M point is the 3M value flat-extrapolated and the NDX 85% put leg uses the 500-point listed grid (documented in the manifest).
+
+To keep mixed-vintage history clean, the AI seed upserts its real `GOV:EA_AAA:EUR` / `GOV:US:USD` curves and EUR/USD FX rows with `ON CONFLICT DO UPDATE`, while `scripts/seed_demo.py` keeps `ON CONFLICT DO NOTHING` on those shared tables. Real data therefore wins in either seed order: **Demo runs on the real curves and FX where the dates overlap**, and Demo's synthetic instrument prices (keyed by Demo's own instruments) are unaffected. Re-running the AI seed is idempotent with zero conflicts.
+
+`test/test_ai_tech_hedged.ml` includes an offline fixture-invariant test (sizing, strikes, contract counts, premium/cash identity, curve ids, date ceiling) that runs under `make test`/`dune runtest` without Postgres, plus DB-gated tests for the AI seed/HTTP run and both Demo/AI seed orders in isolated schemas.
 
 ## Data model
 
@@ -566,6 +577,7 @@ Suites in `test/dune`: `test_all`, `test_p3`, `test_p4`, `test_p5`, the `test_ri
   - `test/test_ris_26.ml` Postgres round-trip test is gated on **`RISK_AI_PG_URL`** and also needs fixture + stress-panel data. It creates a scratch schema, round-trips a macro-stress run, and reloads it.
   - `test/test_ris23_portfolio_seed.ml` live seeded-DB checks are gated on **`DATABASE_URL`** (run `make db-seed-demo` and `make stress-panel` first; the raw macro check reads the synthetic panel and expects the seeded rows).
   - `test/test_ris28_portfolio_runs.ml`, `test/test_ris29_results_read.ml`, and `test/test_ris30_stress_pnl.ml` accept either `RISK_AI_PG_URL` or `DATABASE_URL`; each creates a unique scratch schema, migrates it, seeds the Demo data with `scripts/seed_demo.py --schema <name>`, and drops the schema on exit (including the RIS-30 full Demo flow, stress/P&L/history/cancellation coverage, and >200-run history isolation).
+  - `test/test_ai_tech_hedged.ml` runs its offline fixture-invariant case without Postgres; its AI seed/HTTP-run and mixed-vintage (Demo→AI and AI→Demo) cases are gated on `RISK_AI_PG_URL` or `DATABASE_URL` and run in isolated schemas.
 
 Run both DB-gated suites after a migrated/seeded database:
 
